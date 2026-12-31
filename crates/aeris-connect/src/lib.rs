@@ -791,6 +791,19 @@ pub struct NodeSpec {
     /// fail-closed и инертен (семантика mihomo: поле структуры
     /// используется только своей веткой).
     pub mkcp_opts: Option<MkcpOpts>,
+    /// `xhttp-opts` (параметры XHTTP-транспорта; срез XHTTP-1 —
+    /// находка-фикс «чини»): [`aeris_xhttp::XHttpOptions`] —
+    /// валидированная схема клиентских полей (enum-гейты режима/
+    /// placement'ов — в рантайме: `XHttpSettings::try_new`,
+    /// «schema validation is not runtime support» — док
+    /// `aeris-xhttp`); `None` → значения по умолчанию.
+    /// Используется только при `network == XHttp` (инертность —
+    /// семантика mihomo: поле структуры используется только своей
+    /// веткой dispatch). Блоки `reuse-settings`/`download-settings`
+    /// — запрос фичи → `Unsupported` на разборе (прецедент
+    /// контент-гейта restls/jls: XMUX/download-проводка —
+    /// паритет-фоллоу-аут, отложен документированно).
+    pub xhttp_opts: Option<Box<aeris_xhttp::XHttpOptions>>,
     /// Нодный `alpn` (Mihomo `ALPN []string`): `None` → поле отсутствовало
     /// (протокольный дефолт / профиль вызывающей стороны); `Some(vec![])` →
     /// присутствует, но пусто (ALPN-расширение не отправляется — mihomo
@@ -1171,6 +1184,7 @@ impl NodeSpec {
         let grpc_opts = parse_grpc_opts(obj)?;
         let h2_opts = parse_h2_opts(obj)?;
         let mkcp_opts = parse_mkcp_opts(obj)?;
+        let xhttp_opts = parse_xhttp_opts(obj)?;
         let alpn = optional_str_array(obj, "alpn", "proxies[].alpn")?;
         // C7 12-40c: нодный BasicOption (пять ключей диал-опций — слабые
         // формы эталона; матрица консумпции — [`basic_dial`]).
@@ -1197,6 +1211,7 @@ impl NodeSpec {
             grpc_opts,
             h2_opts,
             mkcp_opts,
+            xhttp_opts,
             alpn,
             dial,
             smux,
@@ -1982,6 +1997,150 @@ pub(crate) fn parse_mkcp_opts(
     // Fail-closed валидация инвариантов оркл на разборе (не на dial-пути).
     parsed.to_config()?;
     Ok(Some(parsed))
+}
+
+/// Разбор `xhttp-opts` (отсутствующий/null → `None`). Fail-closed (см.
+/// [`NodeSpec::xhttp_opts`]): шейп-гейт `aeris-config::check_xhttp_opts`
+/// отрабатывает раньше на загрузке; парсер — defense in depth (прецедент
+/// `parse_ws_opts`: неизвестные ключи ОТКЛОНЯЮТСЯ, типы строгие).
+/// Enum-валидация режима/placement'ов — в рантайме
+/// (`XHttpSettings::try_new` на диале — «schema validation is not
+/// runtime support», док `aeris-xhttp`).
+pub(crate) fn parse_xhttp_opts(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<Box<aeris_xhttp::XHttpOptions>>, ConnectError> {
+    const PREFIX: &str = "proxies[].xhttp-opts";
+    // Плоские строковые поля схемы (зеркало `aeris-config`
+    // `XHTTP_STRING_FIELDS` + `mode` — строка без рантайм-enum-гейта).
+    const STRING_FIELDS: [&str; 20] = [
+        "mode",
+        "path",
+        "host",
+        "x-padding-bytes",
+        "x-padding-key",
+        "x-padding-header",
+        "x-padding-placement",
+        "x-padding-method",
+        "uplink-http-method",
+        "session-placement",
+        "session-key",
+        "session-table",
+        "session-length",
+        "seq-placement",
+        "seq-key",
+        "uplink-data-placement",
+        "uplink-data-key",
+        "uplink-chunk-size",
+        "sc-max-each-post-bytes",
+        "sc-min-posts-interval-ms",
+    ];
+    let value = match obj.get("xhttp-opts") {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(v) => v,
+    };
+    let opts = value
+        .as_object()
+        .ok_or(ConnectError::InvalidField(PREFIX))?;
+    // Неизвестные ключи отклоняются (прецедент aeris-config: отклонять, а
+    // не молча игнорировать); блоки-фичи — запрос фичи → Unsupported
+    // (прецедент контент-гейта restls/jls: XMUX/download-проводка
+    // отложена документированно — молчаливый игнор солгал бы о поведении).
+    for key in opts.keys() {
+        let name = key.as_str();
+        if matches!(name, "reuse-settings" | "download-settings") {
+            // Явный null = НЕ задан (D-66 п.1 — шейп-гейт aeris-config
+            // фильтрует null: нулевая форма терпима).
+            if !matches!(opts.get(name), Some(serde_json::Value::Null)) {
+                return Err(ConnectError::Unsupported(
+                    "xhttp-opts reuse-settings/download-settings (XMUX/download wiring deferred)",
+                ));
+            }
+            continue;
+        }
+        let known = STRING_FIELDS.contains(&name)
+            || matches!(
+                name,
+                "headers"
+                    | "no-grpc-header"
+                    | "x-padding-obfs-mode"
+                    | "max-receive-buffer-per-stream"
+            );
+        if !known {
+            return Err(ConnectError::InvalidField(PREFIX));
+        }
+    }
+    // Строки: `null`/отсутствие → "" (оркл-дефолты; нормализация пути —
+    // `XHttpSettings::try_new`).
+    let string_field = |key: &str| -> Result<String, ConnectError> {
+        match opts.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(String::new()),
+            Some(serde_json::Value::String(s)) => Ok(s.clone()),
+            Some(_) => Err(ConnectError::InvalidField(PREFIX)),
+        }
+    };
+    // headers: map[string]string; дедуп канонических ключей + валидация
+    // значений (зеркало `parse_ws_opts` — те же хелперы).
+    let mut headers = std::collections::BTreeMap::new();
+    if let Some(headers_value) = opts.get("headers").filter(|v| !v.is_null()) {
+        let map = headers_value
+            .as_object()
+            .ok_or(ConnectError::InvalidField("proxies[].xhttp-opts.headers"))?;
+        let mut seen: Vec<String> = Vec::with_capacity(map.len());
+        for (key, value) in map {
+            let canonical = canonical_header_key(key, "proxies[].xhttp-opts.headers")?;
+            if seen.contains(&canonical) {
+                return Err(ConnectError::InvalidField("proxies[].xhttp-opts.headers"));
+            }
+            seen.push(canonical);
+            let value = value
+                .as_str()
+                .ok_or(ConnectError::InvalidField("proxies[].xhttp-opts.headers"))?;
+            validate_header_value(value, "proxies[].xhttp-opts.headers")?;
+            headers.insert(key.clone(), value.to_owned());
+        }
+    }
+    // Целое: `max-receive-buffer-per-stream` (Go `int` — отрицательные
+    // проходят шейп-гейта; рантайм-гейт диапазона — `XHttpSettings`).
+    let max_receive_buffer_per_stream = match opts.get("max-receive-buffer-per-stream") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => Some(v.as_i64().ok_or(ConnectError::InvalidField(
+            "proxies[].xhttp-opts.max-receive-buffer-per-stream",
+        ))?),
+    };
+    Ok(Some(Box::new(aeris_xhttp::XHttpOptions {
+        mode: string_field("mode")?,
+        path: string_field("path")?,
+        host: string_field("host")?,
+        headers,
+        x_padding_bytes: string_field("x-padding-bytes")?,
+        x_padding_obfs_mode: opt_bool(
+            opts,
+            "x-padding-obfs-mode",
+            "proxies[].xhttp-opts.x-padding-obfs-mode",
+        )?,
+        x_padding_key: string_field("x-padding-key")?,
+        x_padding_header: string_field("x-padding-header")?,
+        x_padding_placement: string_field("x-padding-placement")?,
+        x_padding_method: string_field("x-padding-method")?,
+        uplink_http_method: string_field("uplink-http-method")?,
+        session_placement: string_field("session-placement")?,
+        session_key: string_field("session-key")?,
+        session_table: string_field("session-table")?,
+        session_length: string_field("session-length")?,
+        seq_placement: string_field("seq-placement")?,
+        seq_key: string_field("seq-key")?,
+        uplink_data_placement: string_field("uplink-data-placement")?,
+        uplink_data_key: string_field("uplink-data-key")?,
+        uplink_chunk_size: string_field("uplink-chunk-size")?,
+        sc_max_each_post_bytes: string_field("sc-max-each-post-bytes")?,
+        sc_min_posts_interval_ms: string_field("sc-min-posts-interval-ms")?,
+        no_grpc_header: opt_bool(
+            opts,
+            "no-grpc-header",
+            "proxies[].xhttp-opts.no-grpc-header",
+        )?,
+        max_receive_buffer_per_stream,
+    })))
 }
 
 /// Разрешить параметры первого HTTP-запроса на каждое соединение (семантика
@@ -4129,6 +4288,7 @@ mod tests {
             grpc_opts: None,
             h2_opts: None,
             mkcp_opts: None,
+            xhttp_opts: None,
             alpn: None,
             dial: basic_dial::DialOptions::default(),
             smux: None,
@@ -4384,6 +4544,123 @@ mod tests {
         assert_eq!(spec.port, 443);
         assert_eq!(spec.target.host, "127.0.0.1");
         assert!(spec.server_name.is_none());
+    }
+
+    // -- XHTTP-1 (находка-фикс «чини»): `xhttp-opts` в спеке -------------
+
+    /// Vless-карта + `xhttp-opts` блок (хелперы выше: `proxy_json`/
+    /// `minimal_vless`/`target`).
+    fn vless_with_xhttp_opts(opts: serde_json::Value) -> serde_json::Value {
+        let mut card = minimal_vless();
+        card["network"] = serde_json::json!("xhttp");
+        card["xhttp-opts"] = opts;
+        card
+    }
+
+    #[test]
+    fn xhttp_opts_absent_or_null_is_none() {
+        // Absent → None (диал инертен — форма прежняя).
+        let spec = NodeSpec::from_proxy_json(&proxy_json(minimal_vless()), target()).expect("ok");
+        assert!(spec.xhttp_opts.is_none());
+        // Явный null → None (D-66 п.1 — нулевая форма).
+        let card = vless_with_xhttp_opts(serde_json::Value::Null);
+        let spec = NodeSpec::from_proxy_json(&proxy_json(card), target()).expect("ok");
+        assert!(spec.xhttp_opts.is_none());
+    }
+
+    #[test]
+    fn xhttp_opts_full_block_parses_inert_across_networks() {
+        // Полный блок клиентских полей (зеркало схемы aeris-config);
+        // парсится НЕЗАВИСИМО от `network` (инертность — семантика
+        // mihomo: поле используется только своей веткой dispatch).
+        let card = vless_with_xhttp_opts(serde_json::json!({
+            "mode": "packet-up",
+            "path": "/custom",
+            "host": "cdn.example",
+            "headers": { "X-Custom": "value" },
+            "x-padding-bytes": "10-100",
+            "x-padding-obfs-mode": true,
+            "no-grpc-header": true,
+            "max-receive-buffer-per-stream": 4096,
+        }));
+        let spec = NodeSpec::from_proxy_json(&proxy_json(card), target()).expect("ok");
+        let opts = spec.xhttp_opts.as_deref().expect("блок разобран");
+        assert_eq!(opts.mode, "packet-up");
+        assert_eq!(opts.path, "/custom");
+        assert_eq!(opts.host, "cdn.example");
+        assert_eq!(
+            opts.headers.get("X-Custom").map(String::as_str),
+            Some("value")
+        );
+        assert_eq!(opts.x_padding_bytes, "10-100");
+        assert!(opts.x_padding_obfs_mode);
+        assert!(opts.no_grpc_header);
+        assert_eq!(opts.max_receive_buffer_per_stream, Some(4096));
+        // Остальные поля — оркл-дефолты (пустые строки).
+        assert_eq!(opts.session_key, "");
+        // Инертность: та же карта при `network: tcp` парсится (блок
+        // консумируется только XHttp-ветвью — консумпция XHTTP-3).
+        let mut tcp_card = minimal_vless();
+        tcp_card["xhttp-opts"] = serde_json::json!({ "path": "/custom" });
+        let spec = NodeSpec::from_proxy_json(&proxy_json(tcp_card), target()).expect("ok");
+        assert_eq!(
+            spec.xhttp_opts.as_deref().map(|o| o.path.as_str()),
+            Some("/custom")
+        );
+    }
+
+    #[test]
+    fn xhttp_opts_refuses_unknown_key_and_bad_types() {
+        // Неизвестный ключ → отказ (прецедент aeris-config: отклонять,
+        // а не молча игнорировать).
+        let card = vless_with_xhttp_opts(serde_json::json!({ "nope": 1 }));
+        let err = match NodeSpec::from_proxy_json(&proxy_json(card), target()) {
+            Err(err) => err,
+            Ok(_) => panic!("неизвестный ключ должен отклоняться"),
+        };
+        assert!(matches!(err, ConnectError::InvalidField(_)), "{err}");
+        // Не-строка в строковом поле → отказ.
+        let card = vless_with_xhttp_opts(serde_json::json!({ "path": 42 }));
+        assert!(NodeSpec::from_proxy_json(&proxy_json(card), target()).is_err());
+        // Не-bool в булевом поле → отказ.
+        let card = vless_with_xhttp_opts(serde_json::json!({ "no-grpc-header": "yes" }));
+        assert!(NodeSpec::from_proxy_json(&proxy_json(card), target()).is_err());
+        // Не-целое в числовом поле → отказ.
+        let card =
+            vless_with_xhttp_opts(serde_json::json!({ "max-receive-buffer-per-stream": "big" }));
+        assert!(NodeSpec::from_proxy_json(&proxy_json(card), target()).is_err());
+    }
+
+    #[test]
+    fn xhttp_opts_blocks_are_unsupported_until_wiring() {
+        // `reuse-settings`/`download-settings` — запрос фичи →
+        // Unsupported на разборе (прецедент контент-гейта restls/jls:
+        // XMUX/download-проводка отложена документированно —
+        // молчаливый игнор солгал бы о поведении).
+        for block in ["reuse-settings", "download-settings"] {
+            let card = vless_with_xhttp_opts(serde_json::json!({ block: {} }));
+            let err = match NodeSpec::from_proxy_json(&proxy_json(card), target()) {
+                Err(err) => err,
+                Ok(_) => panic!("блок-фича должна отклоняться"),
+            };
+            assert!(matches!(err, ConnectError::Unsupported(_)), "{err}");
+            // Явный null блока = НЕ задан (нулевая форма — D-66 п.1).
+            let card = vless_with_xhttp_opts(serde_json::json!({ block: null }));
+            let spec =
+                NodeSpec::from_proxy_json(&proxy_json(card), target()).expect("нулевая форма");
+            assert!(spec.xhttp_opts.is_some(), "null-блок инертен");
+        }
+    }
+
+    #[test]
+    fn xhttp_opts_headers_canonical_dedup_refuses() {
+        // Два сырых ключа одной канонической формы — конфликт
+        // конфигурации (зеркало `parse_ws_opts`: в Go недетерминировано
+        // из-за порядка map, Aeris отклоняет).
+        let card = vless_with_xhttp_opts(serde_json::json!({
+            "headers": { "X-Custom": "a", "x-custom": "b" }
+        }));
+        assert!(NodeSpec::from_proxy_json(&proxy_json(card), target()).is_err());
     }
 
     // -- 12-49C P5: `encryption` -------------------------------------------

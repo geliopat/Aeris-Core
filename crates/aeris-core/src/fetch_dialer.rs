@@ -311,6 +311,7 @@ mod tests {
             grpc_opts: None,
             h2_opts: None,
             mkcp_opts: None,
+            xhttp_opts: None,
             alpn: None,
             dial: Default::default(),
             smux: None,

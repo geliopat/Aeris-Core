@@ -6724,3 +6724,40 @@ S1…S6`), ревью оркестратора, матрица
   точках без dns-политика-контекста (диагностика, standalone
   CLI, интероп-хендшейк). Live-прогон §6/§7 — по отдельной
   команде владельца.
+
+## 31.12.2026 — M-15б-2г (срез 15, XHTTP-1): `xhttp-opts` в спеке ноды
+
+- **Основание:** указание владельца 31.12 «чини» — находка (1)
+  XHTTP (прод-проводка). Карта среза (инвентаризация примитивов
+  `aeris-xhttp`/`aeris-xhttp-transport`): XHTTP-1 — блок опций в
+  спеке; XHTTP-2 — персистентная сессия (семантика mihomo
+  `Client.Dial`: session-id 1:1 на туннель, диспетч по режиму,
+  AsyncRead/AsyncWrite-поверхность); XHTTP-3 — диспетч-ветвь
+  (`dial_transport` + carried-путь). XMUX `reuse-settings` /
+  download-стриминг — паритет-фоллоу-аут (примитивы сами
+  документировано отложили).
+- **Реализовано (XHTTP-1):**
+  - `NodeSpec::xhttp_opts: Option<Box<XHttpOptions>>` (форма
+    соседей ws/http/grpc/h2/mkcp — инертен при `network != XHttp`).
+  - `parse_xhttp_opts` (зеркало `parse_ws_opts`): неизвестные
+    ключи ОТКЛОНЯЮТСЯ; типы строгие; headers — канон-дедуп +
+    валидация значений (те же хелперы); enum-гейты режима/
+    placement'ов — в рантайме (`XHttpSettings::try_new` —
+    «schema validation is not runtime support»); блоки
+    `reuse-settings`/`download-settings` — `Unsupported` на
+    разборе (прецедент контент-гейта restls/jls; явный null =
+    не задан — D-66 п.1).
+  - Проводка в `from_proxy_json` (разбор НЕЗАВИСИМ от
+    `network` — инертность-семантика mihomo).
+- **Тесты (5 новых):** `xhttp_opts_absent_or_null_is_none`,
+  `xhttp_opts_full_block_parses_inert_across_networks`,
+  `xhttp_opts_refuses_unknown_key_and_bad_types`,
+  `xhttp_opts_blocks_are_unsupported_until_wiring`,
+  `xhttp_opts_headers_canonical_dedup_refuses`.
+- **Гейты:** fmt=0; clippy --workspace --all-targets -D
+  warnings=0; cargo test --workspace --locked — 0 failed;
+  MSRV 1.89.0=0; deny=0; check_docs=0.
+- **Scope (честно):** поле ИНЕРТНО — прод-XHTTP-диал ещё не
+  диспетчится (`dial_transport` → `Unsupported("xhttp (dial
+  path)")` — форма прежняя до XHTTP-3). Live-прогон §6/§7 — по
+  отдельной команде владельца.
