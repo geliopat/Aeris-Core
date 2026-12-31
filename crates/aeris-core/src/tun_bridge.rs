@@ -194,7 +194,7 @@ pub(crate) trait BridgeTcpWriter: Send + 'static {
 }
 
 /// Read-половина UDP-моста: одна датаграмма.
-trait BridgeUdpReader: Send + 'static {
+pub(crate) trait BridgeUdpReader: Send + 'static {
     /// Принять одну датаграмму (фрейминг-семантика половины).
     fn bridge_recv_datagram<'a>(
         &'a mut self,
@@ -204,7 +204,7 @@ trait BridgeUdpReader: Send + 'static {
 
 /// Write-половина UDP-моста: одна датаграмма (атомарность —
 /// владение половиной одной задачей).
-trait BridgeUdpWriter: Send + 'static {
+pub(crate) trait BridgeUdpWriter: Send + 'static {
     /// Отправить одну датаграмму.
     fn bridge_send_datagram<'a>(
         &'a mut self,
@@ -475,7 +475,7 @@ where
 /// Returns the synchronous TCP handle plus the task join handles (the
 /// production dialer drops them — the tasks detach; the tests await
 /// them for deterministic exit observation).
-fn spawn_tcp_bridge<R, W>(
+pub(crate) fn spawn_tcp_bridge<R, W>(
     handle: &Handle,
     reader: R,
     writer: W,
@@ -535,7 +535,7 @@ where
 /// `recv_datagram` — one queued message per datagram (the boundaries
 /// survive the queues). Половины — обобщённые трейты (C8: половины
 /// обёртки sing-mux наравне с VLESS).
-fn spawn_udp_bridge<R, W>(
+pub(crate) fn spawn_udp_bridge<R, W>(
     handle: &Handle,
     reader: R,
     writer: W,

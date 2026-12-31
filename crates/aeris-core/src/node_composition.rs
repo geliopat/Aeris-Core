@@ -153,6 +153,14 @@ pub struct WgNodeTemplate {
     /// прямая нога (прод-дефолт). Пустая строка = отсутствие
     /// (гейт непустоты — `aeris-config` lib.rs:1006-1007).
     pub dialer_proxy: Option<String>,
+    /// Блок `smux` карточки WG-ноды (срез 12-50C P6): паритет
+    /// mihomo `parser.go:234-248` — обёртка sing-mux НЕзависима от
+    /// типа адаптера (эталон оборачивает и wireguard-адаптер).
+    /// `None` — блок НЕ задан; `Some` с `enabled: false` — инертен.
+    /// Консюмпция — `carrier_dialer` (пул WG-ноги; каскадная WG-
+    /// нога с `smux` — честный отказ, граница P7-A3 владения
+    /// эндпоинтом).
+    pub smux: Option<aeris_connect::SmuxOptions>,
 }
 
 impl WgNodeTemplate {
@@ -367,8 +375,15 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
                 Ok(template) => {
                     // C7 12-40c: честная отчётность консумпции
                     // диал-опций WG-ноды (документный порядок);
-                    // C8: WG-спека `smux`-блока не имеет — `None`.
-                    push_dial_warnings(&mut warnings, name, &template.spec.dial, None);
+                    // C8/12-50C: `smux`-блок WG-карточки — тот же
+                    // учёт предупреждений, что и vless-носителя
+                    // (brutal-отложение — единый авторитет форм).
+                    push_dial_warnings(
+                        &mut warnings,
+                        name,
+                        &template.spec.dial,
+                        template.smux.as_ref(),
+                    );
                     wg_nodes.insert(name.to_owned(), template);
                 }
                 Err(_) => {
@@ -484,10 +499,25 @@ fn build_wg_template(
     // `dialer-proxy` — поле несущего `aeris-core`, НЕ ключ WG-коннекта:
     // снимается ДО разбора сессии (`from_proxy_json` fail-closed по
     // неизвестным ключам — защита в глубину, mod.rs:762).
+    // `smux` (срез 12-50C P6) — тот же приём: блок карточки НЕ
+    // принадлежит WG-спеке сессии (паритет parser.go:234-248 —
+    // обёртка уровня АДАПТЕРА, не коннекта); консумпция — шаблон.
     let mut session_entry = entry.clone();
     if let Some(obj) = session_entry.as_object_mut() {
         obj.remove("dialer-proxy");
+        obj.remove("smux");
     }
+    // `smux`: общий парсер блока (`SmuxOptions::from_proxy` — тот же
+    // авторитет форм, что и vless-носителя; гейт `aeris-config`
+    // применяет `check_smux_option` ко ВСЕМ карточкам — здесь
+    // fail-closed для прямых вызывающих сторон). Парсер читает ключ
+    // `smux` ИЗ ПЕРЕДАННОЙ КАРТЫ — разбираем по ОРИГИНАЛЬНОЙ записи
+    // (до снятия ключа из сессионной копии).
+    let smux = match entry.as_object() {
+        Some(obj) => aeris_connect::SmuxOptions::from_proxy(obj)
+            .map_err(|_| aeris_connect::WireGuardConnectError::InvalidField("smux"))?,
+        None => None,
+    };
     let spec = aeris_connect::WireGuardNodeSpec::from_proxy_json(&session_entry)?;
     // `ip`: строго IPv4-строка (нога 12-17-i — IPv4); невалидная —
     // отказ шаблона (честное отложение записи, не тихий дефолт).
@@ -541,6 +571,7 @@ fn build_wg_template(
         mtu,
         allowed_ips,
         dialer_proxy,
+        smux,
     })
 }
 
@@ -740,6 +771,83 @@ mod tests {
         assert_eq!(template.local_ipv4, None);
         assert_eq!(template.mtu, None);
         assert!(template.allowed_ips.is_empty());
+        // 12-50C: `smux` НЕ задан — `None` (нулевая форма D-66 п.1).
+        assert!(template.smux.is_none());
+    }
+
+    /// 12-50C P6: `smux`-блок WG-карточки — паритет mihomo
+    /// `parser.go:234-248` (обёртка НЕзависима от типа адаптера):
+    /// блок консумируется шаблоном (ключ снят ДО сессионного разбора
+    /// — `from_proxy_json` fail-closed по неизвестным ключам);
+    /// активный блок + brutal → предупреждение отложения (единый
+    /// авторитет форм с vless-носителем).
+    #[test]
+    fn wg_entry_smux_block_is_consumed_by_the_template() {
+        let mut entry = wg_entry("wg-s", false);
+        entry["smux"] = serde_json::json!({
+            "enabled": true,
+            "protocol": "smux",
+            "max-connections": 4,
+        });
+        let doc = document(serde_json::json!([entry]));
+        let comp = compose_nodes(&doc).expect("compose");
+        assert!(comp.deferred().is_empty(), "{:?}", comp.deferred());
+        let template = comp.wg_nodes().get("wg-s").expect("wg-s");
+        let smux = template.smux.as_ref().expect("smux-блок разобран");
+        assert!(smux.enabled);
+        assert_eq!(
+            smux.protocol,
+            aeris_connect::SmuxProtocol::Smux,
+            "протокол из карточки"
+        );
+        assert_eq!(smux.max_connections, 4);
+        // Сессионная спецификация НЕ видала ключ `smux` (снят до
+        // разбора — сессия живая, запись не отложена).
+    }
+
+    /// 12-50C P6: неактивный блок (`enabled: false`) — инертен;
+    /// предупреждения о brutal НЕ будет (неактивный блок инертен
+    /// ЦЕЛИКОМ — дисциплина C8).
+    #[test]
+    fn wg_entry_inactive_smux_block_stays_inert() {
+        let mut entry = wg_entry("wg-i", false);
+        entry["smux"] = serde_json::json!({
+            "enabled": false,
+            "brutal-opts": {"enabled": true, "up": "10 Mbps", "down": "5 Mbps"},
+        });
+        let doc = document(serde_json::json!([entry]));
+        let comp = compose_nodes(&doc).expect("compose");
+        let template = comp.wg_nodes().get("wg-i").expect("wg-i");
+        let smux = template.smux.as_ref().expect("блок разобран");
+        assert!(!smux.enabled);
+        // Brutal-отложение НЕ заявлено (блок инертен).
+        assert!(
+            !comp
+                .warnings()
+                .iter()
+                .any(|w| matches!(w, NodeWarning::SmuxBrutalDeferred { .. })),
+            "неактивный блок инертен целиком"
+        );
+    }
+
+    /// 12-50C P6: активный блок + brutal → честное предупреждение
+    /// отложения (тот же авторитет, что и vless-носителя).
+    #[test]
+    fn wg_entry_active_smux_brutal_warns() {
+        let mut entry = wg_entry("wg-w", false);
+        entry["smux"] = serde_json::json!({
+            "enabled": true,
+            "brutal-opts": {"enabled": true, "up": "10 Mbps", "down": "5 Mbps"},
+        });
+        let doc = document(serde_json::json!([entry]));
+        let comp = compose_nodes(&doc).expect("compose");
+        assert!(
+            comp.warnings()
+                .iter()
+                .any(|w| matches!(w, NodeWarning::SmuxBrutalDeferred { name } if name == "wg-w")),
+            "brutal-отложение заявлено: {:?}",
+            comp.warnings()
+        );
     }
 
     /// 12-47A P7-A3: `refresh-server-ip-interval` — план пере-резолва

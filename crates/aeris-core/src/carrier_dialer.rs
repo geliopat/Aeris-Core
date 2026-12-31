@@ -35,13 +35,18 @@
 
 use crate::carrier_stream::CarrierStreamKind;
 use crate::node_composition::WgNodeTemplate;
-use crate::tun_bridge::{BridgeTcpSession, BridgeUdpSession, VlessTunDialer};
+use crate::tun_bridge::{
+    BridgeTcpSession, BridgeUdpSession, DEFAULT_QUEUE_DEPTH, VlessTunDialer, spawn_tcp_bridge,
+    spawn_udp_bridge,
+};
 use crate::tun_pipeline::{ProxyDialer, TcpProxySession, UdpProxySession};
 use crate::wg_leg::{WgLeg, WgLegError, WgTcpLeg, WgUdpLeg};
 use aeris_connect::wireguard::{WgTransport, WireGuardSession};
+use aeris_connect::{SmuxDialer, SmuxOptions, TargetSpec};
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, ToSocketAddrs};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::runtime::Handle;
 
@@ -142,7 +147,20 @@ pub struct CarrierDialer {
     /// WG-шаблоны, ожидающие первого диала (ленивый connect).
     pending: HashMap<String, WgNodeTemplate>,
     /// Подключённые ноги (имя → нога; мультипуть — 12-17-ii).
-    legs: HashMap<String, WgLeg>,
+    /// `Arc` (срез 12-50C): фабрика WG-пула sing-mux захватывает
+    /// клон ноги на сессию (паритет: каждая mux-сессия = НОВЫЙ
+    /// TCP-поток внутри туннеля).
+    legs: HashMap<String, Arc<WgLeg>>,
+    /// Потреблённые шаблоны (имя → копия; срез 12-50C): нога
+    /// консумируется при первом диале, но поля шаблона (`smux`/
+    /// `dialer_proxy`) нужны ПРИ КАЖДОМ диале (реестр пулов,
+    /// границы) — копия живёт до конца генерации диалера.
+    consumed: HashMap<String, WgNodeTemplate>,
+    /// WG-пулы sing-mux (срез 12-50C P6): ЛЕНИВАЯ сборка на имя
+    /// WG-ноги (дисциплина C8 — как у `VlessTunDialer`); паритет
+    /// mihomo `parser.go:234-248` — обёртка НЕзависима от типа
+    /// адаптера (эталон оборачивает и wireguard-адаптер).
+    wg_smux_pools: HashMap<String, Arc<SmuxDialer>>,
     /// vless-нода → имя несущего `dialer-proxy` (срез 12-40 C23c —
     /// каскад по образцу WG 12-17-ii-b; композиция
     /// `node_composition::vless_carriers`).
@@ -164,6 +182,8 @@ impl CarrierDialer {
             vless,
             pending: wg_templates,
             legs: HashMap::new(),
+            consumed: HashMap::new(),
+            wg_smux_pools: HashMap::new(),
             vless_carriers,
         }
     }
@@ -175,12 +195,164 @@ impl CarrierDialer {
         self.pending.contains_key(proxy) || self.legs.contains_key(proxy)
     }
 
+    /// Активный `smux`-блок WG-ноги (срез 12-50C): консумированный
+    /// шаблон (нога подключена) ИЛИ pending-шаблон (до первого
+    /// диала); `None` — блок не задан / инертен.
+    fn wg_smux_options(&self, proxy: &str) -> Option<SmuxOptions> {
+        self.consumed
+            .get(proxy)
+            .or_else(|| self.pending.get(proxy))
+            .and_then(|template| template.smux.as_ref())
+            .filter(|options| options.enabled)
+            .cloned()
+    }
+
+    /// IPv4 для PLACEHOLDER-цели underlying-диала WG-пула (срез
+    /// 12-50C): паритет — эталонный WG-адаптер резолвит
+    /// placeholder-FQDN resolver-веткой (`wireguard.go:822-830`) и
+    /// открывает стек-TCP на резолвнутый IP. WG-нога — IPv4 only
+    /// (срез 12-17-i): V6-резолв — ЧЕСТНЫЙ отказ (типизированная
+    /// причина, не тихий даунгрейд). Вызывается из фабрики пула —
+    /// НА КАЖДЫЙ underlying-диал (паритет: эталон резолвит
+    /// resolver-веткой WG-адаптера на КАЖДЫЙ `DialContext`);
+    /// блокирующий резолв легален в `spawn_blocking`-фазе фабрики
+    /// (прецедент DNS-пути `resolve_peer_ip`).
+    fn smux_placeholder_ipv4() -> io::Result<std::net::Ipv4Addr> {
+        let addrs: Vec<std::net::SocketAddr> = (
+            aeris_singmux::protocol::SESSION_PLACEHOLDER_DOMAIN,
+            aeris_singmux::protocol::SESSION_PLACEHOLDER_PORT,
+        )
+            .to_socket_addrs()?
+            .collect();
+        addrs
+            .iter()
+            .find(|addr| addr.is_ipv4())
+            .map(|addr| match addr.ip() {
+                IpAddr::V4(v4) => v4,
+                IpAddr::V6(_) => unreachable!("filtered above"),
+            })
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "wg smux: the sing-mux placeholder resolved to IPv6 only (WG leg is IPv4-only)",
+                )
+            })
+    }
+
+    /// Каскадная WG-нога + активный `smux` (пул-форма `pool_shape`)
+    /// — ЧЕСТНЫЙ отказ (граница P7-A3: эндпоинт WG-ноги принадлежит
+    /// транспорту сессии несущего — вложенная каскадная обёртка
+    /// отдельная архитектура; AEONS: тихая инертность недопустима).
+    /// Вызывается ДО потребления ноги (fail-closed: DNS/handshake
+    /// несущего НЕ долбим при отказанной форме).
+    fn wg_cascade_smux_refusal(&self, proxy: &str, pool_shape: bool) -> io::Result<()> {
+        if !pool_shape {
+            return Ok(());
+        }
+        let cascaded = self
+            .pending
+            .get(proxy)
+            .or_else(|| self.consumed.get(proxy))
+            .is_some_and(|template| template.dialer_proxy.is_some());
+        if cascaded && self.wg_smux_options(proxy).is_some() {
+            return Err(io::Error::other(format!(
+                "wg leg '{proxy}': the smux wrapper on a cascaded WG leg is not consumed (the endpoint is owned by the carrier session — P7-A3 boundary)"
+            )));
+        }
+        Ok(())
+    }
+
+    /// WG-пул sing-mux (срез 12-50C P6): ЛЕНИВАЯ сборка на имя
+    /// WG-ноги. Underlying-фабрика — НОВЫЙ TCP-поток внутри туннеля
+    /// на PLACEHOLDER-цель НА КАЖДУЮ сессию (паритет: пул
+    /// `offerNew` диалит через обёрнутый WG-адаптер на константу
+    /// `Destination` = `sp.mux.sing-box.arpa:444`,
+    /// `sing-mux@v0.3.12 client.go:192-198` + `protocol.go:27-30`;
+    /// REAL-цель едет в `StreamRequest` — диалится mux-СЕРВЕРОМ).
+    /// Резолв PLACEHOLDER-FQDN — ВНУТРИ фабрики (на КАЖДЫЙ
+    /// underlying-диал — паритет: эталонный WG-адаптер резолвит
+    /// resolver-веткой на КАЖДЫЙ `DialContext`); СБОРКА пула
+    /// офлайн-безопасна (сети не требует).
+    ///
+    /// # Errors
+    /// Отказ сборки пула (`SmuxDialer::with_factory`); повторный
+    /// вызов — ПЕРВЫЙ пул реестра (дисциплина гонки C8). Резолв
+    /// placeholder'а — на фазе фабрики (не сборки).
+    fn wg_smux_dialer(
+        &mut self,
+        proxy: &str,
+        leg: &Arc<WgLeg>,
+        options: &SmuxOptions,
+    ) -> io::Result<Arc<SmuxDialer>> {
+        if let Some(existing) = self.wg_smux_pools.get(proxy) {
+            return Ok(Arc::clone(existing));
+        }
+        // Фабрика: НОВЫЙ TCP-поток туннеля на сессию. Резолв
+        // placeholder'а + `open_tcp` (блокирующий ack драйвера) —
+        // синхронная фаза: легальна на потоке пайплайна; фабрика
+        // живёт В рантайме (воркеры) — синхронная фаза уезжает в
+        // `spawn_blocking` (честный асинхронный дисциплина-шов; сам
+        // `WgLegCarrierStream` — чистый async-опрос очередей).
+        let leg = Arc::clone(leg);
+        let options_for_build = options.clone();
+        let factory =
+            move |deadline: Duration| -> aeris_singmux::session::BoxStreamFuture<'static> {
+                let leg = Arc::clone(&leg);
+                Box::pin(async move {
+                    // Дедлайн паритета TCPTimeout: синхронная фаза
+                    // открытия (резолв + блокирующий ack драйвера)
+                    // уезжает в `spawn_blocking` (легально: воркеры
+                    // не штормит) и ограничена дедлайном пула.
+                    // Edge-аппроксимация (задокументирована):
+                    // таймаут ОТМЕНЯЕТ будущее, но не блокирующий
+                    // таск — поток внутри туннеля может открыться
+                    // позже (визитёр ack-канала пал — драйверный
+                    // ответ лоссируется; редкий edge дедлайна
+                    // WG-открытия).
+                    let stream = tokio::time::timeout(
+                        deadline,
+                        tokio::task::spawn_blocking(move || {
+                            // Резолв PLACEHOLDER-FQDN — НА КАЖДЫЙ
+                            // underlying-диал (паритет: эталонный
+                            // WG-адаптер резолвит resolver-веткой на
+                            // КАЖДЫЙ `DialContext`; WG IPv4-only —
+                            // V6-резолв честный отказ).
+                            let placeholder_ip = CarrierDialer::smux_placeholder_ipv4()?;
+                            leg.dial_tcp_carrier(
+                                placeholder_ip,
+                                aeris_singmux::protocol::SESSION_PLACEHOLDER_PORT,
+                            )
+                            .map_err(|err| io::Error::other(err.to_string()))
+                        }),
+                    )
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "the wg smux underlying open timed out",
+                        )
+                    })?
+                    .map_err(|err| io::Error::other(err.to_string()))??;
+                    Ok::<Box<dyn aeris_singmux::session::Stream>, io::Error>(Box::new(stream))
+                })
+            };
+        let dialer = Arc::new(
+            SmuxDialer::with_factory(factory, &options_for_build)
+                .map_err(|err| io::Error::other(err.to_string()))?,
+        );
+        Ok(Arc::clone(
+            self.wg_smux_pools.entry(proxy.to_owned()).or_insert(dialer),
+        ))
+    }
+
     /// Нога по имени: ленивый connect при первом диале (шаблон
-    /// потребляется — повторный диал использует кэш). Провал
+    /// потребляется — повторный диал использует кэш; копия
+    /// шаблона живёт в `consumed` — поля `smux`/`dialer_proxy`
+    /// нужны при КАЖДОМ диале, срез 12-50C). Провал
     /// connect — fail-closed io-ошибка (шаблон НЕ возвращается в
     /// pending: повторные попытки долбили бы DNS/handshake —
     /// контракт «fail-closed on any error»).
-    fn ensure_leg(&mut self, name: &str) -> io::Result<&WgLeg> {
+    fn ensure_leg(&mut self, name: &str) -> io::Result<Arc<WgLeg>> {
         if let Some(template) = self.pending.remove(name) {
             let opts = template.leg_options()?;
             let leg = match template.dialer_proxy.as_deref() {
@@ -194,9 +366,12 @@ impl CarrierDialer {
                     WgLeg::from_session(session, opts)?
                 }
             };
-            self.legs.insert(name.to_owned(), leg);
+            self.consumed.insert(name.to_owned(), template);
+            let leg = Arc::new(leg);
+            self.legs.insert(name.to_owned(), Arc::clone(&leg));
+            return Ok(leg);
         }
-        self.legs.get(name).ok_or_else(|| {
+        self.legs.get(name).cloned().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("wg leg: unknown proxy '{name}'"),
@@ -276,7 +451,35 @@ impl ProxyDialer for CarrierDialer {
             let IpAddr::V4(v4) = dst_ip else {
                 return Err(WgLegError::UnsupportedFamily.into_io());
             };
+            // 12-50C: каскадная WG-нога + активный `smux` (пул-
+            // форма) — ЧЕСТНЫЙ отказ ДО потребления ноги (граница
+            // P7-A3: эндпоинт WG-ноги принадлежит транспорту
+            // сессии несущего; fail-closed — DNS/handshake
+            // несущего НЕ долбим).
+            self.wg_cascade_smux_refusal(proxy, true)?;
             let leg = self.ensure_leg(proxy)?;
+            // 12-50C P6: активный `smux` WG-ноги — пул (паритет
+            // `parser.go:234-248`: обёртка НЕзависима от типа
+            // адаптера; underlying = НОВЫЙ TCP-поток внутри
+            // туннеля на PLACEHOLDER-цель на каждую сессию — REAL-
+            // цель едет в `StreamRequest`).
+            if let Some(options) = self.wg_smux_options(proxy) {
+                let dialer = self.wg_smux_dialer(proxy, &leg, &options)?;
+                let target = TargetSpec {
+                    host: v4.to_string(),
+                    port: dst_port,
+                };
+                let stream = self
+                    .handle
+                    .block_on(dialer.dial_tcp(&target))
+                    .map_err(|err| io::Error::other(err.to_string()))?;
+                let (reader, writer) = stream.split();
+                let (bridge, uplink_task, downlink_task) =
+                    spawn_tcp_bridge(&self.handle, reader, writer, DEFAULT_QUEUE_DEPTH);
+                // Производственная дисциплина: задачи детачатся.
+                drop((uplink_task, downlink_task));
+                return Ok(CarrierTcpSession::Bridge(bridge));
+            }
             return Ok(CarrierTcpSession::Wg(leg.dial_tcp(v4, dst_port)?));
         }
         // Каскад `dialer-proxy` (срез 12-40 C23c — паритет mihomo
@@ -316,7 +519,40 @@ impl ProxyDialer for CarrierDialer {
             let IpAddr::V4(v4) = dst_ip else {
                 return Err(WgLegError::UnsupportedFamily.into_io());
             };
+            // 12-50C: каскадная WG-нога + активный `smux` БЕЗ
+            // `only-tcp` (пул-форма) — ЧЕСТНЫЙ отказ ДО потребления
+            // ноги (граница P7-A3); `only-tcp` — пул НЕ строится
+            // (прямая UDP-нога) — отказ НЕ применяется.
+            let pool_shape = self
+                .wg_smux_options(proxy)
+                .is_some_and(|options| !options.only_tcp);
+            self.wg_cascade_smux_refusal(proxy, pool_shape)?;
             let leg = self.ensure_leg(proxy)?;
+            // 12-50C P6: активный `smux` WG-ноги — UDP фреймится в
+            // mux-стрим WG-TCP-сессии пула (паритет
+            // `ListenPacketContext` без `onlyTcp`: underlying —
+            // ВСЕГДА TCP-сессия того же пула); `only-tcp` — UDP
+            // уходит в адаптер ноды напрямую (паритет
+            // `singmux.go:49-52`).
+            if let Some(options) = self.wg_smux_options(proxy)
+                && !options.only_tcp
+            {
+                let dialer = self.wg_smux_dialer(proxy, &leg, &options)?;
+                let target = TargetSpec {
+                    host: v4.to_string(),
+                    port: dst_port,
+                };
+                let stream = self
+                    .handle
+                    .block_on(dialer.dial_udp(&target))
+                    .map_err(|err| io::Error::other(err.to_string()))?;
+                let (reader, writer) = stream.split();
+                let (bridge, uplink_task, downlink_task) =
+                    spawn_udp_bridge(&self.handle, reader, writer, DEFAULT_QUEUE_DEPTH);
+                // Производственная дисциплина: задачи детачатся.
+                drop((uplink_task, downlink_task));
+                return Ok(CarrierUdpSession::Bridge(bridge));
+            }
             return Ok(CarrierUdpSession::Wg(leg.dial_udp(v4, dst_port)?));
         }
         // Каскад `dialer-proxy` (срез 12-40 C23c): UDP-ассоциация
@@ -352,6 +588,10 @@ pub enum CarrierTcpSession {
     Vless(BridgeTcpSession),
     /// Сессия WG-ноги (срез 12-17-iv).
     Wg(WgTcpLeg),
+    /// Мостовая сессия поверх пула sing-mux (срез 12-50C: WG-нога +
+    /// `smux` — пул-ветка; продукт тот же, что и vless-ветки, —
+    /// `BridgeTcpSession` поверх полов обёртки).
+    Bridge(BridgeTcpSession),
 }
 
 impl TcpProxySession for CarrierTcpSession {
@@ -359,6 +599,7 @@ impl TcpProxySession for CarrierTcpSession {
         match self {
             Self::Vless(session) => session.write_payload(buf),
             Self::Wg(session) => session.write_payload(buf),
+            Self::Bridge(session) => session.write_payload(buf),
         }
     }
 
@@ -366,6 +607,7 @@ impl TcpProxySession for CarrierTcpSession {
         match self {
             Self::Vless(session) => session.read_response(buf),
             Self::Wg(session) => session.read_response(buf),
+            Self::Bridge(session) => session.read_response(buf),
         }
     }
 }
@@ -376,6 +618,9 @@ pub enum CarrierUdpSession {
     Vless(BridgeUdpSession),
     /// Путь WG-ноги (срез 12-17-iv).
     Wg(WgUdpLeg),
+    /// Мостовой путь поверх пула sing-mux (срез 12-50C: WG-нога +
+    /// `smux` без `only-tcp` — UDP фреймится в mux-стрим).
+    Bridge(BridgeUdpSession),
 }
 
 impl UdpProxySession for CarrierUdpSession {
@@ -383,6 +628,7 @@ impl UdpProxySession for CarrierUdpSession {
         match self {
             Self::Vless(session) => session.send_payload(buf),
             Self::Wg(session) => session.send_payload(buf),
+            Self::Bridge(session) => session.send_payload(buf),
         }
     }
 
@@ -390,6 +636,7 @@ impl UdpProxySession for CarrierUdpSession {
         match self {
             Self::Vless(session) => session.recv_response(buf),
             Self::Wg(session) => session.recv_response(buf),
+            Self::Bridge(session) => session.recv_response(buf),
         }
     }
 }
@@ -693,5 +940,131 @@ mod tests {
             error.to_string().contains("nope"),
             "отказ атрибутирует имя: {error}"
         );
+    }
+
+    // ===== WG-пул sing-mux (срез 12-50C P6) =====
+
+    /// WG-запись-фикстура с `smux`-блоком (паритет parser.go:
+    /// обёртка НЕзависима от типа адаптера — эталон оборачивает и
+    /// wireguard-адаптер).
+    fn wg_entry_smux(name: &str, server: &str, only_tcp: bool) -> serde_json::Value {
+        let mut entry = wg_entry(name, server);
+        entry["smux"] = serde_json::json!({
+            "enabled": true,
+            "protocol": "smux",
+            "max-connections": 4,
+            "only-tcp": only_tcp,
+        });
+        entry
+    }
+
+    /// Пул WG-ноги собирается ЛЕНИВО и офлайн-безопасно (резолв
+    /// placeholder'а — на фазе фабрики, не сборки): реестр
+    /// name-keyed, повторная сборка — ПЕРВУЮ (дисциплина гонки C8,
+    /// прецедент 12-50B `dialer_cascade_smux_pool_reuse_is_name_keyed`).
+    #[test]
+    fn wg_smux_pool_assembles_offline_name_keyed() {
+        let doc = document(serde_json::json!([wg_entry_smux(
+            "wg-s",
+            "127.0.0.1",
+            false
+        )]));
+        let comp = compose_nodes(&doc).expect("композиция");
+        let (mut dialer, _rt) = test_dialer(comp.wg_nodes().clone());
+        // Опции — из PENDING-шаблона (до потребления ноги).
+        let options = dialer.wg_smux_options("wg-s").expect("активный smux-блок");
+        // Ленивый connect (офлайн: эндпоинт — лупбэк-литерал).
+        let leg = dialer.ensure_leg("wg-s").expect("офлайн-нога");
+        let first = dialer
+            .wg_smux_dialer("wg-s", &leg, &options)
+            .expect("сборка пула офлайн");
+        let second = dialer
+            .wg_smux_dialer("wg-s", &leg, &options)
+            .expect("повторная сборка");
+        assert!(Arc::ptr_eq(&first, &second), "реестр name-keyed");
+        assert_eq!(dialer.wg_smux_pools.len(), 1);
+        // После потребления ноги опции читаются из `consumed`.
+        assert!(dialer.wg_smux_options("wg-s").is_some());
+    }
+
+    /// Каскадная WG-нога + активный `smux` — ЧЕСТНЫЙ отказ ДО
+    /// потребления ноги (граница P7-A3: эндпоинт WG-ноги
+    /// принадлежит транспорту сессии несущего; fail-closed —
+    /// DNS/handshake несущего НЕ долбим).
+    #[test]
+    fn wg_cascade_smux_refuses_before_consuming_the_leg() {
+        let mut entry = wg_entry_smux("wg-c", "127.0.0.1", false);
+        entry["dialer-proxy"] = serde_json::json!("ghost");
+        let doc = document(serde_json::json!([entry]));
+        let comp = compose_nodes(&doc).expect("композиция");
+        let (mut dialer, _rt) = test_dialer(comp.wg_nodes().clone());
+        let error =
+            match dialer.dial_tcp("wg-c", IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)), 443) {
+                Ok(_) => panic!("каскадная WG-нога со smux должна быть отклонена"),
+                Err(error) => error,
+            };
+        assert!(
+            error.to_string().contains("P7-A3"),
+            "отказ атрибутирует границу: {error}"
+        );
+        // Fail-closed: нога НЕ потреблена (шаблон в pending, пула
+        // нет — DNS/handshake несущего не тронуты).
+        assert!(dialer.pending.contains_key("wg-c"));
+        assert!(dialer.legs.is_empty());
+        assert!(dialer.wg_smux_pools.is_empty());
+    }
+
+    /// `only-tcp` + каскад: пул-форма НЕ строится (UDP — прямая
+    /// нога, паритет `singmux.go:49-52`) — отказ P7-A3 НЕ
+    /// применяется; путь доходит до потребления несущего (тут —
+    /// честный отказ «ghost»).
+    #[test]
+    fn wg_cascade_smux_udp_only_tcp_skips_the_refusal() {
+        let mut entry = wg_entry_smux("wg-o", "127.0.0.1", true);
+        entry["dialer-proxy"] = serde_json::json!("ghost");
+        let doc = document(serde_json::json!([entry]));
+        let comp = compose_nodes(&doc).expect("композиция");
+        let (mut dialer, _rt) = test_dialer(comp.wg_nodes().clone());
+        let error =
+            match dialer.dial_udp("wg-o", IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)), 53) {
+                Ok(_) => panic!("офлайн-несущее должно быть отклонено"),
+                Err(error) => error,
+            };
+        assert!(
+            error.to_string().contains("ghost"),
+            "отказ атрибутирует несущее (отказ P7-A3 НЕ применён): {error}"
+        );
+        assert!(
+            !error.to_string().contains("P7-A3"),
+            "only-tcp: пул-форма не строится — граница не срабатывает"
+        );
+        assert!(dialer.wg_smux_pools.is_empty());
+    }
+
+    /// Инертный блок (`enabled: false`) — пул НЕ строится: TCP
+    /// идёт прямой WG-ногой (дисциплина C8: неактивный блок
+    /// инертен ЦЕЛИКОМ).
+    #[test]
+    fn wg_inactive_smux_block_routes_direct_leg() {
+        let mut entry = wg_entry("wg-i", "127.0.0.1");
+        entry["smux"] = serde_json::json!({
+            "enabled": false,
+            "protocol": "smux",
+        });
+        let doc = document(serde_json::json!([entry]));
+        let comp = compose_nodes(&doc).expect("композиция");
+        let (mut dialer, _rt) = test_dialer(comp.wg_nodes().clone());
+        let session = dialer
+            .dial_tcp(
+                "wg-i",
+                IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34)),
+                443,
+            )
+            .expect("диал WG-ноги");
+        assert!(
+            matches!(session, CarrierTcpSession::Wg(_)),
+            "инертный блок — прямая нога"
+        );
+        assert!(dialer.wg_smux_pools.is_empty());
     }
 }
