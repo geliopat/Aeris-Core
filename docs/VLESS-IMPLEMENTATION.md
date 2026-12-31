@@ -67,7 +67,7 @@
 - **XHTTP (splithttp)** 4 режима — реализован в `aeris-xhttp-transport` (PR #29–#34); **XUDP (нативный VLESS UDP)** — реализован этим PR (см. выше); **XMUX** как полноценный транспорт (включая XMUX-XUDP поверх мультиплексированного соединения) — не реализован (XMUX-wiring к hyper-пулу существует в XHTTP-контексте).
 - **Интеграция в `aeris-core`** (продуктовый wiring клиента в network path) — не выполнена; клиент пока используется тестами.
 - **IPv4/IPv6 address vectors** — cross-validation пока покрыт domain-случай; для IP-адресов — отдельный подпункт.
-- **VLESS Encryption 0-RTT** (наблюдение D-29/PR #26) — вне утверждённого набора протоколов; scope не расширяется.
+- **VLESS Encryption 0-RTT** (наблюдение D-29/PR #26) — ~~вне утверждённого набора протоколов; scope не расширяется~~. **Актуализация (M-10, 31.12):** решение владельца 31.12 — паритет-набор; P5 реализован (трек закрыт 12-49A/B/C, коммит `5b5d877`, `aeris-connect/src/lib.rs:1089-1107`); `tls:false` → Unsupported — задокументированное отклонение (12-49C); Plaintext+encryption — кандидат P-queue (решение владельца).
 - Interop-стенд проверяет профили VLESS over raw TCP+TLS, over XHTTP h1, over XHTTP/3 (h3) и VLESS UDP (этот PR); REALITY-профиль — `aeris-reality` (см. REALITY-IMPLEMENTATION.md).
 
 ## Источник

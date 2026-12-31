@@ -2255,6 +2255,12 @@ impl ConfigDocument {
             // (D-34-монитор: their shapes were not verified against
             // the pinned sources; they ride a later slice, the
             // lan-controller fixture comment is the precedent).
+            // D-70 (границы владельца, M-23): `tls`, `tuic-server`,
+            // `iptables`, `clash-for-android` (отложенный
+            // серверный/платформенный режим) и легаси `ss-config`/
+            // `vmess-config` — ВНЕ CHECKED намеренно (честный
+            // unchecked-счётчик); `geodata-loader` — граница, не
+            // нужно (стратегий у Aeris нет).
             "sniffer",
             "sub-rules",
             "ntp",
