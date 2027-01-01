@@ -29,12 +29,16 @@
 pub mod client;
 pub mod download;
 pub mod h2_chromium;
+/// Персистентная h2-сессия (паритет-фоллоу-аут 4б): стримы-обмены
+/// мультиплексируются по одному долгоживущему соединению.
+pub mod h2_persistent;
 pub mod h3;
 pub mod stream;
 pub mod xmux;
 
 pub use client::{HttpClient, HttpClientConfig, build_http_request};
 pub use download::{DownloadOrchestrator, DownloadSettingsConfig};
+pub use h2_persistent::H2PersistentSession;
 pub use h3::{H3Client, H3ClientConfig, H3Downlink, H3Guard, H3StreamSession, StreamUpSessionH3};
 pub use stream::{BoxedBody, BytesBody, StreamBody, StreamUpSessionH2, UplinkGuard, box_body};
 pub use xmux::{XmuxConfig, XmuxManager, XmuxPermit};

@@ -1,7 +1,8 @@
 //! XMUX `reuse-settings`: пул ног с персистентными соединениями —
-//! паритет-фоллоу-аут 4а (решение владельца 01.01: «A — полный
+//! паритет-фоллоу-аут 4а+4б (решение владельца 01.01: «A — полный
 //! паритет», владение — «владелец-вызывающий», темп — «4а сейчас +
-//! 4б позже»).
+//! 4б позже»; 4б — сохранение туннелей + h2-мультиплексия
+//! reality-ноги, решение владельца 01.01: узлы 1/2 — (а)+(а)).
 //!
 //! ## Семантика эталона (mihomo `af0c8cd6`, `transport/xhttp/reuse.go`)
 //!
@@ -36,22 +37,28 @@
 //! - **Rustls-нога**: пулируемая единица = `HttpClient` (hyper сам
 //!   мультиплексит h2-стримы по пулу соединений — механика эталона
 //!   на уровне транспорта);
-//! - **Reality-нога (4а — промежуточное состояние)**: пул — УЧЁТ
-//!   (лимиты/счётчики/TTL применяются ТОЧНО как эталон), но каждая
-//!   аренда = свежий рекорд-туннель (сохранение туннеля +
-//!   h2-мультиплексия — срез 4б);
+//! - **Reality-нога (4б)**: пулируемая единица =
+//!   [`RealityLeg`] — ПЕРСИСТЕНТНЫЙ рекорд-туннель + h2-сессия
+//!   поверх (стримы-обмены мультиплексируются по одному
+//!   соединению — механика эталона: запись пула = персистентный
+//!   транспорт, @ `vless.go:674-724` reality обёрнута на уровне
+//!   соединения). Установка туннеля ЛЕНИВАЯ — при первом консументе,
+//!   ВНЕ лока пула (`PoolMaker` синхронен — паритет `reuse.go:211`);
+//!   сессии БЕЗ `reuse-settings` сохраняют дисциплину 3/4а (свежий
+//!   туннель на операцию — строгий паритет: mihomo без пула создаёт
+//!   НОВЫЙ транспорт на каждый `Dial*` @ `client.go:334-341`);
 //! - **Владение**: пул принадлежит вызывающей стороне (TUN-мост —
 //!   пер-нодовый, ключ — имя ноды; решение владельца «владелец-
 //!   вызывающий»); сессия берёт аренду на время жизни сессии
 //!   (дроп сессии = release).
 //!
-//! ## Границы 4а (задокументированы честно)
+//! ## Границы (задокументированы честно)
 //!
 //! - `h-keep-alive-period` — РАЗОБРАН И ВАЛИДИРОВАН, но ДОРМАНТЕН
 //!   в рантайме: семантика эталона (Xray `splithttp/dialer.go:183-207`
 //!   — h2 `ReadIdleTimeout`/PING-период) не имеет экспорта в нашем
 //!   h2-стекe (hyper-клиент + кастомный h2-драйвер без PING-idle);
-//!   кандидат 4б/отдельного среза с проверкой поверхности (молчаливая
+//!   кандидат отдельного среза с проверкой поверхности (молчаливая
 //!   инертность недопустима — фиксация здесь).
 //! - Edge-разрешение эталона: корневой блок ПРИСУТСТВУЕТ, download-
 //!   блок есть, вложенного `reuse-settings` НЕТ — эталон
@@ -70,18 +77,19 @@
 //! Пул строится [`crate::xhttp_pool_for_node`] (одна функция —
 //! материалы клиента не дублируются с конструктором сессии) и
 //! владеется TUN-мостом (`aeris-core::tun_bridge`, пер-нодовый
-//! HashMap). Прочие точки вызова `connect_node`-семейства в 4а
-//! передают `None` (промежуточное состояние: в эталоне пул
-//! разделяется ВСЕМИ потребителями outbound — фиксация честная).
+//! HashMap). Прочие точки вызова `connect_node`-семейства (не-TUN
+//! пути: smux-фабрика, фетч, диагностика) по-прежнему передают
+//! `None` (граница честная — док `XHTTP-IMPLEMENTATION`: в эталоне
+//! пул разделяется ВСЕМИ потребителями outbound).
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use aeris_xhttp::SystemRng;
 use aeris_xhttp::range::Range;
-use aeris_xhttp_transport::HttpClient;
+use aeris_xhttp::{RequestTarget, SystemRng};
+use aeris_xhttp_transport::{H2PersistentSession, HttpClient};
 
 use crate::ConnectError;
 
@@ -177,6 +185,159 @@ pub(crate) fn parse_xmux_block(
     }))
 }
 
+// ===================== reality-исполнитель (4б) =====================
+
+/// Reality-исполнитель пулируемой записи: ПЕРСИСТЕНТНЫЙ рекорд-
+/// туннель + h2-сессия поверх (паритет-фоллоу-аут 4б).
+///
+/// ## Семантика эталона (mihomo `af0c8cd6`)
+///
+/// Запись пула `ReuseManager` — персистентный транспорт
+/// (`http.RoundTripper`): сессии шарят транспорт записи
+/// (@ `client.go:334-341` `getTransport`), h2-мультиплексия
+/// стримов по одному соединению — механика Go-транспорта.
+/// REALITY-обёртка (@ `vless.go:674-724` `makeTransport`/`wrapTLS`)
+/// живёт на уровне СОЕДИНЕНИЯ → пулируемая запись reality-ноги =
+/// reality-обёрнутое персистентное соединение.
+///
+/// ## Ленивая установка (ограничение 4а)
+///
+/// `PoolMaker` СИНХРОНЕН и вызывается ПОД `std Mutex`-локом пула
+/// (паритет `m.maker()` внутри `mu` @ `reuse.go:211`) — сетевой I/O
+/// под локом невозможен. Поэтому запись держит ШАБЛОН (материалы
+/// рекорд-конфига — захвачены ОДИН раз на ноду фабрикой), а туннель
+///+h2-сессия устанавливаются ЛЕНИВО при первом консументе ВНЕ лока
+/// пула (установочный мутекс НА запись: первый консумент платит
+/// хендшейк, конкурентные ЖДУТ — окно гонки = длительность
+/// хендшейка).
+///
+/// ## Смерть соединения
+///
+/// Мёртвая сессия (драйв-задача [`H2PersistentSession`] завершилась:
+/// GOAWAY / ошибка рекорда / TCP) НЕ разрушает запись — следующий
+/// консумент устанавливает НОВЫЙ туннель (семантика эталона: Go-
+/// транспорт переподключается внутренне, бюджет/TTL-счётчики записи
+/// продолжают действовать).
+pub struct RealityLeg {
+    /// Материалы рекорда (захвачены фабрикой ОДИН раз на ноду).
+    config: aeris_reality::RealityConfig,
+    /// Установленная сессия (`None` — не установлена / мертва и
+    /// ждёт переустановки).
+    session: Mutex<Option<Arc<H2PersistentSession>>>,
+    /// Установочный мутекс НА запись (сетевой I/O — ВНЕ лока пула).
+    install_lock: tokio::sync::Mutex<()>,
+    /// Таргет установки: первый установившийся консумент фиксирует
+    /// таргет туннеля (позднейшие консументы переиспользуют туннель
+    /// — пер-операционные таргеты не переставляют соединение;
+    /// паритет: пулированный транспорт эталона держит ОДНО адресное
+    /// направление диала).
+    install_target: Mutex<Option<RequestTarget>>,
+}
+
+impl RealityLeg {
+    /// Новый исполнитель (материалы — ОДИН раз на ноду).
+    pub fn new(config: aeris_reality::RealityConfig) -> Self {
+        Self {
+            config,
+            session: Mutex::new(None),
+            install_lock: tokio::sync::Mutex::new(()),
+            install_target: Mutex::new(None),
+        }
+    }
+
+    /// Консумент ноги: персистентная h2-сессия (установка — ЛЕНИВАЯ,
+    /// при первом вызове; конкурентные консументы ждут установку —
+    /// один туннель на запись).
+    ///
+    /// `target` — таргет ПЕРВОЙ установки (позднейшие вызовы
+    /// переиспользуют установленный туннель — таргет не меняется);
+    /// `handshake_deadline` — дедлайн рекорд-хендшейка (семантика
+    /// [`aeris_reality::reality_dial`]: дедлайн ноги = хендшейк).
+    ///
+    /// # Errors
+    /// [`ConnectError::XHttp`] — TCP-фаза / h2-хендшейк;
+    /// [`ConnectError::Reality`] — рекорд-хендшейк.
+    pub async fn session(
+        &self,
+        target: &RequestTarget,
+        handshake_deadline: Instant,
+    ) -> Result<Arc<H2PersistentSession>, ConnectError> {
+        if let Some(session) = self.live_session() {
+            return Ok(session);
+        }
+        // Гонка «два первых консумента»: установочный мутекс НА
+        // запись — второй ЖДЁТ, затем видит установленную сессию.
+        let _install = self.install_lock.lock().await;
+        if let Some(session) = self.live_session() {
+            return Ok(session);
+        }
+        // Таргет установки: первый установившийся побеждает.
+        let install_target = {
+            let mut stored = self
+                .install_target
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            stored.get_or_insert_with(|| target.clone()).clone()
+        };
+        // Установка — ВНЕ лока пула (сетевой I/O): TCP + рекорд-
+        // хендшейк + h2-хендшейк.
+        let tunnel = dial_reality_tunnel(&install_target, &self.config, handshake_deadline).await?;
+        let session = Arc::new(
+            H2PersistentSession::open(tunnel, None)
+                .await
+                .map_err(ConnectError::XHttp)?,
+        );
+        *self.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&session));
+        Ok(session)
+    }
+
+    /// Живая сессия записи (`None` — не установлена или мертва:
+    /// мёртвая сессия переустанавливается следующим консументом —
+    /// запись живёт).
+    fn live_session(&self) -> Option<Arc<H2PersistentSession>> {
+        let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let session = guard.as_ref()?;
+        if session.is_dead() {
+            return None;
+        }
+        Some(Arc::clone(session))
+    }
+}
+
+/// ONE reality-нога: TCP к таргету (дисциплина авторити — паритет
+/// сессионного пути: "host:port", порт после последнего
+/// двоеточия — IPv6-литералы корректно; голый хост → 443) →
+/// рекорд-памп ([`aeris_reality::reality_dial`]).
+///
+/// Единый источник для пулируемого исполнителя ([`RealityLeg`]) и
+/// сессионной дисциплины без пула ([`crate::xhttp_session::LegBackend`]
+/// — каждая операция — НОВЫЙ туннель).
+///
+/// # Errors
+/// [`ConnectError::XHttp`] — ошибка транспорта на TCP-фазе /
+/// невалидный порт; [`ConnectError::Reality`] — отказ рекорд-
+/// хендшейка.
+pub(crate) async fn dial_reality_tunnel(
+    target: &RequestTarget,
+    config: &aeris_reality::RealityConfig,
+    handshake_deadline: Instant,
+) -> Result<aeris_reality::RealityTunnel, ConnectError> {
+    let (host, port): (String, u16) = match target.host.rsplit_once(':') {
+        Some((h, p)) => (
+            h.trim_matches(['[', ']']).to_owned(),
+            p.parse()
+                .map_err(|_| ConnectError::XHttp(aeris_xhttp::Error::InvalidUrl))?,
+        ),
+        None => (target.host.trim_matches(['[', ']']).to_owned(), 443),
+    };
+    let tcp = tokio::net::TcpStream::connect((host.as_str(), port))
+        .await
+        .map_err(|_| ConnectError::XHttp(aeris_xhttp::Error::Transport))?;
+    aeris_reality::reality_dial(tcp, config.clone(), handshake_deadline)
+        .await
+        .map_err(ConnectError::Reality)
+}
+
 // ===================== пул-ядро (семантика `ReuseManager`) =====================
 
 /// Пулируемая нога сессии (исполнитель).
@@ -185,10 +346,9 @@ pub enum PooledLeg {
     /// Rustls-нога: общий `HttpClient` (hyper-пул соединений +
     /// h2-мультиплексия — механика переиспользования эталона).
     Rustls(Arc<HttpClient>),
-    /// Reality-нога (4а — промежуточное состояние): УЧЁТ без
-    /// сохранённого туннеля (каждая операция — свежий рекорд-
-    /// туннель; сохранение + h2-мультиплексия — срез 4б).
-    Reality,
+    /// Reality-нога (4б): персистентный туннель + h2-мультиплексия —
+    /// ленивая установка при первом консументе (ВНЕ лока пула).
+    Reality(Arc<RealityLeg>),
 }
 
 /// Фабрика записей пула (материалы захвачены вызывающей стороной —
@@ -582,9 +742,21 @@ mod tests {
         Range { from, to }
     }
 
-    /// Фабрика-заглушка (реальность — учёт без исполнителя).
+    /// Фабрика-заглушка (реальность: исполнитель с материалами —
+    /// таргет устанавливается консументом при первой аренде).
     fn reality_maker() -> PoolMaker {
-        Arc::new(|| Ok(PooledLeg::Reality))
+        Arc::new(|| {
+            Ok(PooledLeg::Reality(Arc::new(RealityLeg::new(
+                aeris_reality::RealityConfig {
+                    public_key: [0u8; 32],
+                    short_id: [0u8; 8],
+                    server_name: "a.test".to_owned(),
+                    fingerprint: None,
+                    max_time_diff_secs: 60,
+                    cipher_suite: None,
+                },
+            ))))
+        })
     }
 
     fn pool(settings: &XmuxSettings) -> Arc<XhttpPool> {
@@ -822,10 +994,33 @@ mod tests {
 
     #[test]
     fn pool_pooled_leg_reality_variant() {
-        // Reality-нога (4а): учёт без исполнителя — нога без данных.
+        // Reality-нога (4б): исполнитель записи — ленивая установка
+        // (туннель — при первом консументе, вне лока пула).
         let p = pool(&settings());
         let g = XhttpPool::acquire_upload(&p).expect("acquire");
-        assert!(matches!(g.leg(), PooledLeg::Reality));
+        assert!(matches!(g.leg(), PooledLeg::Reality(_)));
         drop(g);
+    }
+
+    #[test]
+    fn pool_reality_leg_identity_shared() {
+        // Одна запись — ОДИН исполнитель: повторные аренды той же
+        // записи дают тот же `Arc<RealityLeg>` (паритет: сессии
+        // шарят транспорт записи @ `client.go:334-341`).
+        let s = settings();
+        let p = pool(&s);
+        let g1 = XhttpPool::acquire_upload(&p).expect("acquire 1");
+        let ptr1 = match g1.leg() {
+            PooledLeg::Reality(leg) => Arc::as_ptr(leg),
+            PooledLeg::Rustls(_) => panic!("reality leg"),
+        };
+        drop(g1); // запись живёт (лимиты не выбраны — release не закрывает)
+        let g2 = XhttpPool::acquire_upload(&p).expect("acquire 2");
+        let ptr2 = match g2.leg() {
+            PooledLeg::Reality(leg) => Arc::as_ptr(leg),
+            PooledLeg::Rustls(_) => panic!("reality leg"),
+        };
+        assert_eq!(ptr1, ptr2, "та же запись пула — тот же исполнитель");
+        drop(g2);
     }
 }

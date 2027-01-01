@@ -40,17 +40,19 @@
 //!   хендла. Профиль h2 — текущая дисциплина сессионного пути
 //!   (`with_tls_config` → профиль не резолвится; расхождение с
 //!   single-exchange формами — существующее, вне scope среза).
-//! - XMUX `reuse-settings` — проведён (паритет-фоллоу-аут 4а —
+//! - XMUX `reuse-settings` — проведён (паритет-фоллоу-ауты 4а+4б —
 //!   решение владельца 01.01 «A — полный паритет»): пул ног ноды
 //!   ([`crate::xhttp_pool`], семантика mihomo `ReuseManager`)
 //!   передаётся в сессию опциональным параметром (владение —
 //!   вызывающая сторона; TUN-мост — пер-нодовый). Аренда ноги — на
 //!   время жизни сессии (дроп сессии = release записи — паритет
 //!   `ReuseTransport.Close` @ `reuse.go:45-51`: возврат, НЕ
-//!   закрытие). Промежуточное состояние 4а (честная фиксация — док
-//!   [`crate::xhttp_pool`]): REALITY-нога — аренда через УЧЁТ
-//!   (лимиты/счётчики/TTL — ТОЧНО эталон), туннель свежий на
-//!   операцию (сохранение + h2-мультиплексия — срез 4б);
+//!   закрытие). Reality-нога (4б): запись пула —
+//!   [`crate::xhttp_pool::RealityLeg`] — ПЕРСИСТЕНТНЫЙ рекорд-
+//!   туннель + h2-мультиплексия (все обмены сессии — стримы одного
+//!   соединения; механика эталона: запись = персистентный
+//!   транспорт); сессии БЕЗ `reuse-settings` — дисциплина 3/4а
+//!   (свежий туннель на операцию — строгий паритет);
 //!   `h-keep-alive-period` дормантен; при отсутствии вложенного
 //!   `reuse-settings` download-сторона едет на upload-аренде
 //!   (`onlyRoundTripper`-семантика @ `client.go:336`).
@@ -99,7 +101,7 @@ use aeris_xhttp_transport::h2_chromium::{
 };
 use aeris_xhttp_transport::stream::UplinkGuard;
 
-use crate::xhttp_pool::{PoolGuard, PooledLeg, XhttpPool};
+use crate::xhttp_pool::{PoolGuard, PooledLeg, RealityLeg, XhttpPool};
 use crate::{ConnectError, NodeResolver, NodeSpec};
 
 /// Дедлайн открытия сессии (ответ-заголовки) — паритет
@@ -448,20 +450,29 @@ impl PacketUpAccumulator {
 ///   (паритет обёртки на уровне соединения эталона:
 ///   `makeTransport`/`streamTLSConn` @ `vless.go:674-724`/`:308-340`;
 ///   xhttp-клиент reality-агностичен — обёртка живёт на слое
-///   композиции).
+///   композиции); дисциплина БЕЗ пула (строгий паритет: mihomo без
+///   `reuse-settings` создаёт НОВЫЙ транспорт на каждый `Dial*` @
+///   `client.go:334-341`);
+/// - [`LegBackend::RealityPooled`] — пулируемая нога (паритет-
+///   фоллоу-аут 4б): [`RealityLeg`] — ПЕРСИСТЕНТНЫЙ рекорд-туннель +
+///   h2-сессия поверх; все обмены сессии — НОВЫЕ стримы на ОДНОМ
+///   соединении (механика эталона: запись пула = персистентный
+///   транспорт, сессии шарят его @ `client.go:334-341`).
 ///
 /// Дедлайн ноги ограничивает ТОЛЬКО хендшейк рекорда (семантика
 /// [`aeris_reality::reality_dial`]); туннель живёт до дропа хендла
 /// вызывающей стороной. Профиль h2 — `None` (дисциплина сессионного
 /// пути: `with_tls_config` профиль не резолвится — расхождение с
 /// single-exchange формами существующее, вне scope среза).
-/// `Rustls` — в `Arc`: пулируемая нога (паритет-фоллоу-аут 4а) —
-/// запись пула держит `Arc<HttpClient>`; сессия/POST-цикл клонируют
-/// ссылку (аренда пула — до дропа сессии; гонка «освободили запись,
-/// а клиент ещё жив» безопасна: `Arc` держит исполнителя).
+/// `Rustls`/`RealityPooled` — в `Arc`: пулируемая нога (паритет-
+/// фоллоу-ауты 4а/4б) — запись пула держит исполнителя; сессия/
+/// POST-цикл клонируют ссылку (аренда пула — до дропа сессии; гонка
+/// «освободили запись, а исполнитель ещё жив» безопасна: `Arc`
+/// держит исполнителя).
 enum LegBackend {
     Rustls(Arc<HttpClient>),
     Reality(aeris_reality::RealityConfig),
+    RealityPooled(Arc<RealityLeg>),
 }
 
 impl LegBackend {
@@ -479,20 +490,10 @@ impl LegBackend {
         config: &aeris_reality::RealityConfig,
         handshake_deadline: std::time::Instant,
     ) -> Result<aeris_reality::RealityTunnel, ConnectError> {
-        let (host, port): (String, u16) = match target.host.rsplit_once(':') {
-            Some((h, p)) => (
-                h.trim_matches(['[', ']']).to_owned(),
-                p.parse()
-                    .map_err(|_| ConnectError::XHttp(aeris_xhttp::Error::InvalidUrl))?,
-            ),
-            None => (target.host.trim_matches(['[', ']']).to_owned(), 443),
-        };
-        let tcp = tokio::net::TcpStream::connect((host.as_str(), port))
-            .await
-            .map_err(|_| ConnectError::XHttp(aeris_xhttp::Error::Transport))?;
-        aeris_reality::reality_dial(tcp, config.clone(), handshake_deadline)
-            .await
-            .map_err(ConnectError::Reality)
+        // Единый источник диала ноги (таргет/авторити-дисциплина):
+        // [`crate::xhttp_pool::dial_reality_tunnel`] — тот же хелпер
+        // у пулируемого исполнителя ([`RealityLeg`], 4б).
+        crate::xhttp_pool::dial_reality_tunnel(target, config, handshake_deadline).await
     }
 
     /// ONE full-duplex обмен stream-one: тело — канал uplink, ответ —
@@ -515,6 +516,18 @@ impl LegBackend {
                 let tunnel =
                     Self::reality_leg(target, config, std::time::Instant::now() + deadline).await?;
                 h2_open_with_profile(tunnel, request, Some(body_rx), deadline, None)
+                    .await
+                    .map_err(ConnectError::XHttp)
+            }
+            // 4б: стрим на ШАРОЙ персистентной сессии записи пула
+            // (соединение — одно на все обмены сессии).
+            Self::RealityPooled(leg) => {
+                let request = build_h2_request(prepared, target).map_err(ConnectError::XHttp)?;
+                let session = leg
+                    .session(target, std::time::Instant::now() + deadline)
+                    .await?;
+                session
+                    .open_stream(request, Some(body_rx), deadline)
                     .await
                     .map_err(ConnectError::XHttp)
             }
@@ -543,6 +556,18 @@ impl LegBackend {
                     h2_open_with_profile(tunnel, request, None, deadline, None)
                         .await
                         .map_err(ConnectError::XHttp)?;
+                Ok((status, downlink))
+            }
+            // 4б: GET-стрим на ШАРОЙ персистентной сессии записи.
+            Self::RealityPooled(leg) => {
+                let request = build_h2_request(prepared, target).map_err(ConnectError::XHttp)?;
+                let session = leg
+                    .session(target, std::time::Instant::now() + deadline)
+                    .await?;
+                let (status, downlink, _no_uplink) = session
+                    .open_stream(request, None, deadline)
+                    .await
+                    .map_err(ConnectError::XHttp)?;
                 Ok((status, downlink))
             }
         }
@@ -574,11 +599,14 @@ impl LegBackend {
                     .map_err(ConnectError::XHttp)?;
                 Ok(session.into_parts())
             }
-            Self::Reality(_) => {
-                // Reality: обе ноги — РАЗДЕЛЬНЫЕ рекорд-туннели
+            Self::Reality(_) | Self::RealityPooled(_) => {
+                // Reality (4а): обе ноги — РАЗДЕЛЬНЫЕ рекорд-туннели
                 // (паритет эталона: два независимых DialContext;
                 // дисциплина — та же, что у download-разделения:
-                // GET-статус до старта POST).
+                // GET-статус до старта POST). RealityPooled (4б): обе
+                // ноги — СТРИМЫ ОДНОГО шаринг-соединения (механика
+                // эталона: `onlyRoundTripper` @ `client.go:336` —
+                // один транспорт на обе стороны); дисциплина — та же.
                 let (_status, downlink) =
                     self.downlink_open(get_prepared, target, deadline).await?;
                 let guard = self.spawn_uplink(post_prepared, target, body_rx)?;
@@ -619,6 +647,23 @@ impl LegBackend {
                 });
                 Ok(UplinkGuard::new(handle))
             }
+            // 4б: аплинк — СТРИМ на шаринг-персистентной сессии
+            // записи пула; соединение держит драйв-задача сессии
+            // (не эта задача). Дисциплина fire-and-forget — та же
+            // (задача глотает ошибки; аборт гварда = RST_STREAM
+            // стрима — соединение живо).
+            Self::RealityPooled(leg) => {
+                let up_req = build_h2_request(prepared, target).map_err(ConnectError::XHttp)?;
+                let leg = Arc::clone(leg);
+                let target = target.clone();
+                let handle = tokio::spawn(async move {
+                    let deadline = std::time::Instant::now() + SESSION_OPEN_DEADLINE;
+                    if let Ok(session) = leg.session(&target, deadline).await {
+                        let _ = session.uplink_fire_and_forget(up_req, body_rx).await;
+                    }
+                });
+                Ok(UplinkGuard::new(handle))
+            }
         }
     }
 
@@ -645,6 +690,22 @@ impl LegBackend {
                 let tunnel =
                     Self::reality_leg(target, config, std::time::Instant::now() + deadline).await?;
                 h2_exchange_with_profile(tunnel, request, body, min_bytes, deadline, None)
+                    .await
+                    .map_err(ConnectError::XHttp)?;
+                Ok(())
+            }
+            // 4б: POST — НОВЫЙ стрим на шаринг-персистентной сессии
+            // записи пула (каждая итерация POST-цикла — стрим, а не
+            // соединение; мёртвая сессия переустанавливается
+            // следующим консументом — [`RealityLeg`]).
+            Self::RealityPooled(leg) => {
+                let request = build_h2_request(prepared, target).map_err(ConnectError::XHttp)?;
+                let body = prepared_body(prepared).map_err(ConnectError::XHttp)?;
+                let session = leg
+                    .session(target, std::time::Instant::now() + deadline)
+                    .await?;
+                session
+                    .exchange(request, body, min_bytes, deadline)
                     .await
                     .map_err(ConnectError::XHttp)?;
                 Ok(())
@@ -795,19 +856,20 @@ fn build_session_id(mode: Mode, settings: &XHttpSettings) -> Result<String, Conn
 /// отдельный таргет/настройки/исполнитель для нисходящего GET;
 /// аплинк — на основной стороне (топологии — док модуля).
 ///
-/// `pool` — пул ног ноды (паритет-фоллоу-аут 4а — mihomo
+/// `pool` — пул ног ноды (паритет-фоллоу-ауты 4а+4б — mihomo
 /// `NewClient` @ `vless.go:923`): сессия берёт АРЕНДУ записи на
 /// время жизни (дроп сессии = release — паритет
 /// `ReuseTransport.Close` @ `reuse.go:45-51`). Rustls-нога —
 /// `HttpClient` из записи пула (переиспользование соединений
-/// между сессиями — механика hyper-пула); REALITY-нога (4а —
-/// промежуточное состояние): аренда через УЧЁТ, туннель свежий на
-/// операцию (сохранение + h2-мультиплексия — срез 4б; док модуля
-/// [`crate::xhttp_pool`]). Download-сторона: вложенное ядро пула —
-/// отдельная аренда; ИНАЧЕ — разделение upload-аренды без права
-/// закрытия (`onlyRoundTripper`-семантика `getTransport` @
-/// `client.go:336`). `None` — пул не запрошен (дисциплина прежняя:
-/// свежие исполнители).
+/// между сессиями — механика hyper-пула); REALITY-нога (4б) —
+/// [`crate::xhttp_pool::RealityLeg`]: персистентный туннель +
+/// h2-мультиплексия (обмены сессии — стримы одного соединения;
+/// док модуля [`crate::xhttp_pool`]). Download-сторона: вложенное
+/// ядро пула — отдельная аренда; ИНАЧЕ — разделение upload-аренды
+/// без права закрытия (`onlyRoundTripper`-семантика `getTransport`
+/// @ `client.go:336`). `None` — пул не запрошен (дисциплина
+/// прежняя: свежие исполнители — строгий паритет: mihomo без
+/// `reuse-settings` создаёт НОВЫЙ транспорт на каждый `Dial*`).
 ///
 /// # Errors
 /// [`ConnectError::XHttp`] — валидация опций/wire-формат/открытие
@@ -890,32 +952,59 @@ pub async fn connect_xhttp_session(
         host: addr.to_string(),
     };
     // 8. Исполнитель основной стороны. Пул-аренда (паритет-
-    //    фоллоу-аут 4а): запись пула — на время жизни сессии
+    //    фоллоу-ауты 4а/4б): запись пула — на время жизни сессии
     //    (дроп = release — паритет `ReuseTransport.Close` @
-    //    `reuse.go:45-51`). REALITY (паритет-фоллоу-аут 3): рекорд-
-    //    памп — КАЖДАЯ нога поднимает НОВОЕ TCP-соединение к
-    //    таргету и оборачивает туннелем рекорд-слоя (паритет обёртки
-    //    на уровне соединения эталона); rustls-клиент НЕ строится —
-    //    ноги его не используют (честная ресурсная дисциплина;
-    //    публичная сигнатура не меняется — `tls` инертен для reality-
-    //    сессий). Пул (4а — промежуточное состояние): аренда через
-    //    УЧЁТ (лимиты/счётчики/TTL — ТОЧНО эталон), туннель свежий
-    //    на операцию (сохранение + h2-мультиплексия — срез 4б; док
-    //    [`crate::xhttp_pool`]). Иначе — текущая дисциплина сессии
-    //    (паритет `connect_xhttp`: alpn/fingerprint/SNI); пул —
-    //    аренда rustls-ноги из записи (гипер мультиплексит h2-стримы
+    //    `reuse.go:45-51`). REALITY без пула — дисциплина 3/4а:
+    //    КАЖДАЯ нога поднимает НОВОЕ TCP-соединение к таргету и
+    //    оборачивает туннелем рекорд-слоя (паритет обёртки на уровне
+    //    соединения эталона); строгий паритет — mihomo без
+    //    `reuse-settings` создаёт НОВЫЙ транспорт на каждый `Dial*`
+    //    @ `client.go:334-341`. rustls-клиент НЕ строится — ноги его
+    //    не используют (честная ресурсная дисциплина; публичная
+    //    сигнатура не меняется — `tls` инертен для reality-сессий).
+    //    REALITY С пулом (4б) — [`LegBackend::RealityPooled`]:
+    //    персистентный туннель + h2-мультиплексия записи пула
+    //    (механика эталона: запись = персистентный транспорт, сессии
+    //    шарят его @ `client.go:334-341`); пре-установка при
+    //    конструировании (таргет известен — шов резолвит ДО ног;
+    //    ошибка установки = отказ конструирования сессии — тот же
+    //    класс, что и отказ ноги в первой операции). Иначе — аренда
+    //    rustls-ноги из записи (гипер мультиплексит h2-стримы
     //    по пулу соединений — механика переиспользования эталона).
     let mut pool_guard: Option<PoolGuard> = None;
     // Клиент rustls-основной ноги (если нога — rustls): источник
     // РАЗДЕЛЯЕМОЙ аренды download-стороны (`onlyRoundTripper` @
     // `client.go:336` — тот же исполнитель без права закрытия).
     let mut upload_client: Option<Arc<HttpClient>> = None;
+    // 4б: reality-нога пула — источник разделения download-стороны
+    // без вложенного блока (`onlyRoundTripper`-семантика).
+    let mut upload_leg: Option<Arc<RealityLeg>> = None;
     let backend = match reality_config.as_ref() {
         Some(config) => {
             if let Some(p) = pool.as_ref() {
-                pool_guard = Some(XhttpPool::acquire_upload(p)?);
+                let guard = XhttpPool::acquire_upload(p)?;
+                let leg = match guard.leg() {
+                    PooledLeg::Reality(leg) => Arc::clone(leg),
+                    // Пул строится ИЗ ТОЙ ЖЕ спеки
+                    // (`xhttp_pool_for_node`): reality-флаг совпадает
+                    // — ветка недостижима (защитная — fail-closed).
+                    PooledLeg::Rustls(_) => {
+                        return Err(ConnectError::InvalidField(
+                            "xhttp pool leg type (pool built from the same node spec)",
+                        ));
+                    }
+                };
+                // Пре-установка: таргет — основной (шов M-15б-2
+                // резолвит ДО ног); ленивая установка — внутри
+                // [`RealityLeg::session`].
+                leg.session(&target, std::time::Instant::now() + SESSION_OPEN_DEADLINE)
+                    .await?;
+                upload_leg = Some(Arc::clone(&leg));
+                pool_guard = Some(guard);
+                LegBackend::RealityPooled(leg)
+            } else {
+                LegBackend::Reality(config.clone())
             }
-            LegBackend::Reality(config.clone())
         }
         None => match pool.as_ref() {
             Some(p) => {
@@ -933,7 +1022,7 @@ pub async fn connect_xhttp_session(
                     // Пул строится ИЗ ТОЙ ЖЕ спеки
                     // (`xhttp_pool_for_node`): reality-флаг совпадает
                     // — ветка недостижима (защитная — fail-closed).
-                    PooledLeg::Reality => {
+                    PooledLeg::Reality(_) => {
                         return Err(ConnectError::InvalidField(
                             "xhttp pool leg type (pool built from the same node spec)",
                         ));
@@ -1021,8 +1110,27 @@ pub async fn connect_xhttp_session(
                             (PooledLeg::Rustls(client), None) => {
                                 LegBackend::Rustls(Arc::clone(client))
                             }
-                            (_, Some(config)) => LegBackend::Reality(config.clone()),
-                            (PooledLeg::Reality, None) => {
+                            // 4б: пулируемая reality-нога — пре-
+                            // установка с download-таргетом (таргет
+                            // установки фиксируется ПЕРВЫМ
+                            // консументом — [`RealityLeg`]).
+                            (PooledLeg::Reality(leg), Some(_)) => {
+                                let leg = Arc::clone(leg);
+                                leg.session(
+                                    &download_target,
+                                    std::time::Instant::now() + SESSION_OPEN_DEADLINE,
+                                )
+                                .await?;
+                                LegBackend::RealityPooled(leg)
+                            }
+                            (PooledLeg::Reality(_), None) => {
+                                return Err(ConnectError::InvalidField(
+                                    "xhttp pool leg type (pool built from the same node spec)",
+                                ));
+                            }
+                            // Пул строится ИЗ ТОЙ ЖЕ спеки: ветка
+                            // недостижима (защитная — fail-closed).
+                            (PooledLeg::Rustls(_), Some(_)) => {
                                 return Err(ConnectError::InvalidField(
                                     "xhttp pool leg type (pool built from the same node spec)",
                                 ));
@@ -1035,9 +1143,21 @@ pub async fn connect_xhttp_session(
                         // Вложенного пула НЕТ — download-сторона на
                         // upload-аренде (тот же исполнитель, что у
                         // основной стороны; отдельной аренды нет).
-                        match (upload_client.as_ref(), reality_config.as_ref()) {
-                            (Some(client), None) => LegBackend::Rustls(Arc::clone(client)),
-                            (None, Some(config)) => LegBackend::Reality(config.clone()),
+                        match (
+                            upload_client.as_ref(),
+                            upload_leg.as_ref(),
+                            reality_config.as_ref(),
+                        ) {
+                            (Some(client), None, None) => LegBackend::Rustls(Arc::clone(client)),
+                            // 4б: пулируемая reality-нога upload-
+                            // аренды — download-сторона на шаринг-
+                            // туннеле (`onlyRoundTripper`-семантика:
+                            // один транспорт на обе стороны @
+                            // `client.go:336`).
+                            (None, Some(leg), Some(_)) => {
+                                LegBackend::RealityPooled(Arc::clone(leg))
+                            }
+                            (None, None, Some(config)) => LegBackend::Reality(config.clone()),
                             _ => {
                                 return Err(ConnectError::InvalidField(
                                     "xhttp pool upload leg (pool built from the same node spec)",

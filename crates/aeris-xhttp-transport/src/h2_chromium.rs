@@ -363,6 +363,12 @@ pub struct H2Downlink {
 }
 
 impl H2Downlink {
+    /// Crate-internal constructor (паритет-фоллоу-аут 4б —
+    /// [`crate::h2_persistent`]: стримы персистентной сессии).
+    pub(crate) fn from_recv(recv: h2::RecvStream) -> Self {
+        Self { recv }
+    }
+
     /// Borrow the underlying receive stream (frame-by-frame reads).
     pub fn recv_mut(&mut self) -> &mut h2::RecvStream {
         &mut self.recv

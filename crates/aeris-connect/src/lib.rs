@@ -191,15 +191,16 @@ pub mod xhttp_download;
 pub use xhttp_download::XHttpDownloadBlock;
 
 /// XMUX `reuse-settings` — пул ног с персистентными соединениями
-/// (паритет-фоллоу-аут 4а — решение владельца 01.01 «A — полный
+/// (паритет-фоллоу-ауты 4а+4б — решение владельца 01.01 «A — полный
 /// паритет»): разбор блока + пул-ядро семантики mihomo `ReuseManager`
 /// (`transport/xhttp/reuse.go`). Владение — вызывающая сторона (TUN-
 /// мост держит пер-нодовый пул); сессия берёт аренду на время жизни.
-/// Границы и промежуточное состояние (4а: reality-учёт без
-/// сохранённого туннеля; `h-keep-alive-period` дормантен; edge-
-/// разрешение вложенного блока) — док модуля.
+/// Reality-нога (4б): [`RealityLeg`] — персистентный рекорд-туннель +
+/// h2-мультиплексия. Границы (честные — док модуля):
+/// `h-keep-alive-period` дормантен; edge-разрешение вложенного
+/// блока; не-TUN пути вызова — `None`.
 pub mod xhttp_pool;
-pub use xhttp_pool::{PoolGuard, PoolMaker, PooledLeg, XhttpPool, XmuxSettings};
+pub use xhttp_pool::{PoolGuard, PoolMaker, PooledLeg, RealityLeg, XhttpPool, XmuxSettings};
 
 /// The destination requested through the proxy node (what the proxy forwards
 /// traffic to). Mirrors [`aeris_vless::client::VlessTarget`] but kept as a
@@ -2980,9 +2981,11 @@ pub(crate) fn xhttp_download_http_config(
 /// (паритет `downloadManager` @ `client.go:288`; иначе download-
 /// сторона едет на upload-аренде — `onlyRoundTripper`-семантика
 /// `getTransport` @ `client.go:336`, разрешение — док модуля
-/// [`xhttp_pool`]). REALITY-нога (4а — промежуточное состояние):
-/// записи пула — УЧЁТ (лимиты/счётчики/TTL — ТОЧНО эталон), туннель
-/// свежий на операцию (сохранение + h2-мультиплексия — срез 4б).
+/// [`xhttp_pool`]). REALITY-нога (4б): записи пула —
+/// [`xhttp_pool::RealityLeg`] — персистентный туннель +
+/// h2-мультиплексия (ленивая установка при первом консументе,
+/// ВНЕ лока пула; строгий паритет: сессии без `reuse-settings`
+/// сохраняют дисциплину 3/4а).
 ///
 /// # Errors
 /// [`ConnectError::InvalidField`] / [`ConnectError::Unsupported`] —
@@ -2998,11 +3001,23 @@ pub async fn xhttp_pool_for_node(
     // TLS-нога — та же конфигурация, что и сессионного пути: план
     // диала (ALPN-матрица + композиция) — единый источник.
     let VlessDialPlan { tls_cfg, .. } = vless_dial_plan(spec, tls)?;
-    // Upload-фабрика: REALITY-нога — учёт без исполнителя (4а);
-    // иначе — rustls-клиент из захваченных материалов (построение
-    // синхронно — сети нет; материалы — ОДИН раз на ноду).
-    let upload_maker: PoolMaker = if spec.reality.is_some() {
-        Arc::new(|| Ok(PooledLeg::Reality))
+    // Upload-фабрика: REALITY-нога (4б) — исполнитель персистентного
+    // туннеля (материалы рекорда — ОДИН раз на ноду; таргет
+    // установки — при первом консументе, ВНЕ лока пула); иначе —
+    // rustls-клиент из захваченных материалов (построение синхронно —
+    // сети нет; материалы — ОДИН раз на ноду).
+    let upload_maker: PoolMaker = if let Some(reality) = spec.reality.as_ref() {
+        let reality_config = crate::build_reality_config(
+            reality,
+            &spec.server,
+            spec.server_name.as_deref(),
+            spec.fingerprint.as_deref(),
+        );
+        Arc::new(move || {
+            Ok(PooledLeg::Reality(Arc::new(
+                crate::xhttp_pool::RealityLeg::new(reality_config.clone()),
+            )))
+        })
     } else {
         let upload_config = xhttp_upload_http_config(spec);
         let upload_tls = Arc::clone(&tls_cfg);
@@ -3029,8 +3044,22 @@ pub async fn xhttp_pool_for_node(
                 .xhttp_download
                 .as_deref()
                 .expect("download block checked above");
-            let maker: PoolMaker = if spec.reality.is_some() {
-                Arc::new(|| Ok(PooledLeg::Reality))
+            let maker: PoolMaker = if let Some(reality) = spec.reality.as_ref() {
+                // Download-ядро: РОДИТЕЛЬСКАЯ конфигурация рекорда
+                // (паритет `downloadRealityCfg := v.realityConfig` @
+                // `vless.go:771`); таргет установки — download-
+                // таргет сессии (при первом консументе).
+                let reality_config = crate::build_reality_config(
+                    reality,
+                    &spec.server,
+                    spec.server_name.as_deref(),
+                    spec.fingerprint.as_deref(),
+                );
+                Arc::new(move || {
+                    Ok(PooledLeg::Reality(Arc::new(
+                        crate::xhttp_pool::RealityLeg::new(reality_config.clone()),
+                    )))
+                })
             } else {
                 let download_tls = xhttp_download_tls_config(spec, ds).await?;
                 let download_config = xhttp_download_http_config(spec, ds);
