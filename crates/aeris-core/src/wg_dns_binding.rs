@@ -107,8 +107,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aeris_dns::{
-    BootstrapResolver, DnsCache, EndpointKind, OrchestratedResolver, Qtype, RecordData,
-    ResolutionPlan, ResolverEndpoint, TlsConfigProvider,
+    BootstrapResolver, DnsCache, EndpointKind, FallbackPolicy, OrchestratedResolver, Qtype,
+    RecordData, ResolutionPlan, ResolverEndpoint, TlsConfigProvider,
 };
 use aeris_routing::{GroupSet, RuleChain};
 
@@ -189,7 +189,7 @@ impl WgLegResolver {
             .map_err(|_| io::Error::other("the wg dns binding resolver lock is poisoned"))?;
         // План — ТОЛЬКО неймсерверы ноги (hosts/fallback/rules-слои
         // здесь НЕ живёт: привязка = чистый DNS-путь через туннель).
-        let plan = ResolutionPlan::Chain(self.endpoints.clone(), Vec::new(), false);
+        let plan = ResolutionPlan::Chain(self.endpoints.clone(), Vec::new(), FallbackPolicy::Never);
         let response = guard.resolve(&plan, host, Qtype::A).map_err(|_| {
             io::Error::other("the wg dns binding: the nameservers failed the query")
         })?;

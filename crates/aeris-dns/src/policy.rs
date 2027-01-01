@@ -4,9 +4,21 @@
 //! values (owner's prod shape: `https://host/dns-query#Группа` URLs,
 //! ipcidr/domain fallback-filter lists). Fail-closed on malformed policy
 //! entries (D-36). DPI uses the same rules per D-38 — no separate contour.
+//!
+//! AUD-T2-05 (срез A1): fallback-политика плана — типизированная
+//! ([`FallbackPolicy`], паритет `ipExchange` @ resolver.go:299-343):
+//! policy-совпадение → [`FallbackPolicy::Never`]; доменный
+//! fallback-filter + непустой фолбэк + совпадение имени → резолв
+//! только через фолбэк (паритет `shouldOnlyQueryFallback`); иначе
+//! [`FallbackPolicy::OnFailureOrIpMatch`] (проверка IP ответа — на
+//! стороне оркестратора). [`FallbackIpMatcher`] — STRICT CIDR
+//! (`netip.ParsePrefix` паритет; голая литерала →
+//! [`PolicyError::BadIpCidr`], fail-closed). GeoIP — отложен
+//! (D-66 п.3): флаг хранится, рантайм-консумпции нет.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 
 use thiserror::Error;
 
@@ -124,6 +136,12 @@ pub enum PolicyError {
     /// an IPv4 prefix when fake-ip mode is active).
     #[error("dns policy: bad fake-ip-range '{0}'")]
     BadFakeIpRange(String),
+    /// `dns.fallback-filter.ipcidr` entry is not a strict CIDR
+    /// (AUD-T2-05 — паритет `netip.ParsePrefix` грамматика @
+    /// ipcidr_set.go:20-26 + конфиг-отказ config.go:1585-1588:
+    /// голой IP-литерал без префикса эталон НЕ принимает).
+    #[error("dns policy: bad fallback-filter.ipcidr '{0}'")]
+    BadIpCidr(String),
 }
 
 /// Parse one Mihomo-style DNS endpoint string. Scheme set mirrors
@@ -326,16 +344,144 @@ fn split_hostport(s: &str) -> (String, Option<u16>) {
 
 /// Fallback-filter (CONFIGURATION §5 subset): domain list + ipcidr list.
 /// geoip policy is stage 8 (GeoData); stored but unused until then.
+///
+/// AUD-T2-05: сырые списки — конфиг-зеркало; рантайм-матчинг ведёт
+/// КОМПИЛИРОВАННЫЙ парой [`DnsPolicy::fallback_domain_rules`] +
+/// [`DnsPolicy::fallback_ip`] (валидация — при разборе политики,
+/// fail-closed [`PolicyError::BadIpCidr`]/[`PolicyError::BadDomainPattern`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FallbackFilter {
-    /// Domains whose answers trigger fallback use (suffix match).
+    /// Domains whose answers trigger fallback use (трие-формы
+    /// [`PolicyKind`] — паритет `DomainSetBuilder.Insert` @
+    /// config.go:1597-1607; классификация —
+    /// [`classify_domain_pattern`]).
     pub domain: Vec<String>,
-    /// CIDR/IP literals whose answers trigger fallback use.
+    /// STRICT CIDR-литералы (`a.b.c.d/0..=32`, `::/0..=128`) —
+    /// паритет `netip.ParsePrefix` @ ipcidr_set.go:20-26; голая
+    /// IP-литерала БЕЗ префикса эталон НЕ принимает (конфиг-отказ
+    /// config.go:1585-1588).
     pub ipcidr: Vec<String>,
     /// geoip-code filter (stage 8 wiring).
     pub geoip_code: Option<String>,
     /// geoip enabled flag.
     pub geoip_enabled: bool,
+}
+
+/// Компилированный ipcidr-фильтр фолбэка (AUD-T2-05 — паритет
+/// `shouldIPFallback` @ resolver.go:120-127 + [`IpCidrSet`] @
+/// ipcidr_set.go:45-55). Грамматика — STRICT CIDR (`netip.ParsePrefix`
+/// паритет): голой IP-литерал без префикса — ОТКАЗ разбора
+/// ([`PolicyError::BadIpCidr`], fail-closed — паритет конфиг-отказа
+/// config.go:1585-1588). Матчинг — точное совпадение семейства
+/// (Aeris `IpAddr` дисциплина: unmapping/зон нет — `RecordData`
+/// даёт честный V4/V6).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FallbackIpMatcher {
+    /// (сеть, длина префикса) — отсортированности НЕ требуются
+    /// (список мал; порядок документа детерминирован — D54).
+    entries: Vec<(IpAddr, u32)>,
+}
+
+impl FallbackIpMatcher {
+    /// STRICT-CIDR разбор списка (паритет `AddIpCidrForString` @
+    /// ipcidr_set.go:20-26): каждая запись — `base/prefix`, где
+    /// `base` — IP-литерал, `prefix` — ТОЛЬКО десятичные цифры в
+    /// 0..=32 (V4) / 0..=128 (V6). Провал ЛЮБОЙ записи —
+    /// [`PolicyError::BadIpCidr`] (тихих пропусков нет — AGENTS §3).
+    pub fn parse(entries: &[String]) -> Result<Self, PolicyError> {
+        let mut parsed = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let trimmed = entry.trim();
+            // STRICT CIDR: `/prefix` обязателен (паритет
+            // netip.ParsePrefix — голая литерала не существует).
+            let (base, prefix) = trimmed
+                .split_once('/')
+                .ok_or_else(|| PolicyError::BadIpCidr(entry.clone()))?;
+            let prefix = prefix.trim();
+            // Префикс — ТОЛЬКО цифры (без знака/пробелов внутри).
+            let len: u32 = if !prefix.is_empty()
+                && prefix.chars().all(|c| c.is_ascii_digit())
+                && let Ok(parsed) = prefix.parse::<u32>()
+            {
+                parsed
+            } else {
+                return Err(PolicyError::BadIpCidr(entry.clone()));
+            };
+            let base: IpAddr = base
+                .trim()
+                .parse()
+                .map_err(|_| PolicyError::BadIpCidr(entry.clone()))?;
+            let max = match base {
+                IpAddr::V4(_) => 32,
+                IpAddr::V6(_) => 128,
+            };
+            if len > max {
+                return Err(PolicyError::BadIpCidr(entry.clone()));
+            }
+            parsed.push((base, len));
+        }
+        Ok(Self { entries: parsed })
+    }
+
+    /// Принадлежит ли адрес какому-либо диапазону списка (паритет
+    /// `IpCidrSet::MatchIp` — маска-сравнение; семейство строгое).
+    #[must_use]
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        self.entries
+            .iter()
+            .any(|(net, len)| cidr_contains(*net, *len, ip))
+    }
+
+    /// Пустой фильтр (список не задан): [`Self::contains`] — false
+    /// для любого адреса (паритет `IpCidrSet::IsEmpty` @
+    /// ipcidr_set.go:68-70).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Маска-сравнение адресов (V4/V6 — раздельные семейства).
+fn cidr_contains(net: IpAddr, len: u32, ip: IpAddr) -> bool {
+    match (net, ip) {
+        (IpAddr::V4(net), IpAddr::V4(ip)) => {
+            let mask = if len == 0 { 0 } else { u32::MAX << (32 - len) };
+            u32::from(net) & mask == u32::from(ip) & mask
+        }
+        (IpAddr::V6(net), IpAddr::V6(ip)) => {
+            let mask = if len == 0 {
+                0
+            } else {
+                u128::MAX << (128 - len)
+            };
+            u128::from(net) & mask == u128::from(ip) & mask
+        }
+        // Семейства РАЗНЫЕ — совпадения нет (Aeris IpAddr дисциплина:
+        // эталонный `Unmap` не нужен — RecordData A/AAAA дают честное
+        // семейство запроса).
+        _ => false,
+    }
+}
+
+/// Fallback-политика плана (AUD-T2-05 — паритет `ipExchange` @
+/// resolver.go:299-343). Прежний инверт-гейт `fallback_filter_gated`
+/// (непустой фильтр ОТКЛЮЧАЛ фолбэк вовсе) — ОТМЕНЁН находкой.
+#[derive(Clone, Debug)]
+pub enum FallbackPolicy {
+    /// Фолбэк ЗАПРЕЩЁН (policy-совпадение — паритет
+    /// `ipExchange:300-303`: ответ правила НЕ дополняется
+    /// глобальным фолбэком).
+    Never,
+    /// Фолбэк на провал основной цепи; ДОПОЛНИТЕЛЬНО — успешный
+    /// ответ основной цепи проверяется (паритет
+    /// `resolver.go:324-342`): ответ БЕЗ IP-записей (NODATA/CNAME-
+    /// только — паритет `msgToIP` @ util.go:304-322 + fall-through
+    /// `len(ips)==0` @ resolver.go:325-335) или ответ с IP,
+    /// совпавшим с ipcidr-фильтром → ответ фолбэка ЗАМЕЩАЕТ
+    /// основной. Пустой фильтр — действует только правило «ноль IP»
+    /// (паритет: `shouldIPFallback` при пустом списке — false,
+    /// resolver.go:120-127).
+    OnFailureOrIpMatch(Arc<FallbackIpMatcher>),
 }
 
 /// The domain pattern kind of a nameserver-policy rule (M-15а, срез
@@ -373,6 +519,57 @@ pub struct PolicyRule {
     pub kind: PolicyKind,
     /// Endpoints for matching names.
     pub endpoints: Vec<ResolverEndpoint>,
+}
+
+/// Классификация формы доменного паттерна (M-15а, срез 14 — паритет
+/// трие-форм @ component/trie/domain.go:106-121): префиксы `+.`/`*.`/`.`
+/// снимаются, остаток лowercase'ится. Пустой остаток —
+/// [`PolicyError::BadDomainPattern`] (fail-closed). ЕДИНСТВЕННЫЙ
+/// классификатор (AGENTS §3 — без дублирования): консуммируется
+/// nameserver-policy правилами И fallback-filter.domain
+/// ([`DnsPolicy::fallback_domain_rules`], AUD-T2-05 — паритет
+/// `DomainSetBuilder.Insert` @ config.go:1597-1607).
+fn classify_domain_pattern(entry: &str) -> Result<(PolicyKind, String), PolicyError> {
+    // Трим (решение владельца 31.12 по (в): отказ на пробелы — на
+    // слое загрузки, трим в матчинге — для уже валидных ключей).
+    let trimmed = entry.trim();
+    let (kind, rest) = if let Some(rest) = trimmed.strip_prefix("+.") {
+        (PolicyKind::PlusDot, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("*.") {
+        (PolicyKind::Wildcard, rest)
+    } else if let Some(rest) = trimmed.strip_prefix('.') {
+        (PolicyKind::Dot, rest)
+    } else {
+        (PolicyKind::Plain, trimmed)
+    };
+    let domain = rest.to_lowercase();
+    if domain.is_empty() {
+        return Err(PolicyError::BadDomainPattern(entry.to_owned()));
+    }
+    Ok((kind, domain))
+}
+
+/// Kind-aware суффиксный матчинг ОДНОГО паттерна (M-15а): тело
+/// [`DnsPolicy::match_policy_rule`] — общий матчер для
+/// nameserver-policy правил И fallback-filter.domain
+/// (AUD-T2-05 — паритет `DomainSet::MatchDomain` @
+/// domain_set.go:295-298).
+fn domain_pattern_matches(kind: PolicyKind, domain: &str, name: &str) -> bool {
+    let suffix = format!(".{domain}");
+    match kind {
+        // Plain/PlusDot: вершина + поддомены любой глубины
+        // (паритет двойной вставки `+.x`, domain.go:112-118).
+        PolicyKind::Plain | PolicyKind::PlusDot => name == domain || name.ends_with(&suffix),
+        // Dot: только поддомены, вершина НЕ входит (паритет
+        // dot-wildcard, domain.go:154-172; domain_test.go:88).
+        PolicyKind::Dot => name.ends_with(&suffix),
+        // Wildcard: поддомены ОДНОЙ метки, вершина НЕ входит
+        // (паритет domain_test.go:55/63 — `foo.sub.example.com`
+        // НЕ матчится).
+        PolicyKind::Wildcard => name
+            .strip_suffix(&suffix)
+            .is_some_and(|prefix| !prefix.is_empty() && !prefix.contains('.')),
+    }
 }
 
 /// One hosts entry value (срез 12-32 — паритет `resolver.HostValue`
@@ -414,6 +611,17 @@ pub struct DnsPolicy {
     pub policy_rules: Vec<PolicyRule>,
     /// Fallback answer filter.
     pub fallback_filter: FallbackFilter,
+    /// Компилированные паттерны fallback-filter.domain (AUD-T2-05 —
+    /// паритет `shouldOnlyQueryFallback` @ resolver.go:279-297:
+    /// формы — трие-грамматика [`PolicyKind`], классификатор
+    /// [`classify_domain_pattern`]; валидация — при разборе политики,
+    /// fail-closed).
+    pub fallback_domain_rules: Vec<(PolicyKind, String)>,
+    /// Компилированный ipcidr-фильтр fallback-filter.ipcidr
+    /// (AUD-T2-05 — паритет `shouldIPFallback` @ resolver.go:120-127;
+    /// STRICT CIDR — [`FallbackIpMatcher::parse`], невалидная запись —
+    /// конфиг-отказ [`PolicyError::BadIpCidr`]).
+    pub fallback_ip: Arc<FallbackIpMatcher>,
     /// respect-rules flag (stage 8 routing integration).
     pub respect_rules: bool,
     /// enhanced-mode (reference default redir-host).
@@ -445,6 +653,8 @@ impl Default for DnsPolicy {
             hosts: HashMap::new(),
             policy_rules: Vec::new(),
             fallback_filter: FallbackFilter::default(),
+            fallback_domain_rules: Vec::new(),
+            fallback_ip: Arc::new(FallbackIpMatcher::default()),
             respect_rules: false,
             enhanced_mode: DnsMode::default(),
             fake_ip_range: String::new(),
@@ -634,27 +844,13 @@ impl DnsPolicy {
         let mut rules = Vec::new();
         for (domain, endpoints) in &raw.policy_pairs {
             // M-15а (срез 14): классификация формы паттерна — паритет
-            // трие-форм @ component/trie/domain.go:106-121. Префиксы
-            // `+.`/`*.`/`.` снимаются классификацией; ранее `+.` и `.`
-            // сливались в одну суффиксную форму (дивергенция (б)), а
-            // `*.` оставался литералом (дивергенция (а) — инертность).
+            // трие-форм @ component/trie/domain.go:106-121 (тело —
+            // [`classify_domain_pattern`]; ТОТ ЖЕ классификатор
+            // консуммируется fallback-filter.domain — AUD-T2-05).
             // Трим остаётся (решение владельца 31.12 по (в): отказ на
             // пробелы — на слое загрузки, трим в матчинге — для уже
             // валидных ключей).
-            let trimmed = domain.trim();
-            let (kind, rest) = if let Some(rest) = trimmed.strip_prefix("+.") {
-                (PolicyKind::PlusDot, rest)
-            } else if let Some(rest) = trimmed.strip_prefix("*.") {
-                (PolicyKind::Wildcard, rest)
-            } else if let Some(rest) = trimmed.strip_prefix('.') {
-                (PolicyKind::Dot, rest)
-            } else {
-                (PolicyKind::Plain, trimmed)
-            };
-            let domain = rest.to_lowercase();
-            if domain.is_empty() {
-                return Err(PolicyError::BadDomainPattern(domain.clone()));
-            }
+            let (kind, domain) = classify_domain_pattern(domain)?;
             let mut eps = Vec::new();
             for e in endpoints {
                 eps.push(sentinel(parse_endpoint(e)?));
@@ -683,6 +879,22 @@ impl DnsPolicy {
         };
         // fake-ip-ttl: reference clamps values below 1 up to 1.
         let fake_ip_ttl = raw.fake_ip_ttl.max(1);
+        // AUD-T2-05: компиляция fallback-filter (паритет
+        // config.go:1574-1607): domain — трие-формы
+        // ([`classify_domain_pattern`], общий с nameserver-policy
+        // классификатор); ipcidr — STRICT CIDR-набор
+        // ([`FallbackIpMatcher::parse`]); невалидная запись —
+        // конфиг-отказ (fail-closed, паритет config.go:1585-1588/
+        // 1600-1603). GeoIP-матчер — ОТЛОЖЕН (D-66 п.3): флаг
+        // хранится, рантайм-консумпции нет (дивергенция
+        // задокументирована — CONFIGURATION §5 defaults).
+        let fallback_domain_rules = raw
+            .fallback_filter
+            .domain
+            .iter()
+            .map(|entry| classify_domain_pattern(entry))
+            .collect::<Result<Vec<_>, _>>()?;
+        let fallback_ip = Arc::new(FallbackIpMatcher::parse(&raw.fallback_filter.ipcidr)?);
         Ok(Self {
             nameserver: dedup_endpoints(nameserver_vec),
             fallback: dedup_endpoints(fallback_vec),
@@ -691,6 +903,8 @@ impl DnsPolicy {
             hosts: raw.hosts.clone(),
             policy_rules: rules,
             fallback_filter: raw.fallback_filter.clone(),
+            fallback_domain_rules,
+            fallback_ip,
             respect_rules: raw.respect_rules,
             enhanced_mode,
             fake_ip_range,
@@ -703,8 +917,23 @@ impl DnsPolicy {
     }
 
     /// Layer order for one name: hosts → policy rules → nameserver →
-    /// fallback (filter-gated). Returns the ordered endpoint chain plus a
+    /// fallback. Returns the ordered endpoint chain plus a
     /// synthetic-hosts hit when applicable.
+    ///
+    /// AUD-T2-05 (паритет `ipExchange` @ resolver.go:299-343):
+    /// - policy-совпадение → ТОЛЬКО эндпоинты правила, глобальный
+    ///   фолбэк НЕ срабатывает ([`FallbackPolicy::Never`] —
+    ///   паритет `ipExchange:300-303`);
+    /// - непустой доменный fallback-filter + непустой фолбэк +
+    ///   совпадение имени → имя резолвится ТОЛЬКО через фолбэк
+    ///   (паритет `shouldOnlyQueryFallback` @ resolver.go:279-297);
+    /// - иначе — основная цепь + [`FallbackPolicy::OnFailureOrIpMatch`]
+    ///   (проверка IP ответа — на стороне оркестратора,
+    ///   паритет `resolver.go:324-342`).
+    ///
+    /// GeoIP-фильтр — ОТЛОЖЕН (D-66 п.3): `geoip_enabled`/`geoip_code`
+    /// хранятся, рантайм-консумпции нет (дивергенция задокументирована
+    /// — CONFIGURATION §5 defaults).
     pub fn chain_for(&self, name: &str) -> ResolutionPlan {
         let name = name.to_lowercase();
         // use-hosts gate (mihomo adds the hosts middleware only when on).
@@ -721,24 +950,37 @@ impl DnsPolicy {
                 HostValue::Domain(target) => ResolutionPlan::HostsDomain(target.clone()),
             };
         }
-        // Kind-aware match — общий матчер ([`Self::match_policy_rule`]):
-        // direct-резолвер follow-policy (паритет resolver.go:631-633)
-        // использует ТОТ ЖЕ трие-поиск (M-15а, срез 14 — паритет
-        // трие-форм @ component/trie/domain.go:139-172).
-        let best = self.match_policy_rule(&name);
-        let endpoints = match best {
-            Some(rule) => rule.endpoints.clone(),
-            None => self.nameserver.clone(),
-        };
-        if endpoints.is_empty() {
-            ResolutionPlan::Chain(Vec::new(), self.fallback.clone(), true)
-        } else {
-            ResolutionPlan::Chain(
-                endpoints,
-                self.fallback.clone(),
-                self.fallback_filter_gated(),
-            )
+        // AUD-T2-05 (паритет ipExchange:300-303): policy-совпадение →
+        // ТОЛЬКО эндпоинты правила; ответ правила НЕ дополняется
+        // глобальным фолбэком (эталон возвращает результат
+        // asyncExchange(matched) немедленно).
+        if let Some(rule) = self.match_policy_rule(&name) {
+            return ResolutionPlan::Chain(
+                rule.endpoints.clone(),
+                Vec::new(),
+                FallbackPolicy::Never,
+            );
         }
+        // AUD-T2-05 (паритет shouldOnlyQueryFallback resolver.go:279-297):
+        // непустой доменный фильтр + непустой фолбэк + совпадение имени
+        // → имя резолвится ТОЛЬКО через фолбэк (основная цепь
+        // пропускается). Фильтр БОЛЬШЕ НЕ отключает фолбэк (инверт-стаб
+        // `fallback_filter_gated` — ОТМЕНЁН находкой AUD-T2-05).
+        let domain_filter_hit = !self.fallback.is_empty()
+            && self
+                .fallback_domain_rules
+                .iter()
+                .any(|(kind, domain)| domain_pattern_matches(*kind, domain, &name));
+        let endpoints = if domain_filter_hit {
+            Vec::new()
+        } else {
+            self.nameserver.clone()
+        };
+        ResolutionPlan::Chain(
+            endpoints,
+            self.fallback.clone(),
+            FallbackPolicy::OnFailureOrIpMatch(Arc::clone(&self.fallback_ip)),
+        )
     }
 
     /// Kind-aware трие-поиск правила для имени (M-15а, срез 14 —
@@ -750,23 +992,10 @@ impl DnsPolicy {
     fn match_policy_rule(&self, name: &str) -> Option<&PolicyRule> {
         let mut best: Option<&PolicyRule> = None;
         for rule in &self.policy_rules {
-            let suffix = format!(".{}", rule.domain);
-            let matched = match rule.kind {
-                // Plain/PlusDot: вершина + поддомены любой глубины
-                // (паритет двойной вставки `+.x`, domain.go:112-118).
-                PolicyKind::Plain | PolicyKind::PlusDot => {
-                    name == rule.domain || name.ends_with(&suffix)
-                }
-                // Dot: только поддомены, вершина НЕ входит (паритет
-                // dot-wildcard, domain.go:154-172; domain_test.go:88).
-                PolicyKind::Dot => name.ends_with(&suffix),
-                // Wildcard: поддомены ОДНОЙ метки, вершина НЕ входит
-                // (паритет domain_test.go:55/63 — `foo.sub.example.com`
-                // НЕ матчится).
-                PolicyKind::Wildcard => name
-                    .strip_suffix(&suffix)
-                    .is_some_and(|prefix| !prefix.is_empty() && !prefix.contains('.')),
-            };
+            // Общий матчер форм (AGENTS §3 — без дублирования; тело —
+            // [`domain_pattern_matches`], консуммируется также
+            // fallback-filter.domain — AUD-T2-05).
+            let matched = domain_pattern_matches(rule.kind, &rule.domain, name);
             if matched {
                 match best {
                     None => best = Some(rule),
@@ -790,14 +1019,6 @@ impl DnsPolicy {
     pub fn rule_endpoints_for(&self, name: &str) -> Option<Vec<ResolverEndpoint>> {
         self.match_policy_rule(&name.to_lowercase())
             .map(|rule| rule.endpoints.clone())
-    }
-
-    /// Whether fallback is allowed at all (filter semantics stub: with an
-    /// empty filter the reference falls back on any failure).
-    fn fallback_filter_gated(&self) -> bool {
-        self.fallback_filter.domain.is_empty()
-            && self.fallback_filter.ipcidr.is_empty()
-            && !self.fallback_filter.geoip_enabled
     }
 
     /// The hosts-layer lookup (срез 12-32 модель + срез 12-33
@@ -886,8 +1107,10 @@ pub enum ResolutionPlan {
     /// unwinding lives in the policy holder (the orchestrator alone
     /// holds no policy — it refuses this variant).
     HostsDomain(String),
-    /// Endpoint chain, optional fallback chain, fallback allowed flag.
-    Chain(Vec<ResolverEndpoint>, Vec<ResolverEndpoint>, bool),
+    /// Endpoint chain, optional fallback chain, fallback policy
+    /// (AUD-T2-05 — паритет `ipExchange` @ resolver.go:299-343:
+    /// [`FallbackPolicy`]).
+    Chain(Vec<ResolverEndpoint>, Vec<ResolverEndpoint>, FallbackPolicy),
 }
 
 /// Convenience for tests: parse a well-known localhost literal.
@@ -1328,15 +1551,188 @@ mod tests {
         assert_eq!(policy.fallback.len(), 1);
         assert_eq!(policy.bootstrap, vec!["1.1.1.1", "8.8.8.8"]);
         assert!(policy.respect_rules);
-        // Chain for an unrouted name: nameserver first, fallback allowed.
+        // Chain for an unrouted name: nameserver first, fallback
+        // политика — проверка IP ответа (AUD-T2-05: пустой фильтр —
+        // действует только правило «ноль IP»).
         match policy.chain_for("www.youtube.com") {
-            ResolutionPlan::Chain(eps, fb, gated) => {
+            ResolutionPlan::Chain(eps, fb, policy) => {
                 assert_eq!(eps.len(), 1);
                 assert_eq!(fb.len(), 1);
-                assert!(gated); // empty filter → fallback allowed
+                assert!(
+                    matches!(policy, FallbackPolicy::OnFailureOrIpMatch(ref f) if f.is_empty()),
+                    "empty filter → OnFailureOrIpMatch (ноль-IP правило)"
+                );
             }
             other => panic!("expected chain: {other:?}"),
         }
+    }
+
+    // ===== AUD-T2-05: fallback-политика (паритет resolver.go:279-343) =====
+
+    #[test]
+    fn policy_match_gets_no_fallback() {
+        // Паритет ipExchange:300-303: ответ правила НЕ
+        // дополняется глобальным фолбэком.
+        let policy = DnsPolicy::from_config(&RawDnsConfig {
+            nameserver: vec!["1.1.1.1".to_string()],
+            fallback: vec!["8.8.8.8".to_string()],
+            policy_pairs: vec![("svc.example".to_string(), vec!["9.9.9.9".to_string()])],
+            ..Default::default()
+        })
+        .expect("policy");
+        match policy.chain_for("a.svc.example") {
+            ResolutionPlan::Chain(eps, fb, policy) => {
+                assert_eq!(eps.len(), 1, "правило");
+                assert_eq!(eps[0].host, "9.9.9.9");
+                assert!(fb.is_empty(), "policy-совпадение — БЕЗ фолбэка");
+                assert!(matches!(policy, FallbackPolicy::Never));
+            }
+            other => panic!("expected chain: {other:?}"),
+        }
+        // Промах правила — обычная цепь + фолбэк-политика.
+        match policy.chain_for("other.example") {
+            ResolutionPlan::Chain(eps, fb, policy) => {
+                assert_eq!(eps[0].host, "1.1.1.1");
+                assert_eq!(fb[0].host, "8.8.8.8");
+                assert!(matches!(policy, FallbackPolicy::OnFailureOrIpMatch(_)));
+            }
+            other => panic!("expected chain: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn domain_filter_routes_the_name_to_fallback_only() {
+        // Паритет shouldOnlyQueryFallback (resolver.go:279-297):
+        // непустой доменный фильтр + непустой фолбэк + совпадение →
+        // ТОЛЬКО фолбэк (основная цепь пуста). Фильтр БОЛЬШЕ НЕ
+        // отключает фолбэк (инверт-стаб отменён — AUD-T2-05).
+        let policy = DnsPolicy::from_config(&RawDnsConfig {
+            nameserver: vec!["1.1.1.1".to_string()],
+            fallback: vec!["8.8.8.8".to_string()],
+            fallback_filter: FallbackFilter {
+                domain: vec!["+.service.example".to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .expect("policy");
+        // Совпадение (+.форма — вершина + поддомены).
+        for name in ["service.example", "deep.service.example"] {
+            match policy.chain_for(name) {
+                ResolutionPlan::Chain(eps, fb, _) => {
+                    assert!(eps.is_empty(), "{name}: основная цепь пуста");
+                    assert_eq!(fb[0].host, "8.8.8.8", "{name}: только фолбэк");
+                }
+                other => panic!("{name}: expected chain: {other:?}"),
+            }
+        }
+        // Промах — обычная цепь (фильтр НЕ гасит фолбэк и НЕ
+        // перенаправляет нематчившиеся имена).
+        match policy.chain_for("other.com") {
+            ResolutionPlan::Chain(eps, fb, _) => {
+                assert_eq!(eps[0].host, "1.1.1.1");
+                assert_eq!(fb[0].host, "8.8.8.8");
+            }
+            other => panic!("expected chain: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn domain_filter_without_fallback_is_inert() {
+        // Паритет shouldOnlyQueryFallback:280 — `r.fallback == nil` →
+        // фильтр НЕ перенаправляет (фолбэк-цепи нет — совпадение
+        // ничего не меняет).
+        let policy = DnsPolicy::from_config(&RawDnsConfig {
+            nameserver: vec!["1.1.1.1".to_string()],
+            fallback_filter: FallbackFilter {
+                domain: vec!["+.service.example".to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .expect("policy");
+        match policy.chain_for("service.example") {
+            ResolutionPlan::Chain(eps, fb, _) => {
+                assert_eq!(
+                    eps[0].host, "1.1.1.1",
+                    "основная цепь — БЕЗ перенаправления"
+                );
+                assert!(fb.is_empty());
+            }
+            other => panic!("expected chain: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ipcidr_entries_are_validated_fail_closed() {
+        // Паритет конфиг-отказа (config.go:1585-1588): голая
+        // IP-литерала БЕЗ префикса, не-цифровой префикс, выход за
+        // диапазон — ОТКАЗ разбора (тихих пропусков нет).
+        for bad in [
+            "192.0.2.17".to_string(),       // голая литерала (без /24)
+            "192.0.2.17/33".to_string(),    // вне диапазона V4
+            "192.0.2.17/xx".to_string(),    // не-цифровой префикс
+            "192.0.2.17/".to_string(),      // пустой префикс
+            "2001:db8::17/129".to_string(), // вне диапазона V6
+            "nonsense".to_string(),         // не IP
+        ] {
+            let err = DnsPolicy::from_config(&RawDnsConfig {
+                fallback_filter: FallbackFilter {
+                    ipcidr: vec![bad.clone()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .expect_err("fail-closed");
+            assert!(
+                matches!(&err, PolicyError::BadIpCidr(e) if e == &bad),
+                "{bad}: {err:?}"
+            );
+        }
+        // Валидная пара V4/V6 (фикстура fallback-filter.yaml) — ОК.
+        let policy = DnsPolicy::from_config(&RawDnsConfig {
+            fallback_filter: FallbackFilter {
+                ipcidr: vec!["192.0.2.17/24".to_string(), "2001:db8::17/48".to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .expect("valid cidrs");
+        assert!(!policy.fallback_ip.is_empty());
+        assert!(
+            policy
+                .fallback_ip
+                .contains("192.0.2.99".parse().expect("ip"))
+        );
+        assert!(
+            policy
+                .fallback_ip
+                .contains("2001:db8::99".parse().expect("ip"))
+        );
+        assert!(
+            !policy
+                .fallback_ip
+                .contains("192.0.3.1".parse().expect("ip"))
+        );
+        // Семейства РАЗНЫЕ — совпадения нет (строгая дисциплина).
+        assert!(
+            !policy
+                .fallback_ip
+                .contains("::ffff:192.0.2.5".parse().expect("ip"))
+        );
+    }
+
+    #[test]
+    fn empty_ipcidr_matcher_contains_nothing() {
+        // Паритет IpCidrSet::IsEmpty (ipcidr_set.go:51-53): пустой
+        // фильтр — false для любого адреса.
+        let matcher = FallbackIpMatcher::parse(&[]).expect("empty");
+        assert!(matcher.is_empty());
+        assert!(!matcher.contains("192.0.2.1".parse().expect("ip")));
+        // /0 — весь диапазон семейства.
+        let matcher = FallbackIpMatcher::parse(&["0.0.0.0/0".to_string()]).expect("parse");
+        assert!(matcher.contains("8.8.8.8".parse().expect("ip")));
+        assert!(!matcher.contains("2001:db8::1".parse().expect("ip")));
     }
 
     #[test]

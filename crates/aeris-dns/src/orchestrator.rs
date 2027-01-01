@@ -2,7 +2,8 @@
 //! [`ResolutionPlan`] end-to-end — hosts shortcut (config + OS hosts
 //! file), policy endpoint chain (plain/DoH/DoT/DoQ/system/dhcp/rcode),
 //! bootstrap resolution of named DoH/DoT endpoints, cache, and
-//! fallback-filter-gated fallback chain.
+//! fallback chain ([`FallbackPolicy`]: на провал + проверка IP ответа
+//! — AUD-T2-05, паритет resolver.go:299-343).
 //!
 //! Layer order parity with the reference middleware chain
 //! (`dns/middleware.go` `newHandler`): hosts → fake-ip → mapping →
@@ -10,6 +11,7 @@
 //! level (tunnel wiring — `aeris-core::dns_pipeline`, stage 11,
 //! closed) and intentionally absent here.
 
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use crate::bootstrap::{BootstrapError, BootstrapResolver};
@@ -17,12 +19,14 @@ use crate::cache::DnsCache;
 use crate::dhcp::DhcpResolver;
 use crate::dnssec::{ChainVerdict, DnssecFetchError, DnssecFetcher, Sections};
 use crate::hosts_file::HostsFile;
-use crate::policy::{EndpointKind, PolicyError, ResolutionPlan, ResolverEndpoint};
+use crate::policy::{
+    EndpointKind, FallbackIpMatcher, FallbackPolicy, PolicyError, ResolutionPlan, ResolverEndpoint,
+};
 use crate::system::SystemResolver;
 use crate::transports::{
     DnsTransport, DohPlainTransport, DohTransport, DotTransport, TcpTransport, UdpTransport,
 };
-use crate::wire::{self, DnsResponse, Qtype};
+use crate::wire::{self, DnsResponse, Qtype, RecordData};
 
 /// Transaction id for locally synthesized answers (rcode short-circuit):
 /// the bytes never cross the wire, so no randomness is needed there.
@@ -377,7 +381,7 @@ impl OrchestratedResolver {
             }
             ResolutionPlan::Chain(..) => {}
         }
-        let ResolutionPlan::Chain(endpoints, fallback, fallback_allowed) = plan else {
+        let ResolutionPlan::Chain(endpoints, fallback, fallback_policy) = plan else {
             return Err(OrchestratorError::AllEndpointsFailed(
                 "hosts plan already handled".into(),
             ));
@@ -403,16 +407,67 @@ impl OrchestratedResolver {
 
         // Primary chain.
         if let Some(resp) = self.try_chain(endpoints, name, qtype, &mut errors) {
-            return Ok(resp);
+            // AUD-T2-05 (паритет resolver.go:324-342): при установленной
+            // фолбэк-цепи успешный ответ основной цепи ПРОВЕРЯЕТСЯ —
+            // ответ БЕЗ IP-записей (NODATA/CNAME-only) или ответ с IP,
+            // совпавшим с ipcidr-фильтром → ответ фолбэка ЗАМЕЩАЕТ
+            // основной. [`FallbackPolicy::Never`] (policy-совпадение —
+            // паритет ipExchange:300-303) проверки не проходит.
+            let triggered = match fallback_policy {
+                FallbackPolicy::Never => false,
+                FallbackPolicy::OnFailureOrIpMatch(filter) => {
+                    Self::answer_triggers_fallback(&resp, filter)
+                }
+            };
+            if !triggered || fallback.is_empty() {
+                // Паритет: r.fallback == nil → основной ответ
+                // (resolver.go:314-318); триггер без фолбэк-цепи —
+                // замещать нечем (скрытых фолбэков нет — AGENTS §2).
+                return Ok(resp);
+            }
+            if let Some(fb) = self.try_chain(fallback, name, qtype, &mut errors) {
+                return Ok(fb);
+            }
+            // Провал фолбэка ПОСЛЕ триггера — честный отказ (паритет:
+            // ошибка фолбэка замещает основной ответ —
+            // resolver.go:340-341; основной ответ НЕ тихо сохраняется).
+            return Err(OrchestratorError::AllEndpointsFailed(errors.join("; ")));
         }
-        // Fallback chain (filter-gated).
-        if *fallback_allowed
+        // Fallback chain (на провал основной — паритет
+        // ipExchange:337-341; [`FallbackPolicy::Never`] — БЕЗ фолбэка).
+        if matches!(fallback_policy, FallbackPolicy::OnFailureOrIpMatch(_))
             && !fallback.is_empty()
             && let Some(resp) = self.try_chain(fallback, name, qtype, &mut errors)
         {
             return Ok(resp);
         }
         Err(OrchestratorError::AllEndpointsFailed(errors.join("; ")))
+    }
+
+    /// Ответ-триггер фолбэка (AUD-T2-05 — паритет `msgToIP` @
+    /// util.go:304-322 + `resolver.go:325-335`): ответ секции ANSWER
+    /// БЕЗ IP-записей (A/AAAA — NODATA/CNAME-only) → фолбэк-запрос
+    /// (эталоновский fall-through `len(ips)==0`); ЛЮБОЙ IP ответа,
+    /// совпавший с ipcidr-фильтром → фолбэк-запрос (его ответ
+    /// замещает основной). Пустой фильтр — действует только правило
+    /// «ноль IP» (паритет: `shouldIPFallback` при пустом списке —
+    /// false, resolver.go:120-127).
+    fn answer_triggers_fallback(resp: &DnsResponse, filter: &FallbackIpMatcher) -> bool {
+        let mut has_ip = false;
+        for record in &resp.answers {
+            let ip = match &record.data {
+                RecordData::A(ip) => IpAddr::V4(*ip),
+                RecordData::Aaaa(ip) => IpAddr::V6(*ip),
+                // Прочие типы (CNAME/HTTPS/…) IP не дают — паритет
+                // msgToIP (`default: continue`).
+                _ => continue,
+            };
+            has_ip = true;
+            if filter.contains(ip) {
+                return true;
+            }
+        }
+        !has_ip
     }
 
     /// Try endpoints in order. Per-kind handling (stage 7 remainder):
@@ -1237,7 +1292,7 @@ mod tests {
             OrchestratedResolver::new(BootstrapResolver::new(vec![]), dead_tls(), DnsCache::new());
         let err = res
             .resolve_entry(
-                &ResolutionPlan::Chain(vec![], vec![], false),
+                &ResolutionPlan::Chain(vec![], vec![], FallbackPolicy::Never),
                 "www.example",
                 Qtype::A,
             )
@@ -1260,7 +1315,7 @@ mod tests {
         // Unfiltered name → synthetic fake IP, no network touched.
         let resp = res
             .resolve_entry(
-                &ResolutionPlan::Chain(vec![], vec![], false),
+                &ResolutionPlan::Chain(vec![], vec![], FallbackPolicy::Never),
                 "www.youtube.com",
                 Qtype::A,
             )
@@ -1279,7 +1334,7 @@ mod tests {
         // (proves it did NOT get a fake answer).
         let err = res
             .resolve_entry(
-                &ResolutionPlan::Chain(vec![], vec![], false),
+                &ResolutionPlan::Chain(vec![], vec![], FallbackPolicy::Never),
                 "x.dns.sweetyyoba.com",
                 Qtype::A,
             )
@@ -1362,7 +1417,7 @@ mod tests {
     fn empty_chain_errors_typed() {
         let mut res =
             OrchestratedResolver::new(BootstrapResolver::new(vec![]), dead_tls(), DnsCache::new());
-        let plan = ResolutionPlan::Chain(vec![], vec![], false);
+        let plan = ResolutionPlan::Chain(vec![], vec![], FallbackPolicy::Never);
         let err = res
             .resolve(&plan, "x.example", Qtype::A)
             .expect_err("empty chain must fail");
@@ -1382,7 +1437,7 @@ mod tests {
             group: None,
             params: Default::default(),
         };
-        let plan = ResolutionPlan::Chain(vec![ep], vec![], false);
+        let plan = ResolutionPlan::Chain(vec![ep], vec![], FallbackPolicy::Never);
         let err = res
             .resolve(&plan, "x.example", Qtype::A)
             .expect_err("bootstrap must fail");
@@ -1430,7 +1485,7 @@ mod tests {
         };
         let resp = res
             .resolve(
-                &ResolutionPlan::Chain(vec![ep], vec![], false),
+                &ResolutionPlan::Chain(vec![ep], vec![], FallbackPolicy::Never),
                 "www.example",
                 Qtype::A,
             )
@@ -1449,7 +1504,7 @@ mod tests {
         };
         let resp2 = res2
             .resolve(
-                &ResolutionPlan::Chain(vec![ep_ok], vec![], false),
+                &ResolutionPlan::Chain(vec![ep_ok], vec![], FallbackPolicy::Never),
                 "www.example",
                 Qtype::A,
             )
@@ -1548,7 +1603,7 @@ mod tests {
         };
         let resp = res
             .resolve(
-                &ResolutionPlan::Chain(vec![ep], vec![], false),
+                &ResolutionPlan::Chain(vec![ep], vec![], FallbackPolicy::Never),
                 "www.example",
                 Qtype::A,
             )
@@ -1600,7 +1655,7 @@ mod tests {
             dead_resolver().with_system_hosts(crate::hosts_file::HostsFile::with_path(&path));
         let hit = res
             .resolve_entry(
-                &ResolutionPlan::Chain(vec![], vec![], false),
+                &ResolutionPlan::Chain(vec![], vec![], FallbackPolicy::Never),
                 "FILE-HOSTS.test",
                 Qtype::A,
             )
@@ -1614,7 +1669,7 @@ mod tests {
         // Miss → empty chain → typed error (layer did not fabricate).
         let miss = res
             .resolve_entry(
-                &ResolutionPlan::Chain(vec![], vec![], false),
+                &ResolutionPlan::Chain(vec![], vec![], FallbackPolicy::Never),
                 "absent.test",
                 Qtype::A,
             )
@@ -1639,7 +1694,7 @@ mod tests {
             .with_fake_ip_ttl(policy.fake_ip_ttl);
         let resp = res
             .resolve_entry(
-                &ResolutionPlan::Chain(vec![], vec![], false),
+                &ResolutionPlan::Chain(vec![], vec![], FallbackPolicy::Never),
                 "ttl.test",
                 Qtype::A,
             )
@@ -1666,7 +1721,7 @@ mod tests {
         };
         let err = res
             .resolve(
-                &ResolutionPlan::Chain(vec![ep], vec![], false),
+                &ResolutionPlan::Chain(vec![ep], vec![], FallbackPolicy::Never),
                 "x.example",
                 Qtype::A,
             )
@@ -1743,7 +1798,7 @@ mod tests {
         };
         let err = res
             .resolve(
-                &ResolutionPlan::Chain(vec![ep], vec![], false),
+                &ResolutionPlan::Chain(vec![ep], vec![], FallbackPolicy::Never),
                 "www.example",
                 Qtype::A,
             )
@@ -1776,7 +1831,7 @@ mod tests {
         };
         let resp = res
             .resolve(
-                &ResolutionPlan::Chain(vec![ep], vec![], false),
+                &ResolutionPlan::Chain(vec![ep], vec![], FallbackPolicy::Never),
                 "www.example",
                 Qtype::A,
             )
@@ -1807,7 +1862,7 @@ mod tests {
         };
         let resp = res
             .resolve(
-                &ResolutionPlan::Chain(vec![ep], vec![], false),
+                &ResolutionPlan::Chain(vec![ep], vec![], FallbackPolicy::Never),
                 "www.example",
                 Qtype::A,
             )
@@ -1845,7 +1900,7 @@ mod tests {
         };
         let err = res
             .resolve(
-                &ResolutionPlan::Chain(vec![ep], vec![], false),
+                &ResolutionPlan::Chain(vec![ep], vec![], FallbackPolicy::Never),
                 "www.example",
                 Qtype::A,
             )
@@ -2070,7 +2125,7 @@ mod tests {
         let mut res = dead_resolver();
         let err = res
             .resolve(
-                &ResolutionPlan::Chain(vec![plain_endpoint(port)], vec![], false),
+                &ResolutionPlan::Chain(vec![plain_endpoint(port)], vec![], FallbackPolicy::Never),
                 "www.example",
                 Qtype::A,
             )
@@ -2104,7 +2159,7 @@ mod tests {
         let mut res = dead_resolver();
         let err = res
             .resolve(
-                &ResolutionPlan::Chain(vec![plain_endpoint(port)], vec![], false),
+                &ResolutionPlan::Chain(vec![plain_endpoint(port)], vec![], FallbackPolicy::Never),
                 "www.example",
                 Qtype::A,
             )
@@ -2129,7 +2184,7 @@ mod tests {
         let mut res = dead_resolver();
         let resp = res
             .resolve(
-                &ResolutionPlan::Chain(vec![plain_endpoint(port)], vec![], false),
+                &ResolutionPlan::Chain(vec![plain_endpoint(port)], vec![], FallbackPolicy::Never),
                 "www.example",
                 Qtype::A,
             )
@@ -2140,7 +2195,7 @@ mod tests {
         assert!(res.cache.get("www.example", Qtype::A).is_some());
         let again = res
             .resolve(
-                &ResolutionPlan::Chain(vec![plain_endpoint(port)], vec![], false),
+                &ResolutionPlan::Chain(vec![plain_endpoint(port)], vec![], FallbackPolicy::Never),
                 "www.example",
                 Qtype::A,
             )
@@ -2158,7 +2213,7 @@ mod tests {
         let mut res = dead_resolver();
         let resp = res
             .resolve(
-                &ResolutionPlan::Chain(vec![plain_endpoint(port)], vec![], false),
+                &ResolutionPlan::Chain(vec![plain_endpoint(port)], vec![], FallbackPolicy::Never),
                 "www.example",
                 Qtype::A,
             )
@@ -2182,7 +2237,7 @@ mod tests {
                 &ResolutionPlan::Chain(
                     vec![plain_endpoint(bad_port), plain_endpoint(good_port)],
                     vec![],
-                    false,
+                    FallbackPolicy::Never,
                 ),
                 "www.example",
                 Qtype::A,
@@ -2191,6 +2246,190 @@ mod tests {
         assert_eq!(resp.answers.len(), 1);
         h1.join().unwrap();
         h2.join().unwrap();
+    }
+
+    // ===== AUD-T2-05: fallback-политика ответа (паритет
+    // ===== resolver.go:324-342 + msgToIP @ util.go:304-322) ========
+
+    /// Ответ БЕЗ IP (NODATA) при установленной фолбэк-цепи →
+    /// фолбэк-запрос, ответ фолбэка ЗАМЕЩАЕТ основной (паритет
+    /// fall-through `len(ips)==0` @ resolver.go:325-335). Пустой
+    /// ipcidr-фильтр — правило «ноль IP» действует ВСЕГДА (паритет:
+    /// `shouldIPFallback` при пустом списке — false).
+    #[test]
+    fn nodata_answer_triggers_fallback_replacement() {
+        let (main_port, main_hits, main_handle) = spawn_udp_mock(1, |q| mock_rcode_response(q, 0)); // NODATA
+        let (fb_port, fb_hits, fb_handle) = spawn_udp_mock(1, |q| {
+            mock_a_response(q, None, None, std::net::Ipv4Addr::new(142, 250, 10, 1))
+        });
+        let mut res = dead_resolver();
+        let resp = res
+            .resolve(
+                &ResolutionPlan::Chain(
+                    vec![plain_endpoint(main_port)],
+                    vec![plain_endpoint(fb_port)],
+                    FallbackPolicy::OnFailureOrIpMatch(Arc::new(
+                        FallbackIpMatcher::parse(&[]).expect("empty"),
+                    )),
+                ),
+                "www.example",
+                Qtype::A,
+            )
+            .expect("fallback replaces the NODATA answer");
+        assert_eq!(resp.answers.len(), 1, "ответ фолбэка");
+        assert!(
+            matches!(
+                &resp.answers[0].data,
+                RecordData::A(ip) if *ip == std::net::Ipv4Addr::new(142, 250, 10, 1)
+            ),
+            "IP фолбэка, не основной"
+        );
+        assert_eq!(main_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(fb_hits.load(Ordering::SeqCst), 1);
+        main_handle.join().unwrap();
+        fb_handle.join().unwrap();
+    }
+
+    /// Ответ с IP, совпавшим с ipcidr-фильтром → фолбэк-запрос,
+    /// ответ фолбэка ЗАМЕЩАЕТ основной (паритет
+    /// `shouldNotFallback == false` @ resolver.go:326-334).
+    #[test]
+    fn ipcidr_match_answer_triggers_fallback_replacement() {
+        let filter =
+            Arc::new(FallbackIpMatcher::parse(&["192.0.2.0/24".to_string()]).expect("cidr"));
+        // Основной отвечает АДРЕСОМ ВНУТРИ фильтра.
+        let (main_port, _main_hits, main_handle) = spawn_udp_mock(1, |q| {
+            mock_a_response(q, None, None, std::net::Ipv4Addr::new(192, 0, 2, 17))
+        });
+        let (fb_port, fb_hits, fb_handle) = spawn_udp_mock(1, |q| {
+            mock_a_response(q, None, None, std::net::Ipv4Addr::new(142, 250, 10, 1))
+        });
+        let mut res = dead_resolver();
+        let resp = res
+            .resolve(
+                &ResolutionPlan::Chain(
+                    vec![plain_endpoint(main_port)],
+                    vec![plain_endpoint(fb_port)],
+                    FallbackPolicy::OnFailureOrIpMatch(Arc::clone(&filter)),
+                ),
+                "www.example",
+                Qtype::A,
+            )
+            .expect("filter-matched answer is replaced");
+        assert!(
+            matches!(
+                &resp.answers[0].data,
+                RecordData::A(ip) if *ip == std::net::Ipv4Addr::new(142, 250, 10, 1)
+            ),
+            "ответ фолбэка замещает основной"
+        );
+        assert_eq!(fb_hits.load(Ordering::SeqCst), 1, "фолбэк консумирован");
+        main_handle.join().unwrap();
+        fb_handle.join().unwrap();
+    }
+
+    /// Ответ с IP ВНЕ фильтра → основной ответ принимается,
+    /// фолбэк НЕ консумируется (паритет
+    /// `shouldNotFallback == true` @ resolver.go:327-333).
+    #[test]
+    fn answer_ip_outside_filter_keeps_main() {
+        let filter =
+            Arc::new(FallbackIpMatcher::parse(&["192.0.2.0/24".to_string()]).expect("cidr"));
+        let (main_port, main_hits, main_handle) = spawn_udp_mock(1, |q| {
+            mock_a_response(q, None, None, std::net::Ipv4Addr::new(93, 184, 216, 34))
+        });
+        // Фолбэк-мок запущен, но НЕ должен получить запрос.
+        let (fb_port, fb_hits, fb_handle) = spawn_udp_mock(1, |q| {
+            mock_a_response(q, None, None, std::net::Ipv4Addr::new(142, 250, 10, 1))
+        });
+        let mut res = dead_resolver();
+        let resp = res
+            .resolve(
+                &ResolutionPlan::Chain(
+                    vec![plain_endpoint(main_port)],
+                    vec![plain_endpoint(fb_port)],
+                    FallbackPolicy::OnFailureOrIpMatch(Arc::clone(&filter)),
+                ),
+                "www.example",
+                Qtype::A,
+            )
+            .expect("main answer stands");
+        assert!(
+            matches!(
+                &resp.answers[0].data,
+                RecordData::A(ip) if *ip == std::net::Ipv4Addr::new(93, 184, 216, 34)
+            ),
+            "основной ответ (IP вне фильтра)"
+        );
+        assert_eq!(main_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(fb_hits.load(Ordering::SeqCst), 0, "фолбэк НЕ консумирован");
+        main_handle.join().unwrap();
+        fb_handle.join().unwrap();
+    }
+
+    /// [`FallbackPolicy::Never`] (policy-совпадение — паритет
+    /// `ipExchange:300-303`): успешный основной ответ НЕ
+    /// проверяется и НЕ замещается — фолбэк не консумируется.
+    #[test]
+    fn never_policy_skips_fallback_entirely() {
+        let (main_port, main_hits, main_handle) = spawn_udp_mock(1, |q| {
+            mock_a_response(q, None, None, std::net::Ipv4Addr::new(192, 0, 2, 17))
+        });
+        let (fb_port, fb_hits, fb_handle) = spawn_udp_mock(1, |q| {
+            mock_a_response(q, None, None, std::net::Ipv4Addr::new(142, 250, 10, 1))
+        });
+        let mut res = dead_resolver();
+        let resp = res
+            .resolve(
+                &ResolutionPlan::Chain(
+                    vec![plain_endpoint(main_port)],
+                    vec![plain_endpoint(fb_port)],
+                    FallbackPolicy::Never,
+                ),
+                "www.example",
+                Qtype::A,
+            )
+            .expect("main answer stands");
+        assert!(
+            matches!(
+                &resp.answers[0].data,
+                RecordData::A(ip) if *ip == std::net::Ipv4Addr::new(192, 0, 2, 17)
+            ),
+            "основной ответ без проверок"
+        );
+        assert_eq!(main_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(fb_hits.load(Ordering::SeqCst), 0);
+        main_handle.join().unwrap();
+        fb_handle.join().unwrap();
+    }
+
+    /// Провал фолбэка ПОСЛЕ триггера — ЧЕСТНЫЙ отказ (паритет:
+    /// ошибка фолбэка замещает основной ответ —
+    /// resolver.go:340-341; основной ответ НЕ тихо сохраняется —
+    /// скрытых фолбэков нет, AGENTS §2).
+    #[test]
+    fn fallback_failure_after_trigger_is_honest() {
+        let (main_port, _main_hits, main_handle) = spawn_udp_mock(1, |q| mock_rcode_response(q, 0)); // NODATA → триггер
+        // Фолбэк отвечает SERVFAIL — ошибка (паритет util.go:432-435).
+        let (fb_port, fb_hits, fb_handle) = spawn_udp_mock(1, |q| mock_rcode_response(q, 2));
+        let mut res = dead_resolver();
+        let err = res
+            .resolve(
+                &ResolutionPlan::Chain(
+                    vec![plain_endpoint(main_port)],
+                    vec![plain_endpoint(fb_port)],
+                    FallbackPolicy::OnFailureOrIpMatch(Arc::new(
+                        FallbackIpMatcher::parse(&[]).expect("empty"),
+                    )),
+                ),
+                "www.example",
+                Qtype::A,
+            )
+            .expect_err("фолбэк-провал после триггера — честный отказ");
+        assert!(matches!(err, OrchestratorError::AllEndpointsFailed(_)));
+        assert_eq!(fb_hits.load(Ordering::SeqCst), 1, "фолбэк консумирован");
+        main_handle.join().unwrap();
+        fb_handle.join().unwrap();
     }
 
     /// Happy path through the connected UDP socket plus verification,
@@ -2202,7 +2441,7 @@ mod tests {
             mock_a_response(q, None, None, std::net::Ipv4Addr::new(142, 250, 10, 1))
         });
         let mut res = dead_resolver();
-        let plan = ResolutionPlan::Chain(vec![plain_endpoint(port)], vec![], false);
+        let plan = ResolutionPlan::Chain(vec![plain_endpoint(port)], vec![], FallbackPolicy::Never);
         let resp = res
             .resolve(&plan, "www.example", Qtype::A)
             .expect("genuine answer must be accepted");
@@ -2236,7 +2475,7 @@ mod tests {
         });
         let mut res = dead_resolver();
         // Warm the cache with a genuine answer for the name.
-        let plan = ResolutionPlan::Chain(vec![plain_endpoint(port)], vec![], false);
+        let plan = ResolutionPlan::Chain(vec![plain_endpoint(port)], vec![], FallbackPolicy::Never);
         res.resolve(&plan, "blocked.example", Qtype::A)
             .expect("genuine answer");
         // Same name behind an rcode:// blocking policy: the policy wins.
@@ -2249,7 +2488,7 @@ mod tests {
         };
         let resp = res
             .resolve(
-                &ResolutionPlan::Chain(vec![rcode_ep], vec![], false),
+                &ResolutionPlan::Chain(vec![rcode_ep], vec![], FallbackPolicy::Never),
                 "blocked.example",
                 Qtype::A,
             )
@@ -2283,7 +2522,7 @@ mod tests {
                 .with_fakeip(engine);
         let resp = res
             .resolve_entry(
-                &ResolutionPlan::Chain(vec![], vec![], false),
+                &ResolutionPlan::Chain(vec![], vec![], FallbackPolicy::Never),
                 "sep.test",
                 Qtype::A,
             )

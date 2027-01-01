@@ -74,7 +74,7 @@ use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 
 use aeris_dns::{
-    BootstrapResolver, DnsCache, DnsPolicy, DnsResponse, FakeIpEngine, HostsFile,
+    BootstrapResolver, DnsCache, DnsPolicy, DnsResponse, FakeIpEngine, FallbackPolicy, HostsFile,
     OrchestratedResolver, PolicyError, Qtype, RawDnsConfig, Record, RecordData, ResolutionPlan,
     ResolverEndpoint, TlsConfigProvider,
 };
@@ -177,6 +177,7 @@ fn policy_rejection(error: PolicyError) -> ResolverBuildError {
         PolicyError::BadDomainPattern(_) => "a nameserver-policy pattern is malformed",
         PolicyError::BadEnhancedMode(_) => "the enhanced-mode value is outside the reference set",
         PolicyError::BadFakeIpRange(_) => "the fake-ip-range value is not a valid IPv4 prefix",
+        PolicyError::BadIpCidr(_) => "a fallback-filter.ipcidr entry is not a strict CIDR",
     };
     ResolverBuildError::PolicyRejected { reason }
 }
@@ -483,7 +484,7 @@ impl PolicyDirectResolver {
         } else {
             self.endpoints.clone()
         };
-        ResolutionPlan::Chain(endpoints, Vec::new(), false)
+        ResolutionPlan::Chain(endpoints, Vec::new(), FallbackPolicy::Never)
     }
 }
 
