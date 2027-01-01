@@ -1,0 +1,22 @@
+[package]
+name = "aeris-socks5"
+description = "SOCKS5 protocol codec and handshake for Aeris (паритет-фоллоу-аут 1а)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Async stream surface for the handshake (AsyncRead/AsyncWrite traits).
+# Same pin/features baseline as aeris-trojan/aeris-vmess (D-30 workspace
+# crypto stack). The crate never touches sockets itself - the caller wires
+# the stream (TCP dial + optional TLS happens in aeris-connect); the UDP
+# association socket likewise belongs to the wiring layer (aeris-core
+# dialers), matching the aeris-trojan layering discipline.
+tokio = { version = "=1.54.1", default-features = false, features = ["io-util"] }
+
+[dev-dependencies]
+# Loopback harness tests: real TCP listener + UDP relay socket speak the
+# SOCKS5 grammar against the client handshake (no external network).
+# "time" - association-liveness sleeps in the harness.
+tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "macros", "net", "rt", "time"] }

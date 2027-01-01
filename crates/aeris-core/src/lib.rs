@@ -322,9 +322,12 @@ pub mod node_composition;
 // M-16г: четвёртый носитель роутера — AnyTLS (`AnytlsTunDialer`).
 // M-16д: пятый носитель роутера — Hysteria2 (`Hysteria2TunDialer`).
 // M-16е: шестой носитель роутера — TUIC (`TuicTunDialer`).
+// Паритет-фоллоу-аут 1а: седьмой носитель роутера — SOCKS5
+// (`Socks5TunDialer`).
 pub mod anytls_dialer;
 pub mod composition_dialer;
 pub mod hysteria2_dialer;
+pub mod socks5_dialer;
 pub mod ss_dialer;
 pub mod trojan_dialer;
 pub mod tuic_dialer;

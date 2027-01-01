@@ -725,6 +725,9 @@ fn run_session(
     // M-16е: TUIC-шаблоны композиции (дискретный реестр — та же
     // дисциплина: два экземпляра, владение раздельное).
     let tuic_nodes = composition.tuic_nodes().clone();
+    // Паритет-фоллоу-аут 1а: SOCKS5-шаблоны композиции (дискретный
+    // реестр — та же дисциплина: два экземпляра, владение раздельное).
+    let socks5_nodes = composition.socks5_nodes().clone();
     // Каскад `dialer-proxy` для vless-носителя (срез 12-40 C23c):
     // карта несущих — в оба диалера (главный + роутерный).
     let vless_carriers = composition.vless_carriers().clone();
@@ -753,6 +756,11 @@ fn run_session(
     // M-16е: TUIC-ноды — та же дисциплина известность-реестра.
     for name in tuic_nodes.keys() {
         eprintln!("aeris-core: the tuic node registered: name={name:?}");
+    }
+    // Паритет-фоллоу-аут 1а: SOCKS5-ноды — та же дисциплина
+    // известность-реестра.
+    for name in socks5_nodes.keys() {
+        eprintln!("aeris-core: the socks5 node registered: name={name:?}");
     }
     // M-16а: UDP-способность SS-нод — индекс (5a0d) строится ПОСЛЕ
     // сборки диалеров (роутерная ветка консумирует `ss_nodes`),
@@ -794,6 +802,14 @@ fn run_session(
     // QUIC-семейства).
     let tuic_udp_pairs: Vec<(String, bool)> =
         tuic_nodes.keys().map(|name| (name.clone(), true)).collect();
+    // Паритет-фоллоу-аут 1а: UDP-способность SOCKS5-нод — та же
+    // дисциплина предсбора, что у Trojan/AnyTLS (`udp` — публичный
+    // столбец спеки; паритет mihomo `Socks5Option.UDP`; отложенные
+    // записи НЕ входят).
+    let socks5_udp_pairs: Vec<(String, bool)> = socks5_nodes
+        .iter()
+        .map(|(name, spec)| (name.clone(), spec.udp))
+        .collect();
     let tls = aeris_tls::system_client_config()
         .map(Arc::new)
         .map_err(|error| format!("the system TLS config: {error}"))?;
@@ -807,7 +823,8 @@ fn run_session(
     // VMess-реестре (M-16б) → VMess-носитель, в Trojan-реестре
     // (M-16в) → Trojan-носитель, в AnyTLS-реестре (M-16г) →
     // AnyTLS-носитель, в Hysteria2-реестре (M-16д) → Hysteria2-
-    // носитель, в TUIC-реестре (M-16е) → TUIC-носитель, иначе →
+    // носитель, в TUIC-реестре (M-16е) → TUIC-носитель, в SOCKS5-
+    // реестре (паритет-фоллоу-аут 1а) → SOCKS5-носитель, иначе →
     // несущий композит vless+WG (реестры ДИСКРЕТНЫ — композиция
     // раскладывает запись в один носитель).
     let dialer = crate::composition_dialer::CompositionDialer::new(
@@ -858,6 +875,16 @@ fn run_session(
             Some(Arc::clone(&tls)),
             vless_seam.clone(),
         ),
+        // Паритет-фоллоу-аут 1а: SOCKS5-носитель (реестр дискретен —
+        // композиция; `Transport`-параметра НЕТ — plaintext легален,
+        // TLS-конфиг вызывающей стороны консумируется `tls: true`-
+        // нодами с инертным гейтом).
+        crate::socks5_dialer::Socks5TunDialer::new(
+            runtime.handle().clone(),
+            socks5_nodes.clone(),
+            Some(Arc::clone(&tls)),
+            vless_seam.clone(),
+        ),
         crate::carrier_dialer::CarrierDialer::new(
             runtime.handle().clone(),
             VlessTunDialer::new(
@@ -877,9 +904,10 @@ fn run_session(
     // pump-потока DNS-запросов). M-16а: та же роутерная форма
     // (SS-носитель + несущий); M-16б: + VMess-носитель; M-16в: +
     // Trojan-носитель; M-16г: + AnyTLS-носитель; M-16д: +
-    // Hysteria2-носитель; M-16е: + TUIC-носитель — DoH-сервер,
-    // привязанный к SS/Vmess/Trojan/AnyTLS/Hysteria2/TUIC-ноде,
-    // консумирует путь роутерного шва.
+    // Hysteria2-носитель; M-16е: + TUIC-носитель; паритет-
+    // фоллоу-аут 1а: + SOCKS5-носитель — DoH-сервер, привязанный к
+    // SS/Vmess/Trojan/AnyTLS/Hysteria2/TUIC/SOCKS5-ноде, консумирует
+    // путь роутерного шва.
     let router_dialer = Arc::new(crate::dns_endpoint_router::CarrierRoutedDialer::new(
         crate::composition_dialer::CompositionDialer::new(
             crate::ss_dialer::SsTunDialer::from_templates(
@@ -932,6 +960,14 @@ fn run_session(
             crate::tuic_dialer::TuicTunDialer::new(
                 runtime.handle().clone(),
                 tuic_nodes.clone(),
+                Some(Arc::clone(&tls)),
+                vless_seam.clone(),
+            ),
+            // Паритет-фоллоу-аут 1а: SOCKS5-носитель роутера (та же
+            // дисциплина клона; `Transport`-параметра НЕТ).
+            crate::socks5_dialer::Socks5TunDialer::new(
+                runtime.handle().clone(),
+                socks5_nodes.clone(),
                 Some(Arc::clone(&tls)),
                 vless_seam.clone(),
             ),
@@ -1001,7 +1037,11 @@ fn run_session(
             // `udp`-столбца нет И серверного auth-гейта нет; индекс —
             // паритет хардкода mihomo `UDP: true` (tuic.go:254),
             // модуль-док `tuic_dialer`).
-            .chain(tuic_udp_pairs),
+            .chain(tuic_udp_pairs)
+            // Паритет-фоллоу-аут 1а: SOCKS5-ноды — та же дисциплина
+            // индекса (`udp` — публичный столбец спеки; паритет
+            // mihomo `Socks5Option.UDP`).
+            .chain(socks5_udp_pairs),
     );
     // (5a0) D13 роутер (срез 12-38b): снимок поверхности ДО консюма
     // цепей/групп композицией (клон — пайплайн получает свою пару);
@@ -1011,7 +1051,8 @@ fn run_session(
     // носителя (диал-форма роутера консумирует оба реестра).
     // M-16б: + VMess-носитель; M-16в: + Trojan-носитель; M-16г: +
     // AnyTLS-носитель; M-16д: + Hysteria2-носитель; M-16е: +
-    // TUIC-носитель (та же диспетч-форма роутера).
+    // TUIC-носитель; паритет-фоллоу-аут 1а: + SOCKS5-носитель (та
+    // же диспетч-форма роутера).
     let mut known_nodes: std::collections::HashSet<String> =
         composition.nodes().keys().cloned().collect();
     known_nodes.extend(ss_nodes.keys().cloned());
@@ -1020,6 +1061,7 @@ fn run_session(
     known_nodes.extend(anytls_nodes.keys().cloned());
     known_nodes.extend(hysteria2_nodes.keys().cloned());
     known_nodes.extend(tuic_nodes.keys().cloned());
+    known_nodes.extend(socks5_nodes.keys().cloned());
     dns_router.arm(router_dialer, known_nodes);
     let mut session = WorkerSession::compose(
         &dns,

@@ -20,6 +20,7 @@ members = [
     "crates/aeris-reload",
     "crates/aeris-vmess",
     "crates/aeris-trojan",
+    "crates/aeris-socks5",
     "crates/aeris-shadowsocks2022",
     "crates/aeris-shadowsocks-core",
     "crates/aeris-shadowtls-core",

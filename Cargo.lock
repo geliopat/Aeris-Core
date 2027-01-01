@@ -72,6 +72,7 @@ dependencies = [
  "aeris-shadowsocks2022",
  "aeris-shadowtls-core",
  "aeris-singmux",
+ "aeris-socks5",
  "aeris-tls",
  "aeris-transport",
  "aeris-trojan",
@@ -399,6 +400,13 @@ dependencies = [
 
 [[package]]
 name = "aeris-singmux"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
+name = "aeris-socks5"
 version = "0.1.0"
 dependencies = [
  "tokio",

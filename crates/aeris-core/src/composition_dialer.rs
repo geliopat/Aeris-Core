@@ -6,7 +6,8 @@
 //!
 //! [`CompositionDialer`] — носители под одним [`ProxyDialer`]-
 //! контрактом (M-16а — два; M-16б — третий; M-16в — четвёртый;
-//! M-16г — пятый; M-16д — шестой; M-16е — седьмой):
+//! M-16г — пятый; M-16д — шестой; M-16е — седьмой; паритет-
+//! фоллоу-аут 1а — восьмой):
 //!
 //! * [`SsTunDialer`] — SS-семейство (классический Shadowsocks +
 //!   ss2022; реестры раскладывает композиция `node_composition`);
@@ -20,6 +21,8 @@
 //!   `hysteria2_nodes` композиции);
 //! * [`TuicTunDialer`] — TUIC (M-16е; реестр `tuic_nodes`
 //!   композиции);
+//! * [`Socks5TunDialer`] — SOCKS5 (паритет-фоллоу-аут 1а; реестр
+//!   `socks5_nodes` композиции);
 //! * [`CarrierDialer`] — несущий композит vless + WG-ноги
 //!   (прежняя прод-форма; не изменён).
 //!
@@ -27,10 +30,11 @@
 //! иначе в VMess-реестре → VMess-носитель, иначе в Trojan-реестре →
 //! Trojan-носитель, иначе в AnyTLS-реестре → AnyTLS-носитель, иначе в
 //! Hysteria2-реестре → Hysteria2-носитель, иначе в TUIC-реестре →
-//! TUIC-носитель, иначе → несущий. Реестры ДИСКРЕТНЫ (композиция
-//! кладёт запись `proxies[]` в РОВНО ОДИН носитель;
-//! ss/vmess/trojan/anytls/hysteria2/tuic+`dialer-proxy`/ss/vmess/
-//! trojan/anytls/hysteria2/tuic+`smux` — ОТЛОЖЕНЫ
+//! TUIC-носитель, иначе в SOCKS5-реестре → SOCKS5-носитель, иначе →
+//! несущий. Реестры ДИСКРЕТНЫ (композиция кладёт запись `proxies[]`
+//! в РОВНО ОДИН носитель;
+//! ss/vmess/trojan/anytls/hysteria2/tuic/socks5+`dialer-proxy`/ss/
+//! vmess/trojan/anytls/hysteria2/tuic/socks5+`smux` — ОТЛОЖЕНЫ
 //! на композиции, [`DeferredReason`](crate::node_composition::
 //! DeferredReason)), поэтому пересечения имён невозможны по
 //! конструкции — скрытых приоритетов нет.
@@ -53,6 +57,7 @@ use crate::anytls_dialer::AnytlsTunDialer;
 use crate::carrier_dialer::{CarrierDialer, CarrierTcpSession, CarrierUdpSession};
 use crate::dns_endpoint_router::{PollDatagram, PollSession};
 use crate::hysteria2_dialer::Hysteria2TunDialer;
+use crate::socks5_dialer::Socks5TunDialer;
 use crate::ss_dialer::SsTunDialer;
 use crate::trojan_dialer::TrojanTunDialer;
 use crate::tuic_dialer::TuicTunDialer;
@@ -75,15 +80,24 @@ pub struct CompositionDialer {
     hysteria2: Hysteria2TunDialer,
     /// TUIC-носитель (M-16е — паритет-программа).
     tuic: TuicTunDialer,
+    /// SOCKS5-носитель (паритет-фоллоу-аут 1а).
+    socks5: Socks5TunDialer,
     carrier: CarrierDialer,
 }
 
 impl CompositionDialer {
     /// Роутер над SS-носителем, VMess-носителем (M-16б), Trojan-
     /// носителем (M-16в), AnyTLS-носителем (M-16г), Hysteria2-
-    /// носителем (M-16д), TUIC-носителем (M-16е) и несущим
-    /// композитом (реестры ДИСКРЕТНЫ — композиция; приоритеты не
-    /// нужны).
+    /// носителем (M-16д), TUIC-носителем (M-16е), SOCKS5-носителем
+    /// (паритет-фоллоу-аут 1а) и несущим композитом (реестры
+    /// ДИСКРЕТНЫ — композиция; приоритеты не нужны).
+    ///
+    /// `too_many_arguments` — вход-инъекционная композиция (семь
+    /// носителей + несущий композит — диспетч-форма М-16-0(1));
+    /// прецедент дома — `worker_runtime.rs:86` (тот же профиль:
+    /// композиционный вход с инъекциями, а не «интерфейс с
+    /// раздутым списком»).
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn new(
         ss: SsTunDialer,
@@ -92,6 +106,7 @@ impl CompositionDialer {
         anytls: AnytlsTunDialer,
         hysteria2: Hysteria2TunDialer,
         tuic: TuicTunDialer,
+        socks5: Socks5TunDialer,
         carrier: CarrierDialer,
     ) -> Self {
         Self {
@@ -101,6 +116,7 @@ impl CompositionDialer {
             anytls,
             hysteria2,
             tuic,
+            socks5,
             carrier,
         }
     }
@@ -146,6 +162,13 @@ impl CompositionDialer {
     pub fn owns_tuic(&self, proxy: &str) -> bool {
         self.tuic.has_node(proxy)
     }
+
+    /// Принадлежит ли имя SOCKS5-носителю (паритет-фоллоу-аут 1а;
+    /// диагностика/тесты — диспетч-форма).
+    #[must_use]
+    pub fn owns_socks5(&self, proxy: &str) -> bool {
+        self.socks5.has_node(proxy)
+    }
 }
 
 /// TCP-сессия композитного роутера (enum носителей — делегирование;
@@ -163,6 +186,9 @@ pub enum CompositionTcpSession {
     Hysteria2(BridgeTcpSession),
     /// TUIC-мостовая сессия (носитель [`TuicTunDialer`], M-16е).
     Tuic(BridgeTcpSession),
+    /// SOCKS5-мостовая сессия (носитель [`Socks5TunDialer`],
+    /// паритет-фоллоу-аут 1а).
+    Socks5(BridgeTcpSession),
     /// Сессия несущего композита (носитель [`CarrierDialer`]).
     Carrier(CarrierTcpSession),
 }
@@ -170,15 +196,16 @@ pub enum CompositionTcpSession {
 impl TcpProxySession for CompositionTcpSession {
     fn write_payload(&mut self, buf: &[u8]) -> io::Result<()> {
         match self {
-            // SS, VMess, Trojan, AnyTLS, Hysteria2 и TUIC — один
-            // мост-продукт (`BridgeTcpSession`): делегирование без
-            // дублирования (AGENTS §3).
+            // SS, VMess, Trojan, AnyTLS, Hysteria2, TUIC и SOCKS5 —
+            // один мост-продукт (`BridgeTcpSession`): делегирование
+            // без дублирования (AGENTS §3).
             Self::Ss(session)
             | Self::Vmess(session)
             | Self::Trojan(session)
             | Self::Anytls(session)
             | Self::Hysteria2(session)
-            | Self::Tuic(session) => session.write_payload(buf),
+            | Self::Tuic(session)
+            | Self::Socks5(session) => session.write_payload(buf),
             // Явная квалификация: у `CarrierTcpSession` ЕСТЬ и
             // поллинг-контракт роутера (одинаковые имена методов).
             Self::Carrier(session) => {
@@ -194,7 +221,8 @@ impl TcpProxySession for CompositionTcpSession {
             | Self::Trojan(session)
             | Self::Anytls(session)
             | Self::Hysteria2(session)
-            | Self::Tuic(session) => session.read_response(buf),
+            | Self::Tuic(session)
+            | Self::Socks5(session) => session.read_response(buf),
             Self::Carrier(session) => {
                 <CarrierTcpSession as TcpProxySession>::read_response(session, buf)
             }
@@ -216,6 +244,9 @@ pub enum CompositionUdpSession {
     Hysteria2(BridgeUdpSession),
     /// TUIC-мостовой путь (носитель [`TuicTunDialer`], M-16е).
     Tuic(BridgeUdpSession),
+    /// SOCKS5-мостовой путь (носитель [`Socks5TunDialer`],
+    /// паритет-фоллоу-аут 1а).
+    Socks5(BridgeUdpSession),
     /// Путь несущего композита (носитель [`CarrierDialer`]).
     Carrier(CarrierUdpSession),
 }
@@ -229,7 +260,8 @@ impl UdpProxySession for CompositionUdpSession {
             | Self::Trojan(session)
             | Self::Anytls(session)
             | Self::Hysteria2(session)
-            | Self::Tuic(session) => session.send_payload(buf),
+            | Self::Tuic(session)
+            | Self::Socks5(session) => session.send_payload(buf),
             // Явная квалификация — см. [`CompositionTcpSession`].
             Self::Carrier(session) => {
                 <CarrierUdpSession as UdpProxySession>::send_payload(session, buf)
@@ -244,7 +276,8 @@ impl UdpProxySession for CompositionUdpSession {
             | Self::Trojan(session)
             | Self::Anytls(session)
             | Self::Hysteria2(session)
-            | Self::Tuic(session) => session.recv_response(buf),
+            | Self::Tuic(session)
+            | Self::Socks5(session) => session.recv_response(buf),
             Self::Carrier(session) => {
                 <CarrierUdpSession as UdpProxySession>::recv_response(session, buf)
             }
@@ -319,6 +352,13 @@ impl ProxyDialer for CompositionDialer {
                 self.tuic.dial_tcp(proxy, dst_ip, dst_port)?,
             ));
         }
+        // SOCKS5-носитель (паритет-фоллоу-аут 1а): та же дисциплина
+        // дискретных веток.
+        if self.socks5.has_node(proxy) {
+            return Ok(CompositionTcpSession::Socks5(
+                self.socks5.dial_tcp(proxy, dst_ip, dst_port)?,
+            ));
+        }
         Ok(CompositionTcpSession::Carrier(
             self.carrier.dial_tcp(proxy, dst_ip, dst_port)?,
         ))
@@ -363,6 +403,13 @@ impl ProxyDialer for CompositionDialer {
         if self.tuic.has_node(proxy) {
             return Ok(CompositionUdpSession::Tuic(
                 self.tuic.dial_udp(proxy, dst_ip, dst_port)?,
+            ));
+        }
+        // SOCKS5-носитель (паритет-фоллоу-аут 1а): та же дисциплина
+        // дискретных веток.
+        if self.socks5.has_node(proxy) {
+            return Ok(CompositionUdpSession::Socks5(
+                self.socks5.dial_udp(proxy, dst_ip, dst_port)?,
             ));
         }
         Ok(CompositionUdpSession::Carrier(
@@ -490,6 +537,18 @@ mod tests {
         })
     }
 
+    /// SOCKS5-запись (минимальная валидная форма парсера — гейты
+    /// `socks5.rs`: server/port обязательны, tls/udp ОПЦИОНАЛЬНЫ —
+    /// plaintext легален; паритет-фоллоу-аут 1а).
+    fn socks5_entry(name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "name": name,
+            "type": "socks5",
+            "server": "127.0.0.1",
+            "port": 1080,
+        })
+    }
+
     /// Диспетч-форма: имя → носитель (дискретность реестров —
     /// запись попадает в РОВНО один; переключений нет).
     #[test]
@@ -502,10 +561,11 @@ mod tests {
             anytls_entry("at"),
             hysteria2_entry("hy"),
             tuic_entry("tu"),
+            socks5_entry("s5"),
             vless_entry("vl"),
         ]));
         let composition = compose_nodes(&doc).expect("композиция");
-        // Реестры дискретны: восемь имён — семь носителей.
+        // Реестры дискретны: девять имён — восемь носителей.
         let ss_templates = composition.ss_nodes();
         assert!(ss_templates.contains_key("ss-old"));
         assert!(ss_templates.contains_key("ss-new"));
@@ -531,6 +591,11 @@ mod tests {
         assert!(composition.tuic_nodes().contains_key("tu"));
         assert!(!composition.tuic_nodes().contains_key("hy"));
         assert!(!composition.nodes().contains_key("tu"));
+        // Паритет-фоллоу-аут 1а: SOCKS5-реестр дискретен (имя НЕ
+        // попадает в остальные).
+        assert!(composition.socks5_nodes().contains_key("s5"));
+        assert!(!composition.socks5_nodes().contains_key("tu"));
+        assert!(!composition.nodes().contains_key("s5"));
 
         let runtime = tokio::runtime::Runtime::new().expect("рантайм");
         let dialer = CompositionDialer::new(
@@ -573,6 +638,12 @@ mod tests {
                 None,
                 None,
             ),
+            crate::socks5_dialer::Socks5TunDialer::new(
+                runtime.handle().clone(),
+                composition.socks5_nodes().clone(),
+                None,
+                None,
+            ),
             crate::carrier_dialer::CarrierDialer::new(
                 runtime.handle().clone(),
                 crate::tun_bridge::VlessTunDialer::new(
@@ -606,6 +677,9 @@ mod tests {
         // M-16е: принадлежность — по реестру TUIC.
         assert!(dialer.owns_tuic("tu"));
         assert!(!dialer.owns_tuic("hy"));
+        // Паритет-фоллоу-аут 1а: принадлежность — по реестру SOCKS5.
+        assert!(dialer.owns_socks5("s5"));
+        assert!(!dialer.owns_socks5("tu"));
     }
 
     /// Имя вне обоих носителей — честный «unknown proxy» (скрытых
@@ -652,6 +726,12 @@ mod tests {
             crate::tuic_dialer::TuicTunDialer::new(
                 runtime.handle().clone(),
                 composition.tuic_nodes().clone(),
+                None,
+                None,
+            ),
+            crate::socks5_dialer::Socks5TunDialer::new(
+                runtime.handle().clone(),
+                composition.socks5_nodes().clone(),
                 None,
                 None,
             ),

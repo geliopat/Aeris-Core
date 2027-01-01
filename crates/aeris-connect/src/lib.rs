@@ -91,6 +91,13 @@ pub use trojan::{
     trojan_client_tls,
 };
 
+/// SOCKS5 node dispatch slice (паритет-фоллоу-аут 1а).
+pub mod socks5;
+pub use socks5::{
+    Socks5NodeSpec, Socks5Stream, Socks5UdpRecvHalf, Socks5UdpSendHalf, Socks5UdpSession,
+    connect_socks5, connect_socks5_udp, socks5_client_tls, socks5_target_address,
+};
+
 /// Shadowsocks 2022 node dispatch slice (PROTO-02, P1 slice C).
 pub mod shadowsocks2022;
 pub use shadowsocks2022::{
@@ -902,6 +909,11 @@ pub enum ConnectError {
     Vmess(aeris_vmess::Error),
     /// The Trojan header exchange or session I/O failed.
     Trojan(aeris_trojan::Error),
+    /// The SOCKS5 handshake, UDP-ассоциация или сессионный I/O
+    /// failed (паритет-фоллоу-аут 1а; диагностика крейта — статические
+    /// классы + RFC 1928 §6 коды ответа, учётных данных НЕсти —
+    /// дисциплина DIAGNOSTICS).
+    Socks5(aeris_socks5::Error),
     /// The Shadowsocks 2022 method/PSK parsing, handshake or session I/O
     /// failed (the codec error carries a static detail only — no secret).
     Shadowsocks2022(aeris_shadowsocks2022::Error),
@@ -974,6 +986,7 @@ impl std::fmt::Display for ConnectError {
             Self::Tls(err) => write!(f, "tls handshake failed: {err}"),
             Self::Vmess(err) => write!(f, "vmess failed: {err}"),
             Self::Trojan(err) => write!(f, "trojan failed: {err}"),
+            Self::Socks5(err) => write!(f, "socks5 failed: {err}"),
             Self::Shadowsocks2022(err) => write!(f, "shadowsocks 2022 failed: {err}"),
             Self::Shadowsocks(err) => write!(f, "shadowsocks failed: {err}"),
             Self::Hysteria2(err) => write!(f, "hysteria2 failed: {err}"),

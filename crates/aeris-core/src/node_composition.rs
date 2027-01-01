@@ -210,6 +210,11 @@ pub struct NodeComposition {
     /// trust/ALPN/heartbeat/UDP-режим/транспорт-тюнинг — столбцы
     /// спеки); носитель [`TuicTunDialer`](crate::tuic_dialer).
     tuic_nodes: HashMap<String, aeris_connect::TuicNodeSpec>,
+    /// SOCKS5-ноды (паритет-фоллоу-аут 1а — паритет-программа
+    /// отложенных протоколов): шаблон ноды — спецификация (учётные
+    /// данные/tls/udp/trust/диал-столбцы); носитель
+    /// [`Socks5TunDialer`](crate::socks5_dialer).
+    socks5_nodes: HashMap<String, aeris_connect::Socks5NodeSpec>,
     /// vless-ноды с несущим `dialer-proxy` (срез 12-40 C23c —
     /// каскад по образцу WG 12-17-ii-b): имя ноды → имя несущего.
     /// Потребляется [`CarrierDialer`](crate::carrier_dialer) при
@@ -398,6 +403,13 @@ impl NodeComposition {
         &self.tuic_nodes
     }
 
+    /// SOCKS5-ноды (паритет-фоллоу-аут 1а): имя → шаблон ноды (спека
+    /// с сессионными столбцами).
+    #[must_use]
+    pub fn socks5_nodes(&self) -> &HashMap<String, aeris_connect::Socks5NodeSpec> {
+        &self.socks5_nodes
+    }
+
     /// vless-ноды с несущим `dialer-proxy` (срез 12-40 C23c —
     /// каскад `dialer-proxy` для vless-носителя): имя ноды → имя
     /// несущего прокси.
@@ -462,6 +474,7 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
     let mut anytls_nodes: HashMap<String, aeris_connect::AnytlsNodeSpec> = HashMap::new();
     let mut hysteria2_nodes: HashMap<String, aeris_connect::Hysteria2NodeSpec> = HashMap::new();
     let mut tuic_nodes: HashMap<String, aeris_connect::TuicNodeSpec> = HashMap::new();
+    let mut socks5_nodes: HashMap<String, aeris_connect::Socks5NodeSpec> = HashMap::new();
     let mut vless_carriers: HashMap<String, String> = HashMap::new();
     let mut deferred = Vec::new();
     let mut warnings = Vec::new();
@@ -475,6 +488,7 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
             anytls_nodes,
             hysteria2_nodes,
             tuic_nodes,
+            socks5_nodes,
             vless_carriers,
             deferred,
             warnings,
@@ -494,7 +508,8 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
         // подменил бы маршрут без ведома владельца). Проверяются ВСЕ
         // носители (vless + WG — срез 12-17-iv; SS — M-16а; VMess —
         // M-16б; Trojan — M-16в; AnyTLS — M-16г; Hysteria2 — M-16д;
-        // TUIC — M-16е): одно имя — одна нода.
+        // TUIC — M-16е; SOCKS5 — паритет-фоллоу-аут 1а): одно имя —
+        // одна нода.
         if nodes.contains_key(name)
             || wg_nodes.contains_key(name)
             || ss_nodes.contains_key(name)
@@ -503,6 +518,7 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
             || anytls_nodes.contains_key(name)
             || hysteria2_nodes.contains_key(name)
             || tuic_nodes.contains_key(name)
+            || socks5_nodes.contains_key(name)
         {
             return Err(NodeCompositionError {
                 duplicate_name: name.to_owned(),
@@ -892,6 +908,63 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
             }
             continue;
         }
+        // SOCKS5-носитель (паритет-фоллоу-аут 1а — паритет-программа
+        // отложенных протоколов): шаблон — спецификация ноды
+        // (учётные данные/tls/udp/trust/диал-столбцы). `dialer-proxy`/
+        // активный `smux` — честное отложение (каскад/обёртка SOCKS5
+        // не заведены — паритет-фоллоу-ауты, документированы в
+        // причинах; mihomo: smux/`dialer-proxy` НЕзависимы от типа
+        // адаптера; гейты те же, что и у SS/VMess/Trojan/AnyTLS/
+        // Hysteria2/TUIC-веток).
+        if type_name == "socks5" {
+            let carrier = entry
+                .get("dialer-proxy")
+                .and_then(|v| v.as_str())
+                .filter(|text| !text.is_empty());
+            if carrier.is_some() {
+                deferred.push(DeferredNode {
+                    name: Some(name.to_owned()),
+                    reason: DeferredReason::CarrierUnsupported,
+                });
+                continue;
+            }
+            match aeris_connect::Socks5NodeSpec::from_proxy_json(entry, entry_target(entry)) {
+                Ok(spec) => {
+                    // `smux`-блок карточки: SOCKS5-спека его НЕ
+                    // разбирает (тихий игнор солгал бы о
+                    // поведении) — активный блок честное отложение;
+                    // инертен — проходим (дисциплина веток-носителей).
+                    let smux_active = entry
+                        .get("smux")
+                        .and_then(serde_json::Value::as_object)
+                        .and_then(|obj| obj.get("enabled"))
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    if smux_active {
+                        deferred.push(DeferredNode {
+                            name: Some(name.to_owned()),
+                            reason: DeferredReason::SmuxUnsupported,
+                        });
+                        continue;
+                    }
+                    // C7 12-40c: честная отчётность консумпции
+                    // диал-опций ноды (тот же порядок, что у
+                    // vless/WG/SS/VMess/Trojan/AnyTLS/Hysteria2/TUIC).
+                    push_dial_warnings(&mut warnings, name, &spec.dial, None);
+                    socks5_nodes.insert(name.to_owned(), spec);
+                }
+                Err(_) => {
+                    // Структурная причина НЕ рендерится в текст
+                    // (значения профиля недопустимы) — типизированное
+                    // знамя (дисциплина ветвей выше).
+                    deferred.push(DeferredNode {
+                        name: Some(name.to_owned()),
+                        reason: DeferredReason::ParseRefused,
+                    });
+                }
+            }
+            continue;
+        }
         // Носитель-маппинг: vless-форма (носитель `VlessTunDialer`);
         // прочие протоколы — отложены (диал-функции `aeris-connect`
         // существуют — отдельная проводка).
@@ -945,6 +1018,7 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
         anytls_nodes,
         hysteria2_nodes,
         tuic_nodes,
+        socks5_nodes,
         vless_carriers,
         deferred,
         warnings,
@@ -1131,17 +1205,19 @@ mod tests {
     #[test]
     fn foreign_protocols_are_deferred_honestly() {
         // VMess (M-16б), Trojan (M-16в), AnyTLS (M-16г), Hysteria2
-        // (M-16д) и TUIC (M-16е) — УЖЕ носители (см.
-        // `vmess_entries_map_to_templates` /
+        // (M-16д), TUIC (M-16е) и SOCKS5 (паритет-фоллоу-аут 1а) —
+        // УЖЕ носители (см. `vmess_entries_map_to_templates` /
         // `trojan_entries_map_to_templates` /
         // `anytls_entries_map_to_templates` /
         // `hysteria2_entries_map_to_templates` /
-        // `tuic_entries_map_to_templates`); «чужой» пример —
-        // `socks5` (форма проходит shape-гейт `aeris-config`, НО
-        // носителя/диал-функции ещё нет — честное отложение).
+        // `tuic_entries_map_to_templates` /
+        // `socks5_entries_map_to_templates`); «чужой» пример —
+        // `http` (форма проходит shape-гейт `aeris-config`, НО
+        // носителя/диал-функции ещё нет — честное отложение;
+        // паритет-фоллоу-аут 1б).
         let doc = document(serde_json::json!([
             vless("node-a", "a.example"),
-            { "name": "sk1", "type": "socks5", "server": "a.example", "port": 443 },
+            { "name": "h1", "type": "http", "server": "a.example", "port": 8080 },
             { "name": "built", "type": "DIRECT" },
         ]));
         let comp = compose_nodes(&doc).expect("compose");
@@ -1151,7 +1227,7 @@ mod tests {
             comp.deferred(),
             &[
                 DeferredNode {
-                    name: Some("sk1".to_owned()),
+                    name: Some("h1".to_owned()),
                     reason: DeferredReason::UnsupportedProtocol,
                 },
                 DeferredNode {
@@ -1513,6 +1589,78 @@ mod tests {
     fn tuic_duplicate_names_refuse_the_composition() {
         let doc = document(serde_json::json!([
             tuic("dup", "a.example"),
+            vless("dup", "b.example"),
+        ]));
+        let error = compose_nodes(&doc).expect_err("duplicate refuses");
+        assert_eq!(error.duplicate_name, "dup");
+    }
+
+    /// SOCKS5-запись-фикстура (минимальная валидная форма парсера:
+    /// server/port; учётные данные/tls/udp ОПЦИОНАЛЬНЫ — plaintext
+    /// SOCKS5 легален, паритет `omitempty` mihomo `Socks5Option`;
+    /// дисциплина фикстур `vmess`/`trojan`).
+    fn socks5(name: &str, server: &str) -> serde_json::Value {
+        serde_json::json!({
+            "name": name,
+            "type": "socks5",
+            "server": server,
+            "port": 1080,
+        })
+    }
+
+    /// SOCKS5-ноды маппятся в реестр (паритет-фоллоу-аут 1а):
+    /// валидная запись живёт, гейты `dialer-proxy`/активный `smux` —
+    /// честное отложение, провал разбора — `ParseRefused`
+    /// (дисциплина ветвей-носителей).
+    #[test]
+    fn socks5_entries_map_to_templates() {
+        let mut with_carrier = socks5("s5-carrier", "c.example");
+        with_carrier["dialer-proxy"] = serde_json::json!("node-a");
+        let mut with_smux = socks5("s5-smux", "s.example");
+        with_smux["smux"] = serde_json::json!({ "enabled": true });
+        let mut broken = socks5("s5-bad", "b.example");
+        // Не-строковый username — отказ спеки (`aeris-connect`).
+        broken["username"] = serde_json::json!(42);
+        let doc = document(serde_json::json!([
+            socks5("s5-good", "g.example"),
+            with_carrier,
+            with_smux,
+            broken,
+        ]));
+        let comp = compose_nodes(&doc).expect("compose");
+        assert!(comp.socks5_nodes().contains_key("s5-good"));
+        // Гейты — в документном порядке (детерминизм).
+        assert_eq!(
+            comp.deferred(),
+            &[
+                DeferredNode {
+                    name: Some("s5-carrier".to_owned()),
+                    reason: DeferredReason::CarrierUnsupported,
+                },
+                DeferredNode {
+                    name: Some("s5-smux".to_owned()),
+                    reason: DeferredReason::SmuxUnsupported,
+                },
+                DeferredNode {
+                    name: Some("s5-bad".to_owned()),
+                    reason: DeferredReason::ParseRefused,
+                },
+            ]
+        );
+        // Стартовый target — честная пара сервер/порт узла.
+        let spec = comp.socks5_nodes().get("s5-good").expect("s5-good");
+        assert_eq!(spec.server, "g.example");
+        assert_eq!(spec.port, 1080);
+        assert_eq!(spec.target.host, "g.example");
+    }
+
+    /// Дубликаты имён — по ВСЕМ носителям (паритет-фоллоу-аут 1а):
+    /// имя SOCKS5-ноды не может пересечься с
+    /// vless/SS/VMess/Trojan/AnyTLS/Hysteria2/TUIC/WG.
+    #[test]
+    fn socks5_duplicate_names_refuse_the_composition() {
+        let doc = document(serde_json::json!([
+            socks5("dup", "a.example"),
             vless("dup", "b.example"),
         ]));
         let error = compose_nodes(&doc).expect_err("duplicate refuses");
