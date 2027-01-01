@@ -11,8 +11,11 @@
 //!    ReCreate (стоп ПРЕДЫДУЩЕЙ сессии: `stop.stop()` + `join` —
 //!    прецедент `NtpOwner::apply` drop-ПЕРЕД-спавном); выход при
 //!    закрытии канала (воркер-экзит) → стоп последней сессии →
-//!    join. Спавнер сессии — ДЖЕНЕРИК-ШОВ (D-54): прод спавнит
-//!    поток-владельца, тесты инъецируют фейковую сессию
+//!    join. Генерация — [`AppliedSnapshot`] (документ + ОБЩИЙ
+//!    реестр пер-нодовых пулов: одна генерация = один реестр для
+//!    ВСЕХ потребителей — паритет-фоллоу-аут 5б, решения владельца
+//!    01.01 узлы 5/6). Спавнер сессии — ДЖЕНЕРИК-ШОВ (D-54): прод
+//!    спавнит поток-владельца, тесты инъецируют фейковую сессию
 //!    ([`director_loop`] — порядок последователен и детерминирован
 //!    без OS-эффектов);
 //! 2. **поток-сессии** (D-g21: устройство и луп делят ОДИН поток —
@@ -89,6 +92,7 @@ use crate::dns_config::map_from_document;
 use crate::dns_pipeline::assemble_dns;
 use crate::dpi_runtime::DpiOwner;
 use crate::node_composition::compose_nodes;
+use crate::node_pools::{AppliedSnapshot, NodePoolRegistry};
 use crate::provider_runtime::BoundRouting;
 use crate::provider_wiring::ProviderRoutingRouter;
 use crate::sniffer_config::{SnifferSeam, SnifferSettings};
@@ -123,20 +127,22 @@ const DPI_STATE_FAILED: u8 = 2;
 // ---------------------------------------------------------------------------
 
 /// The direction handle (десктоп-ручка): диспетч пушит применённые
-/// документы; состояние читает `status.get` (честная атрибуция).
+/// генерации снимка (документ + ОБЩИЙ реестр пулов — паритет-
+/// фоллоу-аут 5б: одна генерация = один реестр для всех потребителей);
+/// состояние читает `status.get` (честная атрибуция).
 pub struct TunDirectionHandle {
-    sink: Sender<Arc<ConfigDocument>>,
+    sink: Sender<AppliedSnapshot>,
     state: Arc<AtomicU8>,
     dpi: Arc<AtomicU8>,
 }
 
 impl TunDirectionHandle {
-    /// Push the applied document (fire-and-forget — диспетч НЕ ждёт
+    /// Push the applied generation (fire-and-forget — диспетч НЕ ждёт
     /// сессию: канал, не работа; прецедент 12-6b/12-9b). The send
     /// failure is the closed channel (воркер-экзит гонится с
     /// последним пушем) — никогда не отказ диспетча.
-    pub fn push(&self, document: Arc<ConfigDocument>) {
-        let _ = self.sink.send(document);
+    pub fn push(&self, snapshot: AppliedSnapshot) {
+        let _ = self.sink.send(snapshot);
     }
 
     /// The coarse honest state: луп сессии исполняется ПРЯМО СЕЙЧАС
@@ -170,7 +176,7 @@ impl TunDirectionHandle {
 pub fn spawn_tun_direction(
     router: Option<ProviderRoutingRouter>,
 ) -> (TunDirectionHandle, JoinHandle<()>) {
-    let (tx, rx) = channel::<Arc<ConfigDocument>>();
+    let (tx, rx) = channel::<AppliedSnapshot>();
     let state = Arc::new(AtomicU8::new(STATE_IDLE));
     let dpi_state = Arc::new(AtomicU8::new(DPI_STATE_ABSENT));
     let thread_state = Arc::clone(&state);
@@ -201,14 +207,14 @@ pub fn spawn_tun_direction(
 /// поток-владельца ([`production_spawner`]); тесты инъецируют
 /// фейковую сессию (порядок детерминирован без OS-эффектов).
 fn director_loop<F>(
-    rx: Receiver<Arc<ConfigDocument>>,
+    rx: Receiver<AppliedSnapshot>,
     state: Arc<AtomicU8>,
     dpi_state: Arc<AtomicU8>,
     router: Option<ProviderRoutingRouter>,
     mut spawn_session: F,
 ) where
     F: FnMut(
-        Arc<ConfigDocument>,
+        AppliedSnapshot,
         StopHandle,
         Arc<AtomicU8>,
         Arc<AtomicU8>,
@@ -216,7 +222,7 @@ fn director_loop<F>(
     ) -> JoinHandle<()>,
 {
     let mut current: Option<(StopHandle, JoinHandle<()>)> = None;
-    while let Ok(document) = rx.recv() {
+    while let Ok(snapshot) = rx.recv() {
         if let Some((stop, join)) = current.take() {
             stop.stop();
             let _ = join.join();
@@ -233,7 +239,7 @@ fn director_loop<F>(
         });
         let stop = StopHandle::new();
         let join = spawn_session(
-            document,
+            snapshot,
             stop.clone(),
             Arc::clone(&state),
             Arc::clone(&dpi_state),
@@ -253,7 +259,7 @@ fn director_loop<F>(
 /// и луп делят ОДИН поток). Spawn failure panics with a fixed
 /// message — fail-visible (прецедент `tun_runtime::start`).
 fn production_spawner(
-    document: Arc<ConfigDocument>,
+    snapshot: AppliedSnapshot,
     stop: StopHandle,
     state: Arc<AtomicU8>,
     dpi_state: Arc<AtomicU8>,
@@ -261,7 +267,7 @@ fn production_spawner(
 ) -> JoinHandle<()> {
     std::thread::Builder::new()
         .name("aeris-tun-session".to_owned())
-        .spawn(move || session_thread(document, stop, state, dpi_state, snapshot_rx))
+        .spawn(move || session_thread(snapshot, stop, state, dpi_state, snapshot_rx))
         .expect("the session thread spawns (fail-visible — the tun_runtime::start precedent)")
 }
 
@@ -270,13 +276,20 @@ fn production_spawner(
 /// чествует `IDLE`/DPI `ABSENT` на выходе (нормальный путь;
 /// директор дублирует `IDLE` как страховку).
 fn session_thread(
-    document: Arc<ConfigDocument>,
+    snapshot: AppliedSnapshot,
     stop: StopHandle,
     state: Arc<AtomicU8>,
     dpi_state: Arc<AtomicU8>,
     snapshot_rx: Option<Receiver<Arc<BoundRouting>>>,
 ) {
-    match run_session(&document, &stop, &state, &dpi_state, snapshot_rx) {
+    match run_session(
+        &snapshot.document,
+        &stop,
+        &state,
+        &dpi_state,
+        snapshot_rx,
+        Arc::clone(&snapshot.pools),
+    ) {
         Ok(()) => {}
         Err(reason) => eprintln!("aeris-core: the TUN session refused: {reason}"),
     }
@@ -458,6 +471,7 @@ fn run_session(
     state: &AtomicU8,
     dpi_state: &AtomicU8,
     snapshot_rx: Option<Receiver<Arc<BoundRouting>>>,
+    pools: Arc<NodePoolRegistry>,
 ) -> Result<(), String> {
     // (0-pre) TUN-D2/D3 (срез 12-42, владелец Q14a/Q14b «все —
     // предупреждения»): честная отчётность инертных ключей —
@@ -918,12 +932,16 @@ fn run_session(
         ),
         crate::carrier_dialer::CarrierDialer::new(
             runtime.handle().clone(),
+            // 5б: ОДИН общий реестр пулов на generations-сессию
+            // (main + router — потребители одной ноды-идентичности;
+            // решения владельца 01.01 узлы 5/6).
             VlessTunDialer::new(
                 runtime.handle().clone(),
                 nodes.clone(),
                 transport.clone(),
                 Arc::clone(&tls),
                 vless_seam.clone(),
+                Arc::clone(&pools),
             ),
             wg_nodes.clone(),
             vless_carriers.clone(),
@@ -1013,7 +1031,16 @@ fn run_session(
             ),
             crate::carrier_dialer::CarrierDialer::new(
                 runtime.handle().clone(),
-                VlessTunDialer::new(runtime.handle().clone(), nodes, transport, tls, vless_seam),
+                // 5б: тот же общий реестр пулов (main + router —
+                // одна generations-сессия).
+                VlessTunDialer::new(
+                    runtime.handle().clone(),
+                    nodes,
+                    transport,
+                    tls,
+                    vless_seam,
+                    pools,
+                ),
                 // Клон: индекс UDP-способности (5a0d, 12-47A P7-A1)
                 // консумирует `spec.udp` WG-шаблонов ПОСЛЕ сборки диалера.
                 wg_nodes.clone(),
@@ -1453,7 +1480,7 @@ mod tests {
     impl FakeSpawner {
         fn body(
             &self,
-            _document: Arc<ConfigDocument>,
+            _snapshot: AppliedSnapshot,
             stop: StopHandle,
             _state: Arc<AtomicU8>,
             dpi_state: Arc<AtomicU8>,
@@ -1486,6 +1513,15 @@ mod tests {
 
     fn document(yaml: &str) -> Arc<ConfigDocument> {
         Arc::new(ConfigDocument::parse(yaml.to_owned()).expect("parse"))
+    }
+
+    /// 5б: тестовый снимок-генерация (документ + ОДИН реестр —
+    /// дисциплина `RuntimeHost::snapshot`).
+    fn gen_snapshot(yaml: &str) -> AppliedSnapshot {
+        AppliedSnapshot {
+            document: document(yaml),
+            pools: Arc::new(NodePoolRegistry::new()),
+        }
     }
 
     /// 12-48C: прод-пробы + резолв `tun.stack` — формы профиля
@@ -1568,7 +1604,7 @@ mod tests {
         let thread_state = Arc::clone(&state);
         let dpi_state = Arc::new(AtomicU8::new(DPI_STATE_ABSENT));
         let thread_dpi = Arc::clone(&dpi_state);
-        let (tx, rx) = channel::<Arc<ConfigDocument>>();
+        let (tx, rx) = channel::<AppliedSnapshot>();
         let owner = {
             let spawner = spawner;
             std::thread::spawn(move || {
@@ -1577,14 +1613,14 @@ mod tests {
                     thread_state,
                     thread_dpi,
                     None,
-                    |document, stop, state, dpi, snap| {
-                        spawner.body(document, stop, state, dpi, snap)
+                    |generation, stop, state, dpi, snap| {
+                        spawner.body(generation, stop, state, dpi, snap)
                     },
                 )
             })
         };
 
-        tx.send(document("mode: rule\n")).expect("send");
+        tx.send(gen_snapshot("mode: rule\n")).expect("send");
         assert_eq!(notify_rx.recv().expect("notify"), "start:1");
         assert_eq!(
             dpi_state.load(Ordering::Acquire),
@@ -1594,7 +1630,7 @@ mod tests {
         // К моменту `start:2` директор уже JOIN'нул первую сессию
         // (её `stop:1` гарантированно в логе — дедерминизм через
         // join, не через сон).
-        tx.send(document("mode: rule\n")).expect("send");
+        tx.send(gen_snapshot("mode: rule\n")).expect("send");
         assert_eq!(notify_rx.recv().expect("notify"), "start:2");
         assert_eq!(
             *log.lock().expect("the log lock"),
@@ -1665,7 +1701,7 @@ mod tests {
         let thread_state = Arc::clone(&state);
         let dpi_state = Arc::new(AtomicU8::new(DPI_STATE_ABSENT));
         let thread_dpi = Arc::clone(&dpi_state);
-        let (tx, rx) = channel::<Arc<ConfigDocument>>();
+        let (tx, rx) = channel::<AppliedSnapshot>();
         let owner = {
             let spawner = spawner;
             std::thread::spawn(move || {
@@ -1674,15 +1710,15 @@ mod tests {
                     thread_state,
                     thread_dpi,
                     Some(router),
-                    |document, stop, state, dpi, snap| {
-                        spawner.body(document, stop, state, dpi, snap)
+                    |generation, stop, state, dpi, snap| {
+                        spawner.body(generation, stop, state, dpi, snap)
                     },
                 )
             })
         };
 
         // Генерация 1: старт → публикация владельца доходит до НЕЁ.
-        tx.send(document("mode: rule\n")).expect("send");
+        tx.send(gen_snapshot("mode: rule\n")).expect("send");
         assert_eq!(notify_rx.recv().expect("notify"), "start:1");
         {
             let slot = test_router.lock().expect("the router lock");
@@ -1695,7 +1731,7 @@ mod tests {
 
         // ReCreate: директор JOIN'нул генерацию 1 и поменял слот на
         // генерацию 2 — публикация уходит ЕЙ (не мёртвой генерации).
-        tx.send(document("mode: rule\n")).expect("send");
+        tx.send(gen_snapshot("mode: rule\n")).expect("send");
         assert_eq!(notify_rx.recv().expect("notify"), "start:2");
         {
             let slot = test_router.lock().expect("the router lock");
@@ -1710,7 +1746,7 @@ mod tests {
         let _ = owner.join();
     }
 
-    /// Директор без документов: закрытие канала — выход; состояние
+    /// Директор без снимков: закрытие канала — выход; состояние
     /// честно `IDLE`.
     #[test]
     fn dropping_the_sink_ends_the_director() {
@@ -1718,15 +1754,15 @@ mod tests {
         let thread_state = Arc::clone(&state);
         let dpi_state = Arc::new(AtomicU8::new(DPI_STATE_ABSENT));
         let thread_dpi = Arc::clone(&dpi_state);
-        let (tx, rx) = channel::<Arc<ConfigDocument>>();
+        let (tx, rx) = channel::<AppliedSnapshot>();
         let owner = std::thread::spawn(move || {
             director_loop(
                 rx,
                 thread_state,
                 thread_dpi,
                 None,
-                |_document, _stop, _state, _dpi, _snap| -> JoinHandle<()> {
-                    panic!("no documents — the spawner stays idle")
+                |_generation, _stop, _state, _dpi, _snap| -> JoinHandle<()> {
+                    panic!("no generations — the spawner stays idle")
                 },
             )
         });
@@ -1743,7 +1779,8 @@ mod tests {
         let stop = StopHandle::new();
         let state = AtomicU8::new(STATE_IDLE);
         let dpi_state = AtomicU8::new(DPI_STATE_ABSENT);
-        run_session(&doc, &stop, &state, &dpi_state, None).expect("skip is ok");
+        let pools = Arc::new(NodePoolRegistry::new());
+        run_session(&doc, &stop, &state, &dpi_state, None, pools).expect("skip is ok");
         assert_eq!(state.load(Ordering::Acquire), STATE_IDLE);
         assert_eq!(
             dpi_state.load(Ordering::Acquire),
@@ -1759,7 +1796,8 @@ mod tests {
         let stop = StopHandle::new();
         let state = AtomicU8::new(STATE_IDLE);
         let dpi_state = AtomicU8::new(DPI_STATE_ABSENT);
-        run_session(&doc, &stop, &state, &dpi_state, None).expect("skip is ok");
+        let pools = Arc::new(NodePoolRegistry::new());
+        run_session(&doc, &stop, &state, &dpi_state, None, pools).expect("skip is ok");
         assert_eq!(state.load(Ordering::Acquire), STATE_IDLE);
     }
 
@@ -1774,7 +1812,8 @@ mod tests {
         let stop = StopHandle::new();
         let state = AtomicU8::new(STATE_IDLE);
         let dpi_state = AtomicU8::new(DPI_STATE_ABSENT);
-        run_session(&doc, &stop, &state, &dpi_state, None).expect("skip is ok");
+        let pools = Arc::new(NodePoolRegistry::new());
+        run_session(&doc, &stop, &state, &dpi_state, None, pools).expect("skip is ok");
         assert_eq!(state.load(Ordering::Acquire), STATE_IDLE);
         assert_eq!(
             dpi_state.load(Ordering::Acquire),

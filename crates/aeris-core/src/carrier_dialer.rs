@@ -741,6 +741,8 @@ mod tests {
             tls,
             // M-15б-2б: тест — шов не ставится (системный путь).
             None,
+            // 5б: тестовый реестр пулов (ноды WG — пул не консумируется).
+            std::sync::Arc::new(crate::node_pools::NodePoolRegistry::new()),
         );
         let dialer = CarrierDialer::new(
             rt.handle().clone(),
@@ -897,6 +899,8 @@ mod tests {
             tls,
             // M-15б-2б: тест — шов не ставится (системный путь).
             None,
+            // 5б: тестовый реестр пулов (WG-ноги пул не консумируют).
+            std::sync::Arc::new(crate::node_pools::NodePoolRegistry::new()),
         );
         let dialer = CarrierDialer::new(
             rt.handle().clone(),

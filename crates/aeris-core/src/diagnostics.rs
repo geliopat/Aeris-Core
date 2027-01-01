@@ -280,6 +280,29 @@ pub fn run_connect(
             return ExitCode::from(1);
         }
     };
+    // 5б (паритет-фоллоу-аут, решения владельца 01.01 узлы 5/6):
+    // XMUX-пул ноды для ПЛОсой ветки — зонд консумирует пул того же
+    // типа, что рабочий путь (пер-процессный экземпляр реестра того
+    // же типа: один процесс = одна генерация; зонд — единственный
+    // консюмер, проводка унифицирует путь консумирования).
+    // Ветки XHTTP/REALITY пул не консумируют (None — форма прежняя).
+    // Гейт `xhttp_reuse` — внутри `xhttp_pool_for_node` (инвариант
+    // разбора). Отказ сборки — честный отказ зонда (exit 1; сборка
+    // — ДО диспетча: ECH-резолв может диалиться).
+    let node_pool = if spec.network == aeris_connect::NodeNetwork::XHttp || spec.reality.is_some() {
+        None
+    } else {
+        let pools = std::sync::Arc::new(crate::node_pools::NodePoolRegistry::new());
+        match runtime.block_on(pools.get_or_build(proxy_str, || async {
+            aeris_connect::xhttp_pool_for_node(&spec, &tls).await
+        })) {
+            Ok(pool) => pool,
+            Err(error) => {
+                eprintln!("xhttp pool build failed: {error}");
+                return ExitCode::from(1);
+            }
+        }
+    };
     // Node config drives the connect parameters (never hardcoded defaults):
     // the node's own `xhttp-opts` (mode/path) are passed through as-is.
     let xhttp_options = aeris_connect::xhttp_options_from_proxy(proxy_value);
@@ -354,8 +377,11 @@ pub fn run_connect(
                 tokio::time::timeout(
                     std::time::Duration::from_secs(30),
                     // M-15б-2б: диагностический зонд — системный путь (шов не ставится).
-                    // 4а: XMUX-пул зонду НЕ передаётся (дисциплина прежняя).
-                    aeris_connect::connect_node(&spec, &transport, tls, None, None),
+                    // 5б: XMUX-пул ноды протакивается параметром (гейт
+                    // `xhttp_reuse` — внутри `xhttp_pool_for_node`;
+                    // решения владельца узлы 5/6 — зонд консумирует
+                    // бюджет переиспользования рабочего пула).
+                    aeris_connect::connect_node(&spec, &transport, tls, None, node_pool),
                 )
                 .await
                 .map(|res| res.map(|_session| ()))

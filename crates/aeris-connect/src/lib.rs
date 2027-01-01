@@ -191,16 +191,19 @@ pub mod xhttp_download;
 pub use xhttp_download::XHttpDownloadBlock;
 
 /// XMUX `reuse-settings` — пул ног с персистентными соединениями
-/// (паритет-фоллоу-ауты 4а+4б — решение владельца 01.01 «A — полный
+/// (паритет-фоллоу-ауты 4а+4б+5б — решение владельца 01.01 «A — полный
 /// паритет»): разбор блока + пул-ядро семантики mihomo `ReuseManager`
-/// (`transport/xhttp/reuse.go`). Владение — вызывающая сторона (TUN-
-/// мост держит пер-нодовый пул); сессия берёт аренду на время жизни.
-/// Reality-нога (4б): [`RealityLeg`] — персистентный рекорд-туннель +
-/// h2-мультиплексия; PING-луп долгоживущих h2-ног (паритет-фоллоу-
-/// аут 5а — [`xhttp_pool`]). Границы
-/// (честные — док модуля): edge-разрешение вложенного блока; не-TUN
-/// пути вызова — `None` (кандидат среза 5б); rustls-нога — REPORT
-/// (PING-поверхности нет).
+/// (`transport/xhttp/reuse.go`). Владение — вызывающая сторона (ОДИН
+/// пул на ноду-идентичность для ВСЕХ потребителей генерации — общий
+/// реестр `aeris_core::node_pools::NodePoolRegistry`; сессия берёт
+/// аренду на время жизни). Reality-нога (4б): [`RealityLeg`] —
+/// персистентный рекорд-туннель + h2-мультиплексия; PING-луп
+/// долгоживущих h2-ног (паритет-фоллоу-аут 5а — [`xhttp_pool`]).
+/// Границы (честные — док модуля): edge-разрешение вложенного блока;
+/// не-TUN пути вызова — ПРОВОДКА 5б (шов `SmuxDialer::new`/
+/// `new_cascade` — пул параметром; фетч/диагностика — реестр
+/// вызывающей стороны; aeris-connect пул-агностичен); rustls-нога —
+/// REPORT (PING-поверхности нет).
 pub mod xhttp_pool;
 pub use xhttp_pool::{PoolGuard, PoolMaker, PooledLeg, RealityLeg, XhttpPool, XmuxSettings};
 
@@ -883,7 +886,7 @@ pub struct NodeSpec {
     /// Границы и консумпция — док модуля [`xhttp_download`] и
     /// [`xhttp_session::connect_xhttp_session`].
     pub xhttp_download: Option<Box<xhttp_download::XHttpDownloadBlock>>,
-    /// `xhttp-opts.reuse-settings` (паритет-фоллоу-аут 4а — решение
+    /// `xhttp-opts.reuse-settings` (паритет-фоллоу-ауты 4а+5б — решение
     /// владельца 01.01 «A — полный паритет»): настройки пула ног
     /// (mihomo `ReuseConfig` @ `transport/xhttp/config.go:62-68`) —
     /// пул персистентных исполнителей ноды (`reuse.go` `ReuseManager`
@@ -892,11 +895,14 @@ pub struct NodeSpec {
     /// XHttp` (семантика mihomo: поле структуры используется только
     /// своей веткой dispatch; парсится НЕЗАВИСИМО от сети — прецедент
     /// `xhttp_opts`/`xhttp_download`). Владение пулом — вызывающая
-    /// сторона (TUN-мост, пер-нодовый): [`crate::xhttp_pool_for_node`];
-    /// вложенный `reuse-settings` download-блока — ВТОРОЕ ядро пула
-    /// (паритет `downloadManager` @ `client.go:288`), консумпция —
-    /// [`xhttp_session::connect_xhttp_session`]. Границы/промежуточное
-    /// состояние (4а) — док модуля [`xhttp_pool`].
+    /// сторона (ОДИН пул на ноду-идентичность для всех потребителей
+    /// генерации — общий реестр `aeris_core::node_pools::
+    /// NodePoolRegistry`, паритет-фоллоу-аут 5б):
+    /// [`crate::xhttp_pool_for_node`]; вложенный `reuse-settings`
+    /// download-блока — ВТОРОЕ ядро пула (паритет `downloadManager` @
+    /// `client.go:288`), консумпция —
+    /// [`xhttp_session::connect_xhttp_session`]. Границы — док модуля
+    /// [`xhttp_pool`].
     pub xhttp_reuse: Option<Box<XmuxSettings>>,
     /// Нодный `alpn` (Mihomo `ALPN []string`): `None` → поле отсутствовало
     /// (протокольный дефолт / профиль вызывающей стороны); `Some(vec![])` →

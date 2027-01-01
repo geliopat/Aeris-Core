@@ -95,7 +95,10 @@ fn dns_relay_answers_a_query_through_the_live_session() {
     let document = gated_doc(&device_name);
 
     let (handle, owner) = aeris_core::tun_direction::spawn_tun_direction(None);
-    handle.push(Arc::new(document));
+    handle.push(aeris_core::node_pools::AppliedSnapshot {
+        document: Arc::new(document),
+        pools: Arc::new(aeris_core::node_pools::NodePoolRegistry::new()),
+    });
 
     // Сессия-поток поднимается (устройство + фазы + луп) — состояние
     // честно становится `running` ПРЕД лупом (прецедент гейта
@@ -166,7 +169,10 @@ fn dns_tcp_relay_answers_a_query_through_the_live_session() {
     let document = gated_doc(&device_name);
 
     let (handle, owner) = aeris_core::tun_direction::spawn_tun_direction(None);
-    handle.push(Arc::new(document));
+    handle.push(aeris_core::node_pools::AppliedSnapshot {
+        document: Arc::new(document),
+        pools: Arc::new(aeris_core::node_pools::NodePoolRegistry::new()),
+    });
 
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline && !handle.session_running() {

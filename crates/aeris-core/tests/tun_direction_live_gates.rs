@@ -85,7 +85,10 @@ fn direction_brings_the_live_session_up_and_takes_it_down() {
     let document = gated_doc(&device_name);
 
     let (handle, owner) = aeris_core::tun_direction::spawn_tun_direction(None);
-    handle.push(Arc::new(document));
+    handle.push(aeris_core::node_pools::AppliedSnapshot {
+        document: Arc::new(document),
+        pools: Arc::new(aeris_core::node_pools::NodePoolRegistry::new()),
+    });
 
     // Сессия-поток поднимается (устройство + фазы + луп) — состояние
     // честно становится `running` ПРЕД лупом (маппинг статуса,

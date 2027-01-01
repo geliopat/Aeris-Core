@@ -133,7 +133,10 @@ fn the_sniffer_seam_rides_the_live_session_up() {
     let document = gated_doc(&device_name);
 
     let (handle, owner) = aeris_core::tun_direction::spawn_tun_direction(None);
-    handle.push(Arc::new(document));
+    handle.push(aeris_core::node_pools::AppliedSnapshot {
+        document: Arc::new(document),
+        pools: Arc::new(aeris_core::node_pools::NodePoolRegistry::new()),
+    });
 
     // Сессия-поток поднимается (устройство + фазы + луп) — состояние
     // честно становится `running` ПРЕД лупом. Отказ маппера сниффера

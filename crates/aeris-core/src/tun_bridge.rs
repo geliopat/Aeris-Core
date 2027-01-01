@@ -78,6 +78,7 @@ use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
+use crate::node_pools::NodePoolRegistry;
 use crate::tun_pipeline::{ProxyDialer, TcpProxySession, UdpProxySession};
 use aeris_connect::{
     NodeSpec, SmuxDialer, SmuxTcpReadHalf, SmuxTcpWriteHalf, SmuxUdpReadHalf, SmuxUdpWriteHalf,
@@ -721,16 +722,17 @@ pub struct VlessTunDialer {
     /// держится через точку ожидания (сборка асинхронна — ECH-резолв
     /// может диалиться); `or_insert` сохраняет первый.
     node_tls_cache: Mutex<HashMap<String, Arc<ClientConfig>>>,
-    /// XMUX-пулы ног (паритет-фоллоу-аут 4а — mihomo `NewClient` @
-    /// `vless.go:923`: клиент на outbound держит пул; в эталоне два
-    /// ОДИНАКОВЫХ outbound = два РАЗНЫХ пула — ключевание по имени
-    /// ноды этому соответствует). ЛЕНИВАЯ сборка на имя ноды при
-    /// АКТИВНОМ `xhttp-opts.reuse-settings` (`xhttp_reuse` —
-    /// [`NodeSpec`]); дисциплина гонки — как у [`SmuxDialer`]-
-    /// реестра (лок НЕ держится через точку ожидания — сборка
-    /// асинхронна; `or_insert` сохраняет первый). `None` — пул не
-    /// запрошен (ноги сессий — свежие исполнители).
-    xhttp_pools: Mutex<HashMap<String, Arc<XhttpPool>>>,
+    /// XMUX-пулы ног (паритет-фоллоу-ауты 4а+5б — mihomo `NewClient` @
+    /// `vless.go:923`: клиент на outbound держит пул; 5б — решения
+    /// владельца узлы 5/6: реестр ОБЩИЙ для всех потребителей
+    /// генерации (TUN-мост + smux-фабрика/carrier + фетч + диагностика)
+    /// — владение вызывающей стороны, ключ — имя ноды). ЛЕНИВАЯ
+    /// сборка на имя ноды при АКТИВНОМ `xhttp-opts.reuse-settings`
+    /// (`xhttp_reuse` — [`NodeSpec`]); дисциплина гонки — реестр
+    /// ([`NodePoolRegistry`]: лок НЕ держится через точки ожидания —
+    /// сборка асинхронна; `or_insert` сохраняет первый). `None` — пул
+    /// не запрошен (ноги сессий — свежие исполнители).
+    pools: Arc<NodePoolRegistry>,
     /// Шов резолва нод-эндпоинтов (M-15б-2б — паритет
     /// `ProxyServerHostResolver`): замыкание вызывающей стороны (строит
     /// `tun_direction` из `PolicyProxyResolver`); `None` — системный
@@ -745,12 +747,18 @@ impl VlessTunDialer {
     /// the transport boundary and the TLS configuration. The queue
     /// depth starts at [`DEFAULT_QUEUE_DEPTH`] (the
     /// [`VlessTunDialer::with_queue_depth`] builder adjusts it).
+    ///
+    /// `pools` — общий реестр пер-нодовых XMUX-пулов генерации
+    /// (паритет-фоллоу-аут 5б — решения владельца узлы 5/6: ОДИН пул
+    /// на ноду-идентичность для всех потребителей; владение —
+    /// вызывающая сторона, [`NodePoolRegistry`]).
     pub fn new(
         handle: Handle,
         nodes: HashMap<String, NodeSpec>,
         transport: Transport,
         tls: Arc<ClientConfig>,
         node_resolver: Option<aeris_connect::NodeResolver>,
+        pools: Arc<NodePoolRegistry>,
     ) -> Self {
         Self {
             handle,
@@ -760,7 +768,7 @@ impl VlessTunDialer {
             queue_depth: DEFAULT_QUEUE_DEPTH,
             smux_pools: Mutex::new(HashMap::new()),
             node_tls_cache: Mutex::new(HashMap::new()),
-            xhttp_pools: Mutex::new(HashMap::new()),
+            pools,
             node_resolver,
         }
     }
@@ -833,14 +841,17 @@ impl VlessTunDialer {
         Ok(Arc::clone(guard.entry(proxy.to_owned()).or_insert(built)))
     }
 
-    /// XMUX-пул ноды (паритет-фоллоу-аут 4а — mihomo `NewClient` @
+    /// XMUX-пул ноды (паритет-фоллоу-ауты 4а+5б — mihomo `NewClient` @
     /// `vless.go:923`): ЛЕНИВАЯ сборка на имя ноды при АКТИВНОМ
     /// `xhttp-opts.reuse-settings` ([`NodeSpec::xhttp_reuse`]);
     /// `None` — пул не запрошен (ноги сессий — свежие исполнители,
-    /// дисциплина прежняя). Параметры сборки — тот же TLS, что
-    /// [`Self::tls_for`] передаёт диалу (единый источник нодного
-    /// TLS); владение — диалер (пер-нодовый; эталон: клиент на
-    /// outbound — два ОДИНАКОВЫХ outbound = два РАЗНЫХ пула).
+    /// дисциплина прежняя). Реестр — ОБЩИЙ ([`NodePoolRegistry`];
+    /// решения владельца 01.01 узлы 5/6: один пул на ноду-
+    /// идентичность для всех потребителей генерации — TUN-мост +
+    /// smux-фабрика/carrier + фетч + диагностика); дисциплина гонки —
+    /// реестр (сборка ВНЕ лока; `or_insert` сохраняет первый).
+    /// Параметры сборки — тот же TLS, что [`Self::tls_for`] передаёт
+    /// диалу (единый источник нодного TLS).
     ///
     /// # Errors
     /// Неизвестный прокси (TLS-путь); отказ сборки пула
@@ -849,42 +860,26 @@ impl VlessTunDialer {
         if spec.xhttp_reuse.is_none() {
             return Ok(None);
         }
-        if let Some(cached) = self
-            .xhttp_pools
-            .lock()
-            .map_err(|_| io::Error::other("the xhttp pool registry is poisoned"))?
-            .get(proxy)
-        {
-            return Ok(Some(Arc::clone(cached)));
-        }
-        // Сборка ВНЕ лока (асинхронна — ECH-резолв может диалиться;
-        // дисциплина гонки — как у TLS-кэша).
+        // TLS — ДО сборки (может диалиться ECH-резолвом: лок реестра
+        // НЕ держится через точки ожидания — дисциплина реестра).
         let tls = self.tls_for(proxy, spec)?;
-        let built = self
-            .handle
-            .block_on(aeris_connect::xhttp_pool_for_node(spec, &tls))
-            .map_err(|err| io::Error::other(err.to_string()))?;
-        // Здесь — всегда `Some` (`xhttp_reuse` активен); ветка
-        // `None` — защитная (инвариант разбора).
-        let Some(built) = built else {
-            return Ok(None);
-        };
-        let mut guard = self
-            .xhttp_pools
-            .lock()
-            .map_err(|_| io::Error::other("the xhttp pool registry is poisoned"))?;
-        // Дисциплина гонки: второй вставивший сохраняет ПЕРВЫЙ
-        // (проигравший пул дропается здесь — записи закрываются
-        // дропом, `XhttpPool::drop`).
-        Ok(Some(Arc::clone(
-            guard.entry(proxy.to_owned()).or_insert(built),
-        )))
+        self.handle
+            .block_on(self.pools.get_or_build(proxy, || async move {
+                // Здесь — всегда `Some` при активном `xhttp_reuse`
+                // (инвариант разбора); ветка `None` — защитная.
+                aeris_connect::xhttp_pool_for_node(spec, &tls).await
+            }))
     }
 
     /// Нодный пул sing-mux (C8): ЛЕНИВАЯ сборка на имя ноды
     /// (underlying-фабрика привязана к шаблону ноды). Блок должен
     /// быть АКТИВЕН (дисциплина вызывающей стороны — прямые пути
     /// проверяют [`smux_active`] раньше).
+    ///
+    /// XMUX-пул ноды (паритет-фоллоу-аут 5б — решения владельца
+    /// узлы 5/6): underlying-диалы фабрики едут пулом ноды — пул
+    /// из ОБЩЕГО реестра ([`Self::xhttp_pool_for`]) параметром
+    /// [`SmuxDialer::new`].
     ///
     /// # Errors
     /// Неизвестный прокси; блок не активен; отказ сборки пула
@@ -902,6 +897,9 @@ impl VlessTunDialer {
         // (сборка может диалиться ECH-резолвом: лок НЕ держится через
         // точки ожидания — дисциплина C8).
         let tls = self.tls_for(proxy, spec)?;
+        // XMUX-пул ноды — ДО лока реестра (та же дисциплина:
+        // сборка может диалиться).
+        let pool = self.xhttp_pool_for(proxy, spec)?;
         let mut guard = self
             .smux_pools
             .lock()
@@ -916,6 +914,7 @@ impl VlessTunDialer {
                 &tls,
                 &options,
                 self.node_resolver.as_ref(),
+                pool,
             )
             .map_err(|err| io::Error::other(err.to_string()))?,
         );
@@ -969,6 +968,13 @@ impl VlessTunDialer {
         // ожидания — дисциплина C8).
         let tls_outer = self.tls_for(proxy, spec)?;
         let tls_carrier = self.tls_for(carrier, &carrier_spec)?;
+        // XMUX-пул НОДЫ-НЕСУЩЕГО (паритет-фоллоу-аут 5б — решение
+        // владельца узлы 5/6: «carrier — реестр ноды-несущего») —
+        // ДО лока реестра (та же дисциплина). PLAIN-диал несущего
+        // едет пулом ноды-несущего; ВНЕШНЯЯ нода пул не консумирует
+        // (её стек ложится на несущий поток — док `SmuxDialer::
+        // new_cascade`).
+        let pool_carrier = self.xhttp_pool_for(carrier, &carrier_spec)?;
         let key = format!("cascade:{proxy}");
         let mut guard = self
             .smux_pools
@@ -986,6 +992,7 @@ impl VlessTunDialer {
                 &tls_carrier,
                 &options,
                 self.node_resolver.as_ref(),
+                pool_carrier,
             )
             .map_err(|err| io::Error::other(err.to_string()))?,
         );
@@ -1134,8 +1141,9 @@ impl VlessTunDialer {
         // C.7d4b decision 7: block_on from the non-worker pump thread.
         // TLS — пер-нода при активных переопределениях (12-43d P3/P4).
         let tls = self.tls_for(proxy, &spec)?;
-        // XMUX-пул (паритет-фоллоу-аут 4а): ленивая пер-нодовая
-        // сборка при активном `reuse-settings` (иначе `None`).
+        // XMUX-пул (паритет-фоллоу-ауты 4а+5б): ленивая пер-нодовая
+        // сборка при активном `reuse-settings` (иначе `None`) — из
+        // ОБЩЕГО реестра генерации (5б — все потребители делят пул).
         let pool = self.xhttp_pool_for(proxy, &spec)?;
         // 12-44 P2: XUDP-вердикт ноды (sugar разбора) → XUDP-путь
         // (Mux-заголовок + XUDP-фреймы); smux-приоритет выше
@@ -1218,8 +1226,9 @@ impl VlessTunDialer {
         // C.7d4b decision 7: block_on from the non-worker pump thread.
         // TLS — пер-нода при активных переопределениях (12-43d P3/P4).
         let tls = self.tls_for(proxy, &spec)?;
-        // XMUX-пул (паритет-фоллоу-аут 4а): ленивая пер-нодовая
-        // сборка при активном `reuse-settings` (иначе `None`).
+        // XMUX-пул (паритет-фоллоу-ауты 4а+5б): ленивая пер-нодовая
+        // сборка при активном `reuse-settings` (иначе `None`) — из
+        // ОБЩЕГО реестра генерации (5б — все потребители делят пул).
         let pool = self.xhttp_pool_for(proxy, &spec)?;
         let session = self
             .handle
@@ -1390,8 +1399,9 @@ impl ProxyDialer for VlessTunDialer {
         // C.7d4b decision 7: block_on from the non-worker pump thread.
         // TLS — пер-нода при активных переопределениях (12-43d P3/P4).
         let tls = self.tls_for(proxy, &spec)?;
-        // XMUX-пул (паритет-фоллоу-аут 4а): ленивая пер-нодовая
-        // сборка при активном `reuse-settings` (иначе `None`).
+        // XMUX-пул (паритет-фоллоу-ауты 4а+5б): ленивая пер-нодовая
+        // сборка при активном `reuse-settings` (иначе `None`) — из
+        // ОБЩЕГО реестра генерации (5б — все потребители делят пул).
         let pool = self.xhttp_pool_for(proxy, &spec)?;
         let session = self
             .handle
@@ -1432,8 +1442,9 @@ impl ProxyDialer for VlessTunDialer {
         // C.7d4b decision 7: block_on from the non-worker pump thread.
         // TLS — пер-нода при активных переопределениях (12-43d P3/P4).
         let tls = self.tls_for(proxy, &spec)?;
-        // XMUX-пул (паритет-фоллоу-аут 4а): ленивая пер-нодовая
-        // сборка при активном `reuse-settings` (иначе `None`).
+        // XMUX-пул (паритет-фоллоу-ауты 4а+5б): ленивая пер-нодовая
+        // сборка при активном `reuse-settings` (иначе `None`) — из
+        // ОБЩЕГО реестра генерации (5б — все потребители делят пул).
         let pool = self.xhttp_pool_for(proxy, &spec)?;
         // 12-44 P2: XUDP-вердикт ноды (sugar разбора) → XUDP-путь
         // (Mux-заголовок + XUDP-фреймы); smux-приоритет выше
@@ -2121,8 +2132,15 @@ mod tests {
     ) -> (VlessTunDialer, tokio::runtime::Runtime) {
         let rt = tokio::runtime::Runtime::new().expect("runtime");
         let (transport, tls) = inert_transport_and_tls();
-        let dialer = VlessTunDialer::new(rt.handle().clone(), nodes, transport, tls, None)
-            .with_queue_depth(depth);
+        let dialer = VlessTunDialer::new(
+            rt.handle().clone(),
+            nodes,
+            transport,
+            tls,
+            None,
+            Arc::new(crate::node_pools::NodePoolRegistry::new()),
+        )
+        .with_queue_depth(depth);
         (dialer, rt)
     }
 

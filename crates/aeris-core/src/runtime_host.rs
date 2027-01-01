@@ -25,6 +25,16 @@
 //! - The NTP slot is 12-6b: this slice delivers the ownership skeleton
 //!   (apply/generation/document access) + the documented seam where the
 //!   runtime cycles compose over the applied snapshot.
+//! - 5б (паритет-фоллоу-аут, решения владельца 01.01 узлы 5/6):
+//!   КАЖДАЯ успешная генерация несёт СВОЙ [`NodePoolRegistry`]
+//!   (ОДИН `Arc` на generation — TUN- и провайдер-направления
+//!   консумируют один экземпляр: «НЕ раздельные реестры»).
+//!   [`RuntimeHost::snapshot`] отдаёт документ + реестр АТОМНО под
+//!   одним локом (гонка «два форварда читают разные генерации»
+//!   исключена); `document()` сохранён (NTP-путь — чистый документ).
+//!   Старый реестр дропается, когда ПОСЛЕДНЕЕ поколение потребителей
+//!   дропит свой `Arc` (ReCreate-дисциплина — «удаление ноды =
+//!   закрытие пула» через стоп предыдущей сессии).
 //! - Poison recovery follows the `core_root`/`ipc_status` precedent:
 //!   the state machine is the truth, never the lock.
 //!
@@ -38,10 +48,14 @@
 use aeris_config::ConfigDocument;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-/// The applied snapshot: the service generation + the parsed document.
+use crate::node_pools::{AppliedSnapshot, NodePoolRegistry};
+
+/// The applied snapshot: the service generation + the parsed document
+/// + the generation's shared node-pool registry (5б).
 struct AppliedConfig {
     generation: u64,
     document: Arc<ConfigDocument>,
+    pools: Arc<NodePoolRegistry>,
 }
 
 /// The worker-side owner of the pushed config snapshot (slice 12-6a).
@@ -73,6 +87,9 @@ impl RuntimeHost {
         *guard = Some(AppliedConfig {
             generation,
             document: Arc::new(document),
+            // 5б: СВОЙ реестр на КАЖДУЮ успешную генерацию (жизненный
+            // цикл — док модуля: дроп последнего поколения потребителей).
+            pools: Arc::new(NodePoolRegistry::new()),
         });
         Ok(())
     }
@@ -95,6 +112,19 @@ impl RuntimeHost {
             .as_ref()
             .map(|applied| Arc::clone(&applied.document))
     }
+
+    /// The applied generation as a payload (5б): документ + ОБЩИЙ
+    /// реестр пулов АТОМНО под одним локом — форварды направлений
+    /// (`tun_direction` / `provider_wiring`) читают ЕДИНУЮ
+    /// генерацию (гонка «два форварда читают разные генерации»
+    /// исключена). `None` до первого успешного apply.
+    #[must_use]
+    pub fn snapshot(&self) -> Option<AppliedSnapshot> {
+        lock(&self.applied).as_ref().map(|applied| AppliedSnapshot {
+            document: Arc::clone(&applied.document),
+            pools: Arc::clone(&applied.pools),
+        })
+    }
 }
 
 /// Lock helper with poison recovery (the `core_root`/`ipc_status`
@@ -116,6 +146,39 @@ mod tests {
         let host = RuntimeHost::new();
         assert_eq!(host.applied_generation(), None);
         assert!(host.document().is_none());
+        assert!(host.snapshot().is_none());
+    }
+
+    #[test]
+    fn each_generation_carries_its_own_registry() {
+        // 5б: КАЖДАЯ успешная генерация — СВОЙ реестр (ReCreate-
+        // дисциплина: «удаление ноды — закрытие пула» через дроп
+        // последнего поколения потребителей).
+        let host = RuntimeHost::new();
+        host.apply_config(1, VALID).expect("first");
+        let first = host.snapshot().expect("snapshot");
+        host.apply_config(2, "mode: rule\n").expect("second");
+        let second = host.snapshot().expect("snapshot");
+        // Смена generation = смена реестра.
+        assert!(!Arc::ptr_eq(&first.pools, &second.pools));
+        // Клон снимка текущей генерации — тот же экземпляр.
+        let twin = second.clone();
+        assert!(Arc::ptr_eq(&second.pools, &twin.pools));
+        assert!(Arc::ptr_eq(&second.document, &twin.document));
+    }
+
+    #[test]
+    fn registry_survives_a_failed_apply() {
+        // Проваленный apply НЕ трогает снимок (дисциплина модуля) —
+        // реестр прежней генерации остаётся тот же экземпляр.
+        let host = RuntimeHost::new();
+        host.apply_config(1, VALID).expect("first");
+        let before = host.snapshot().expect("snapshot");
+        host.apply_config(2, "mode: rule\nproxies: [\n")
+            .expect_err("broken YAML fails");
+        let after = host.snapshot().expect("snapshot");
+        assert!(Arc::ptr_eq(&before.pools, &after.pools));
+        assert!(Arc::ptr_eq(&before.document, &after.document));
     }
 
     #[test]

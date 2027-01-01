@@ -302,38 +302,43 @@ fn forward_ntp_settings_from(
     }
 }
 
-/// The provider cycle direction feed (12-9b): the applied document →
+/// The provider cycle direction feed (12-9b): the applied generation →
 /// the owner thread (ReCreate per generation). The direction absent
-/// (home NOT derivable — the honest skip) or no document applied yet →
+/// (home NOT derivable — the honest skip) or no snapshot applied yet →
 /// the feed stays silent. The send failure is the closed channel (the
 /// worker exit races the last answer) — never the answer's failure
-/// (the 12-6b precedent).
+/// (the 12-6b precedent). 5б: канал несёт [`AppliedSnapshot`] —
+/// документ + ОБЩИЙ реестр пулов генерации (фетч-шов консумирует пул
+/// ноды из ТОГО ЖЕ реестра, что TUN-направление — решения владельца
+/// 01.01 узлы 5/6).
 fn forward_provider_document(host: &RuntimeHost, sink: Option<&ProviderApplySink>) {
     let Some(sink) = sink else {
         // Направление отсутствует (честный пропуск — воркер
         // продолжается без цикла провайдеров).
         return;
     };
-    let Some(document) = host.document() else {
-        // До первого успешного пуша документа нет (честно).
+    let Some(snapshot) = host.snapshot() else {
+        // До первого успешного пуша снимка нет (честно).
         return;
     };
-    let _ = sink.send(document);
+    let _ = sink.send(snapshot);
 }
 
-/// The TUN session direction feed (12-12-iv): the applied document →
+/// The TUN session direction feed (12-12-iv): the applied generation →
 /// the direction owner thread (ReCreate per generation; the config
 /// gates — tun-секция/`enable` — решает САМО направление: документ без
-/// tun-секции не поднимает сессию, воркер жив). No document applied
+/// tun-секции не поднимает сессию, воркер жив). No snapshot applied
 /// yet → the feed stays silent. The send failure is the closed channel
 /// (the worker exit races the last answer) — never the answer's
-/// failure (the 12-6b precedent).
+/// failure (the 12-6b precedent). 5б: пейлоад — [`AppliedSnapshot`]
+/// (документ + ОБЩИЙ реестр пулов генерации — одна генерация = один
+/// реестр для TUN- и провайдер-направлений).
 fn forward_tun_document(host: &RuntimeHost, direction: &TunDirectionHandle) {
-    let Some(document) = host.document() else {
-        // До первого успешного пуша документа нет (честно).
+    let Some(snapshot) = host.snapshot() else {
+        // До первого успешного пуша снимка нет (честно).
         return;
     };
-    direction.push(document);
+    direction.push(snapshot);
 }
 
 /// The worker's documented command subset (the contract §4/§8
@@ -695,13 +700,12 @@ mod tests {
         // 12-12-iv: фид — канал, не работа (диспетч НЕ ждёт сессию).
         // Документ БЕЗ tun-секции: сессия-поток честно скапится на
         // конфиг-гейте (ДО OS-эффектов — офлайн-безопасно); фид
-        // пушит и не блокируется.
+        // пушит и не блокируется. 5б: фид несёт снимок-генерацию
+        // (документ + реестр) — через НАСТОЯЩИЙ `forward_tun_document`.
         let host = RuntimeHost::new();
         host.apply_config(1, "mode: rule\n").expect("apply");
         let (handle, owner) = crate::tun_direction::spawn_tun_direction(None);
-        handle.push(std::sync::Arc::new(
-            aeris_config::ConfigDocument::parse("mode: rule\n".to_owned()).expect("parse"),
-        ));
+        forward_tun_document(&host, &handle);
         // Направление живёт; состояние честно IDLE (сессии нет).
         assert!(!handle.session_running());
         drop(handle);
@@ -710,18 +714,25 @@ mod tests {
 
     #[test]
     fn forward_provider_document_sends_the_applied_snapshot() {
-        // 12-9b: применённый документ уходит владельцу цикла провайдеров
-        // (тот же триггер, что и NTP — успешный синх-пуш).
+        // 12-9b: применённая генерация уходит владельцу цикла
+        // провайдеров (тот же триггер, что и NTP — успешный синх-
+        // пуш). 5б: пейлоад — снимок (документ + ОБЩИЙ реестр
+        // пулов генерации — тот же `Arc`, что у TUN-направления).
         let host = RuntimeHost::new();
         host.apply_config(1, "mode: rule\n").expect("apply");
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         forward_provider_document(&host, Some(&sender));
-        let document = receiver
+        let snapshot = receiver
             .try_recv()
-            .expect("the owner receives the document");
-        // Тот же неизменяемый снимок (Arc — без копирования).
-        let applied = host.document().expect("applied");
-        assert!(std::sync::Arc::ptr_eq(&document, &applied));
+            .expect("the owner receives the snapshot");
+        // Тот же неизменяемый снимок (Arc — без копирования):
+        // документ И реестр — тот же экземпляр, что у хоста.
+        let applied = host.snapshot().expect("applied");
+        assert!(std::sync::Arc::ptr_eq(
+            &snapshot.document,
+            &applied.document
+        ));
+        assert!(std::sync::Arc::ptr_eq(&snapshot.pools, &applied.pools));
     }
 
     #[test]

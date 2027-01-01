@@ -142,6 +142,7 @@ dependencies = [
  "rustls",
  "serde_json",
  "tokio",
+ "torajs-crypto",
  "windows-sys 0.101.0",
 ]
 

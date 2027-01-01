@@ -39,11 +39,18 @@
 //! - Active `smux` block — POOL CONSUMPTION (срез 12-50A P6; паритет
 //!   `NewSingMux`: эталон оборачивает адаптер ПОСЛЕ разбора, поэтому
 //!   провайдерский фетч через обёрнутый адаптер едет пулом). Lazy
-//!   name-keyed реестр пулов (дисциплина C8/`VlessTunDialer`: первый
-//!   вставивший сохраняет ПЕРВЫЙ, проигравший дропается). Approximation
-//!   (док журнала 12-50A): эталонный пул ОДИН на адаптер (tun-трафик и
-//!   фетч делят сессии); Aeris-консюмеры раздельны (пер-генерационная
-//!   пересборка — ReCreate), поэтому реестр у каждого консюмера свой.
+//!   name-keyed реестр SMUX-пулов (дисциплина C8/`VlessTunDialer`:
+//!   первый вставивший сохраняет ПЕРВЫЙ, проигравший дропается).
+//!   5б (паритет-фоллоу-аут, решения владельца 01.01 узлы 5/6):
+//!   underlying-диалы фабрик и сессионная ветка консумируют XMUX-
+//!   пул НОДЫ из ОБЩЕГО реестра генерации
+//!   ([`NodePoolRegistry`](crate::node_pools::NodePoolRegistry) —
+//!   параметр конструктора; ОДИН пул на ноду-идентичность для всех
+//!   потребителей — TUN-мост + smux-фабрика/carrier + фетч +
+//!   диагностика). Approximation 12-50A «реестр у каждого
+//!   консюмера свой» СНЯТА (пер-генерационная пересборка —
+//!   ReCreate: реестр — на generation, дроп последнего поколения
+//!   потребителей закрывает пулы).
 //!
 //! # Boundaries (журнал 12-46; 12-50A P6)
 //!
@@ -55,7 +62,10 @@
 //!   the tun-bridge cache precedent (pump-thread sync) does not transfer.
 //!   Исключение (12-50A P6): smux-нода — TLS запечён в underlying-
 //!   фабрику ПУЛА, а пул кэшируется по имени в пределах генерации
-//!   (дисциплина C8-реестра).
+//!   (дисциплина C8-реестра). 5б: пул XMUX строится из ТОГО ЖЕ
+//!   пер-диал TLS (первый построитель побеждает — дисциплина
+//!   `NodePoolRegistry`; адресное направление туннеля фиксирует
+//!   установившийся — семантика `install_target` 4б).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -63,9 +73,10 @@ use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
+use crate::node_pools::NodePoolRegistry;
 use crate::tun_bridge::{BridgeTcpReader, BridgeTcpWriter};
 use aeris_connect::{
-    NodeResolver, NodeSpec, SmuxDialer, TargetSpec, connect_node, vless_client_tls,
+    NodeResolver, NodeSpec, SmuxDialer, TargetSpec, XhttpPool, connect_node, vless_client_tls,
 };
 use aeris_reload::{FetchDialer, FetchStream};
 use aeris_transport::Transport;
@@ -97,6 +108,14 @@ pub struct CompositionFetchDialer {
     /// фетч-будущее живёт на рантайме владельца (ссылка на реестр
     /// внутри `Box::pin`-будущего).
     smux_pools: Arc<Mutex<HashMap<String, Arc<SmuxDialer>>>>,
+    /// Общий реестр XMUX-пулов генерации (паритет-фоллоу-аут 5б —
+    /// решения владельца 01.01 узлы 5/6: ОДИН пул на ноду-
+    /// идентичность для ВСЕХ потребителей; владение — вызывающая
+    /// сторона: `RuntimeHost::snapshot` → `AppliedSnapshot`).
+    /// Консюмируется ОБЕМА ветками диала: underlying-фабрика
+    /// smux-пула (`SmuxDialer::new` параметром) и сессионная ветка
+    /// (`connect_node` параметром).
+    pools: Arc<NodePoolRegistry>,
     /// Фетч-шов нодного резолвера (находка-фикс M-15б-2в — паритет
     /// `ProxyServerHostResolver` @ executor.go:290-294 +
     /// `adapter/outbound/util.go:54` — ВСЕ диалы адаптеров): хост
@@ -107,13 +126,15 @@ pub struct CompositionFetchDialer {
 }
 
 impl CompositionFetchDialer {
-    /// Build the dialer over the generation inputs.
+    /// Build the dialer over the generation inputs. `pools` — общий
+    /// реестр XMUX-пулов генерации (5б — док модуля).
     #[must_use]
     pub fn new(
         nodes: HashMap<String, NodeSpec>,
         transport: Transport,
         tls: Arc<ClientConfig>,
         node_resolver: Option<NodeResolver>,
+        pools: Arc<NodePoolRegistry>,
     ) -> Self {
         Self {
             nodes,
@@ -121,6 +142,7 @@ impl CompositionFetchDialer {
             tls,
             node_resolver,
             smux_pools: Arc::new(Mutex::new(HashMap::new())),
+            pools,
         }
     }
 }
@@ -151,6 +173,9 @@ impl FetchDialer for CompositionFetchDialer {
         let transport = self.transport.clone();
         let shared_tls = Arc::clone(&self.tls);
         let smux_pools = Arc::clone(&self.smux_pools);
+        // 5б: общий реестр XMUX-пулов генерации — клон в фетч-
+        // будущее (подключение из рантайма владельца — await-путь).
+        let pools = Arc::clone(&self.pools);
         // Фетч-шов нодного резолвера (находка-фикс M-15б-2в): клон в
         // фетч-будущее (underlying-фабрика пула консумирует на диале).
         let node_resolver = self.node_resolver.clone();
@@ -179,6 +204,12 @@ impl FetchDialer for CompositionFetchDialer {
             } else {
                 Arc::clone(&shared_tls)
             };
+            // 5б: XMUX-пул ноды (при активном `xhttp_reuse`) — из
+            // ОБЩЕГО реестра генерации (решения владельца узлы 5/6:
+            // фетч консумирует бюджет переиспользования рабочего
+            // пула). Сборка — из ТОГО ЖЕ пер-диал TLS (дисциплина
+            // `NodePoolRegistry`: первый построитель побеждает).
+            let node_pool = node_xhttp_pool(&pools, &label, &spec, &tls).await?;
             if let Some(options) = smux_options {
                 // Реестр пулов: лок НЕ держится через точки ожидания
                 // (сборка пула синхронна — дисциплина C8).
@@ -195,12 +226,16 @@ impl FetchDialer for CompositionFetchDialer {
                             // underlying-диал ноды резолвит хост СЕРВЕРА
                             // политика-цепью документа; `None` — системный
                             // путь (DNS выкл / сбой сборки шва).
+                            // 5б: XMUX-пул ноды — параметром
+                            // (`SmuxDialer::new`: underlying-диалы едут
+                            // пулом ноды-хоста).
                             SmuxDialer::new(
                                 &spec,
                                 &transport,
                                 &tls,
                                 &options,
                                 node_resolver.as_ref(),
+                                node_pool,
                             )
                             .map_err(|err| io::Error::other(err.to_string()))?,
                         );
@@ -216,16 +251,40 @@ impl FetchDialer for CompositionFetchDialer {
             // The node session (C.7d4b: connect → split → pump).
             // Фетч-шов нодного резолвера (находка-фикс M-15б-2в):
             // резолв СЕРВЕРА ноды — политика-цепь документа; `None` —
-            // системный путь (форма прежняя). 4а: XMUX-пул в фетч-
-            // путь НЕ протакивается (промежуточное состояние — док
-            // [`aeris_connect::xhttp_pool`]).
-            let session = connect_node(&spec, &transport, tls, node_resolver.as_ref(), None)
+            // системный путь (форма прежняя). 5б: XMUX-пул ноды
+            // протакивается параметром (решение владельца узлы 5/6 —
+            // сессионная ветка консумирует пул ноды из общего
+            // реестра).
+            let session = connect_node(&spec, &transport, tls, node_resolver.as_ref(), node_pool)
                 .await
                 .map_err(|err| io::Error::other(err.to_string()))?;
             let (reader, writer) = session.split();
             Ok(fetch_pipe(reader, writer))
         })
     }
+}
+
+/// XMUX-пул ноды для фетч-веток (паритет-фоллоу-аут 5б): ЛЕНИВАЯ
+/// сборка на имя ноды при АКТИВНОМ `xhttp_reuse` из ОБЩЕГО реестра
+/// генерации; `None` — пул не запрошен (ветки едут на свежих
+/// исполнителях — дисциплина прежняя). TLS-параметр — пер-диал
+/// перестройка (дисциплина модуля): пул строится из ТОГО ЖЕ
+/// пер-диал TLS; сборка — ВНЕ лока реестра (дисциплина
+/// [`NodePoolRegistry`]: `or_insert` сохраняет ПЕРВЫЙ).
+async fn node_xhttp_pool(
+    pools: &NodePoolRegistry,
+    name: &str,
+    spec: &NodeSpec,
+    tls: &Arc<ClientConfig>,
+) -> io::Result<Option<Arc<XhttpPool>>> {
+    if spec.xhttp_reuse.is_none() {
+        return Ok(None);
+    }
+    pools
+        .get_or_build(name, || async move {
+            aeris_connect::xhttp_pool_for_node(spec, tls).await
+        })
+        .await
 }
 
 /// Фетч-провод (срез 12-50A P6): duplex + две насосные задачи —
@@ -351,7 +410,15 @@ mod tests {
         let (transport, tls) = inert_transport_and_tls();
         // Шов не ставится (системный путь) — форма прежняя; шов-тесты
         // конструируют диалер напрямую с записывающим швом.
-        CompositionFetchDialer::new(nodes, transport, tls, None)
+        // 5б: реестр пулов — тестовый экземпляр (шва-тесты ниже
+        // делят ОДИН реестр на диалер).
+        CompositionFetchDialer::new(
+            nodes,
+            transport,
+            tls,
+            None,
+            Arc::new(NodePoolRegistry::new()),
+        )
     }
 
     /// Записывающий фетч-шов (находка-фикс M-15б-2в): пишет (host,
@@ -381,8 +448,13 @@ mod tests {
         nodes.insert("p".to_owned(), node_spec("aeris-fetch-seam.invalid", 443));
         let calls: Arc<Mutex<Vec<(String, u16)>>> = Arc::new(Mutex::new(Vec::new()));
         let (transport, tls) = inert_transport_and_tls();
-        let dialer =
-            CompositionFetchDialer::new(nodes, transport, tls, Some(recording_seam(&calls)));
+        let dialer = CompositionFetchDialer::new(
+            nodes,
+            transport,
+            tls,
+            Some(recording_seam(&calls)),
+            Arc::new(NodePoolRegistry::new()),
+        );
         // Диал падает честно (TCP-отказ резолвнутого адреса — порт 1
         // закрыт), НО шов получил координаты ноды.
         let err = dialer.dial("p", "example.com", 443).await.unwrap_err();
@@ -406,8 +478,13 @@ mod tests {
         nodes.insert("p".to_owned(), spec);
         let calls: Arc<Mutex<Vec<(String, u16)>>> = Arc::new(Mutex::new(Vec::new()));
         let (transport, tls) = inert_transport_and_tls();
-        let dialer =
-            CompositionFetchDialer::new(nodes, transport, tls, Some(recording_seam(&calls)));
+        let dialer = CompositionFetchDialer::new(
+            nodes,
+            transport,
+            tls,
+            Some(recording_seam(&calls)),
+            Arc::new(NodePoolRegistry::new()),
+        );
         let _ = dialer.dial("p", "example.com", 443).await;
         // Фабрика исполняется на диале → шов звался координатами ноды
         // (число вызовов — внутренняя механика пула: повторные

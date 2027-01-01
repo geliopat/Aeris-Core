@@ -80,12 +80,17 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::dns_runtime::NodeResolver as _;
 use crate::fetch_dialer::CompositionFetchDialer;
 use crate::node_composition::compose_nodes;
+use crate::node_pools::{AppliedSnapshot, NodePoolRegistry};
 use crate::provider_cycle::{ProviderCycleOwner, spawn_geo_auto_update};
 use crate::provider_runtime::{BoundRouting, ProviderUpdateSink, RuntimeWiring};
 
-/// The worker→owner document channel (the apply direction; the worker
-/// exit drops the sender — the owner loop ends honestly).
-pub type ProviderApplySink = UnboundedSender<Arc<ConfigDocument>>;
+/// The worker→owner generation channel (the apply direction; the
+/// worker exit drops the sender — the owner loop ends honestly).
+/// 5б (паритет-фоллоу-аут): канал несёт [`AppliedSnapshot`] —
+/// документ + ОБЩИЙ реестр пулов генерации (фетч-шов консумирует
+/// пул ноды из ТОГО ЖЕ реестра, что TUN-направление — решения
+/// владельца 01.01 узлы 5/6: «НЕ раздельные реестры»).
+pub type ProviderApplySink = UnboundedSender<AppliedSnapshot>;
 
 /// The п.4 onUpdate ping capacity — 1 (coalescing: see the module
 /// docs; the п.4 event-queue precedent keeps bounded queues, the
@@ -235,8 +240,15 @@ fn default_global_ua() -> String {
 /// Граница носителя: WG-ноги и отложенные протоколы в состав нод НЕ
 /// входят (`compose_nodes` носители — vless) — имя резолвится только в
 /// vless-нодах, остальные дают «неизвестное имя» на диале (журнал 12-46).
+///
+/// 5б: `pools` — ОБЩИЙ реестр XMUX-пулов генерации (решения владельца
+/// 01.01 узлы 5/6 — фетч консумирует пул ноды из ТОГО ЖЕ реестра,
+/// что TUN-направление; владение — [`RuntimeHost::snapshot`]).
 #[must_use]
-pub fn fetch_dialer_from_document(doc: &ConfigDocument) -> Option<Arc<dyn FetchDialer>> {
+pub fn fetch_dialer_from_document(
+    doc: &ConfigDocument,
+    pools: Arc<NodePoolRegistry>,
+) -> Option<Arc<dyn FetchDialer>> {
     let composition = match compose_nodes(doc) {
         Ok(composition) => composition,
         Err(error) => {
@@ -265,7 +277,7 @@ pub fn fetch_dialer_from_document(doc: &ConfigDocument) -> Option<Arc<dyn FetchD
     // сборки = ЧЕСТНЫЙ ПРОПУСК шва (системный путь — форма прежняя).
     let node_seam = build_fetch_node_seam(doc);
     Some(Arc::new(CompositionFetchDialer::new(
-        nodes, transport, tls, node_seam,
+        nodes, transport, tls, node_seam, pools,
     )))
 }
 
@@ -364,7 +376,7 @@ pub fn spawn_provider_owner_thread(
     home_dir: String,
     observer: Option<ProviderRoutingRouter>,
 ) -> (ProviderApplySink, std::thread::JoinHandle<()>) {
-    let (apply_tx, apply_rx) = tokio::sync::mpsc::unbounded_channel::<Arc<ConfigDocument>>();
+    let (apply_tx, apply_rx) = tokio::sync::mpsc::unbounded_channel::<AppliedSnapshot>();
     let worker = std::thread::spawn(move || {
         let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -385,7 +397,7 @@ pub fn spawn_provider_owner_thread(
 /// injection — the machine itself is the production one).
 async fn owner_loop(
     home_dir: String,
-    mut apply_rx: tokio::sync::mpsc::UnboundedReceiver<Arc<ConfigDocument>>,
+    mut apply_rx: tokio::sync::mpsc::UnboundedReceiver<AppliedSnapshot>,
     observer: Option<ProviderRoutingRouter>,
 ) {
     // The п.4 onUpdate ping channel (bounded — coalescing): every
@@ -422,18 +434,22 @@ async fn owner_loop(
         };
         tokio::select! {
             apply = apply_rx.recv() => {
-                let Some(doc) = apply else {
+                let Some(snapshot) = apply else {
                     // The worker exit closed the channel — the honest
                     // end (the 12-6b drain discipline).
                     break;
                 };
+                // 5б: генерация-пейлоад — документ + ОБЩИЙ реестр
+                // пулов (фетч-шов консумирует пул ноды из реестра
+                // генерации — решения владельца узлы 5/6).
+                let AppliedSnapshot { document: doc, pools } = snapshot;
                 // The composition inputs ReCreate (12-9b): the wiring
                 // (http — документные фабрики; layout — сессионно-фикс)
                 // + the geo composition (планировщик на поколение).
                 let http = http_wiring_from_document(&doc);
                 // Срез 12-46 P12: шов именованного фетч-диала —
                 // фабрика на каждое поколение (отказ — честный пропуск).
-                let fetch_dialer = fetch_dialer_from_document(&doc);
+                let fetch_dialer = fetch_dialer_from_document(&doc, pools);
                 owner.set_wiring(production_wiring(
                     &home_dir,
                     http.clone(),
@@ -748,7 +764,11 @@ mod tests {
             root.to_string_lossy().to_string(),
             Some(router_with(observer_tx)),
         );
-        sink.send(Arc::clone(&doc)).expect("send");
+        sink.send(AppliedSnapshot {
+            document: Arc::clone(&doc),
+            pools: Arc::new(NodePoolRegistry::new()),
+        })
+        .expect("send");
         let snapshot = observer_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("the observer receives the snapshot");
@@ -775,7 +795,11 @@ mod tests {
             root.to_string_lossy().to_string(),
             Some(router_with(observer_tx)),
         );
-        sink.send(Arc::clone(&doc)).expect("send");
+        sink.send(AppliedSnapshot {
+            document: Arc::clone(&doc),
+            pools: Arc::new(NodePoolRegistry::new()),
+        })
+        .expect("send");
         let first = observer_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("apply snapshot");
@@ -821,8 +845,9 @@ mod tests {
             "mode: rule\nproxies: {}\n",
             serde_json::json!([vless_entry("node-a")])
         ));
+        let pools = Arc::new(NodePoolRegistry::new());
         assert!(
-            fetch_dialer_from_document(&doc).is_some(),
+            fetch_dialer_from_document(&doc, pools).is_some(),
             "валидная vless-композиция собирает шов"
         );
     }
@@ -833,7 +858,8 @@ mod tests {
         // (инвентарь пуст: каждое имя — «неизвестное» на диале —
         // честный исход, журнал 12-46).
         let doc = document("mode: rule\n");
-        assert!(fetch_dialer_from_document(&doc).is_some());
+        let pools = Arc::new(NodePoolRegistry::new());
+        assert!(fetch_dialer_from_document(&doc, pools).is_some());
     }
 
     #[test]
@@ -844,7 +870,8 @@ mod tests {
             "mode: rule\nproxies: {}\n",
             serde_json::json!([vless_entry("dup"), vless_entry("dup")])
         ));
-        assert!(fetch_dialer_from_document(&doc).is_none());
+        let pools = Arc::new(NodePoolRegistry::new());
+        assert!(fetch_dialer_from_document(&doc, pools).is_none());
     }
 
     // -- находка-фикс M-15б-2в: фетч-шов нодного резолвера --------------
@@ -903,6 +930,7 @@ hosts:
         let doc = document(&yaml);
         assert!(build_fetch_node_seam(&doc).is_none());
         // Диалер собирается (шов отсутствует — форма прежняя).
-        assert!(fetch_dialer_from_document(&doc).is_some());
+        let pools = Arc::new(NodePoolRegistry::new());
+        assert!(fetch_dialer_from_document(&doc, pools).is_some());
     }
 }

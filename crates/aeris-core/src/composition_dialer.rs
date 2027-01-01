@@ -725,6 +725,9 @@ mod tests {
                         aeris_tls::system_client_config().expect("системный траст"),
                     ),
                     None,
+                    // 5б: тестовый реестр пулов (ноги-носители пул не
+                    // консумируют — форма прежняя).
+                    std::sync::Arc::new(crate::node_pools::NodePoolRegistry::new()),
                 ),
                 composition.wg_nodes().clone(),
                 composition.vless_carriers().clone(),
@@ -825,6 +828,9 @@ mod tests {
                         aeris_tls::system_client_config().expect("системный траст"),
                     ),
                     None,
+                    // 5б: тестовый реестр пулов (ноги-носители пул не
+                    // консумируют — форма прежняя).
+                    std::sync::Arc::new(crate::node_pools::NodePoolRegistry::new()),
                 ),
                 composition.wg_nodes().clone(),
                 composition.vless_carriers().clone(),
@@ -912,6 +918,9 @@ mod tests {
                         aeris_tls::system_client_config().expect("системный траст"),
                     ),
                     None,
+                    // 5б: тестовый реестр пулов (ноги-носители пул не
+                    // консумируют — форма прежняя).
+                    std::sync::Arc::new(crate::node_pools::NodePoolRegistry::new()),
                 ),
                 composition.wg_nodes().clone(),
                 composition.vless_carriers().clone(),
