@@ -84,9 +84,10 @@
 //! never reaches a dialer), and the DIRECT leg dials through the
 //! system stack only (the WFP strict/persistent filters apply — the
 //! [`direct_leg`](crate::direct_leg) module docs). The `dns.enable`
-//! gate stays a REPORT ([`DnsAssembly::enabled`]): the reference
-//! consumes it for the listener installation only (executor.go:506-510)
-//! — the installation decision rides этап 12.
+//! gate REPORTs ([`DnsAssembly::enabled`]) AND gates the relay
+//! SERVICE (AUD-T2-04 — паритет `executor.go:238-246`: при `false`
+//! эталон обнуляет `DefaultService` → реле эхоит `ServerFailure`);
+//! установка шва (классификация) безусловна — решение rides этап 12.
 //!
 //! # Boundaries (documented, not silently missing)
 //!

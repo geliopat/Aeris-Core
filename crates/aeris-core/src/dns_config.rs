@@ -9,10 +9,14 @@
 //! top-level `hosts:` section (Mihomo keeps hosts top-level —
 //! `RawConfig.Hosts`, config.go:461) onto the [`RawDnsConfig`] mirror
 //! the stage-11 runtime consumes, plus the `enable` gate report
-//! ([`DnsMapping::enabled`] — the reference consumes it for the
-//! iptables DNS-redirect listener only, executor.go:506-510; the Aeris
-//! composition decision rides the section presence + the 11-2c
-//! wiring) and the deferral warnings ([`DnsMapping::warnings`]).
+//! ([`DnsMapping::enabled`] — в эталоне два потребления: iptables
+//! DNS-redirect listener (executor.go:506-510) и `updateDNS`
+//! (executor.go:238-246 — AUD-T2-04: при `false` `DefaultService`
+//! обнуляется → реле эхоит `ServerFailure`); в Aeris гейт
+//! применён как SERVICE-гейт реле-слота — `assemble_dns` собирает
+//! его через `DnsRelaySlot::new_with_service`, шов/классификация
+//! ставятся безусловно) и the deferral warnings
+//! ([`DnsMapping::warnings`]).
 //! [`map_from_document`] is the [`ConfigDocument`] entry point (the
 //! `dns_section()`/`hosts_section()` accessors).
 //!
@@ -251,10 +255,13 @@ pub struct DnsMapping {
     /// consumes it — `DnsPolicy::from_config`).
     pub raw: RawDnsConfig,
     /// The `dns.enable` gate as written (reference default false — the
-    /// Go zero value; the reference consumes it for the iptables
-    /// DNS-redirect listener only, executor.go:506-510). The Aeris
-    /// composition decision rides the section presence + the 11-2c
-    /// wiring — reported here, not applied.
+    /// Go zero value; в эталоне два потребления: iptables DNS-redirect
+    /// listener, executor.go:506-510, и `updateDNS`,
+    /// executor.go:238-246 — AUD-T2-04). В Aeris гейт применён как
+    /// SERVICE-гейт реле-слота (`assemble_dns` →
+    /// [`DnsRelaySlot::new_with_service`](crate::dns_runtime::DnsRelaySlot::new_with_service)):
+    /// при `false` резолвер НЕ консумируется — честный
+    /// `ServerFailure`-эхо; шов/классификация ставятся безусловно.
     pub enabled: bool,
     /// The deferral warnings in sorted key order (the
     /// `fallback-filter.geosite` deferral lands at its key's sorted

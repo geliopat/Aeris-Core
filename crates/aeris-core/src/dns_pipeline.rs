@@ -58,7 +58,10 @@
 //!   stays empty (Aeris: `Metadata.domain` stays `None` — the domain
 //!   is NEVER invented; the sniffer rides 11-3, D-38).
 //! - `dns.enable` gate: hub/executor/executor.go:506-510 — the
-//!   reference reads it for the iptables DNS-redirect listener ONLY.
+//!   reference reads it for the iptables DNS-redirect listener; the
+//!   SECOND consumption site (AUD-T2-04) is `updateDNS`
+//!   (executor.go:238-246 — при `false` `DefaultService` обнуляется →
+//!   реле эхоит `ServerFailure`; см. нижний bullet про манифестацию).
 //!
 //! # Boundaries (documented, not silently missing)
 //!
@@ -82,19 +85,20 @@
 //!   zones (Go `netip` accepts them); a zone-qualified hijack entry
 //!   refuses (the reference never produces one — the derived entries
 //!   are zone-free). Documented divergence.
-//! - **`dns.enable` manifestation**: report/flag — [`assemble_dns`]
-//!   builds the resolver handle regardless and reports
-//!   [`DnsAssembly::enabled`]; the reference consumes the gate for
-//!   the Linux iptables DNS-redirect listener ONLY (executor.go:506-
-//!   510 — the single consumption site) — НЕ гейт TUN-реле: relay
-//!   ставится безусловно при включённом TUN-листенере + совпадении
-//!   назначения со списком `tun.dns-hijack` (референс-факт 12-10:
-//!   `sing_tun/dns.go:21-28` `ShouldHijackDns` — гейты трёх точек
-//!   входа; `dns.enable` на TUN-путь не читается). The installation
-//!   decision rides the этап-12 runtime wiring — the relay machine
-//!   ([`crate::dns_relay`](crate::dns_relay), срез 12-10-ii) + the
-//!   stage-4 live listener (the dns_config mapper carries the same
-//!   note).
+//! - **`dns.enable` manifestation** (AUD-T2-04 — паритет
+//!   `executor.go:238-246` + `service.go:16-21` + `relay.go:94-98`):
+//!   гейт НЕ управляет установкой шва — реле ставится безусловно при
+//!   включённом TUN-листенере + совпадении назначения со списком
+//!   `tun.dns-hijack` (`sing_tun/dns.go:21-28` `ShouldHijackDns` гейт
+//!   не читает); НО при `false` эталон обнуляет `DefaultService` →
+//!   `ServeMsg` отказывает → реле эхоит `ServerFailure`. Реализация:
+//!   [`assemble_dns`] собирает слот через
+//!   [`DnsRelaySlot::new_with_service`] (SERVICE-гейт внутри машины
+//!   реле — [`crate::dns_relay`](crate::dns_relay),
+//!   [`DnsRelay::new_disabled`]); [`DnsAssembly::enabled`] REPORT'ит
+//!   то же значение. Прежняя формулировка «report/flag — едиственное
+//!   потребление executor.go:506-510» ОТМЕНЕНА находкой AUD-T2-04
+//!   (потребление #2 — `updateDNS`).
 //! - **Cleaning scheduling**: ON-DEMAND — the synchronous resolver
 //!   layer owns no background timer; the runtime caller decides the
 //!   cadence and the two stores purge through separate calls.
@@ -406,10 +410,11 @@ impl std::error::Error for DnsAssemblyError {}
 
 /// The assembled DNS runtime bundle (the production assembly report):
 /// the relay slot (стадия 4, срез 12-14-ii — ЕДИНСТВЕННЫЙ владелец
-/// резолвера живого объёма), the `dns.enable` gate REPORT (the
-/// report/flag decision — the installation rides the этап-12 runtime
-/// wiring), the mapper deferral warnings (deterministic order) and
-/// the parsed hijack plan (ready for the pipeline injection).
+/// резолвера живого объёма; SERVICE-гейт `dns.enable` встроен в
+/// машину реле — AUD-T2-04), the `dns.enable` gate REPORT (the flag
+/// doubles as the relay SERVICE gate), the mapper deferral warnings
+/// (deterministic order) and the parsed hijack plan (ready for the
+/// pipeline injection).
 pub struct DnsAssembly {
     /// The shared relay handle (12-14-ii): владеет ЕДИНСТВЕННЫМ
     /// [`OrchestratedResolver`](aeris_dns::OrchestratedResolver) +
@@ -418,10 +423,15 @@ pub struct DnsAssembly {
     /// таблица fake-IP НЕ расходится (решение оркестратора 12-14-ii).
     pub relay: DnsRelaySlot,
     /// The `dns.enable` gate as written (reference default false —
-    /// the Go zero value). REPORTED, not applied: the reference
-    /// consumes it for the iptables DNS-redirect listener only
-    /// (executor.go:506-510); the installation decision rides the
-    /// этап-12 runtime wiring.
+    /// the Go zero value). REPORTED и применён как SERVICE-гейт реле
+    /// (AUD-T2-04): шов/классификация ставятся безусловно
+    /// (`ShouldHijackDns` — `sing_tun/dns.go:21-28` гейт не читает),
+    /// но при `false` эталон обнуляет `DefaultService`
+    /// (`executor.go:238-246`) → `ServeMsg` отказывает
+    /// (`service.go:16-21`) → реле эхоит `ServerFailure`
+    /// (`relay.go:94-98`) — слот собран через
+    /// [`DnsRelaySlot::new_with_service`]. Второе потребление гейта
+    /// в эталоне — iptables DNS-redirect (`executor.go:506-510`).
     pub enabled: bool,
     /// The mapper deferral warnings in sorted key order.
     pub warnings: Vec<DnsWarning>,
@@ -465,7 +475,10 @@ pub fn assemble_dns(
     let adapter =
         build_relay_resolver(&mapping.raw, injections).map_err(DnsAssemblyError::Build)?;
     Ok(DnsAssembly {
-        relay: DnsRelaySlot::new(adapter),
+        // AUD-T2-04: слот получает SERVICE-гейт `dns.enable` — шов
+        // ставится безусловно (классификация), но при `false` реле
+        // НЕ консумирует резолвер (честный SERVFAIL-эхо).
+        relay: DnsRelaySlot::new_with_service(adapter, mapping.enabled),
         enabled: mapping.enabled,
         warnings: mapping.warnings,
         hijack,
@@ -762,15 +775,28 @@ mod tests {
         let doc = ConfigDocument::parse("dns:\n  enable: true\n".to_owned()).expect("parse");
         let assembly = assemble_dns(&doc, injections(), &[]).expect("assemble");
         assert!(assembly.enabled);
-        // enable: false — the REPORT/FLAG decision: the handle still
-        // builds (the reference consumes the gate for the listener
-        // installation only — executor.go:506-510); the flag reports.
+        // The cleaning surface answers through the shared slot.
+        assert_eq!(purge_dns_cache(&assembly.relay), 0);
+        // enable: false — AUD-T2-04: гейт — SERVICE-гейт реле (НЕ
+        // установка шва): слот жив (чистящие поверхности отвечают),
+        // но резолвер НЕ консумируется — разобранный запрос получает
+        // честный SERVFAIL-эхо + счётчик `disabled` (паритет
+        // executor.go:238-246 → service.go:16-21 → relay.go:94-98).
         let doc = ConfigDocument::parse("dns:\n  enable: false\n".to_owned()).expect("parse");
         let assembly = assemble_dns(&doc, injections(), &[]).expect("assemble");
         assert!(!assembly.enabled);
-        // The handle is alive and usable (the cleaning surface answers
-        // through the shared slot).
-        assert_eq!(purge_dns_cache(&assembly.relay), 0);
+        assert_eq!(purge_dns_cache(&assembly.relay), 0, "the slot stays alive");
+        let query =
+            aeris_dns::encode_query(0x1234, "example.com", aeris_dns::Qtype::A).expect("encode");
+        let response = assembly
+            .relay
+            .accept_datagram(&query)
+            .expect("the SERVFAIL echo");
+        let parsed = aeris_dns::parse_response(&response).expect("parse");
+        assert_eq!(parsed.rcode, 2, "the service is off");
+        let counters = assembly.relay.counters();
+        assert_eq!(counters.disabled, 1);
+        assert_eq!(counters.relayed, 0, "the resolver never ran");
         // The absent section: the reference default (false — the Go
         // zero value) and no warnings.
         let doc = ConfigDocument::parse("mode: rule\n".to_owned()).expect("parse");

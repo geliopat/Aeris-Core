@@ -6326,6 +6326,19 @@ mod tests {
     /// «dns.test» → 10.0.0.1 (синтетический ответ; `hosts: false` —
     /// пустая политика: честный провал резолва).
     fn relay_slot(hosts: bool) -> DnsRelaySlot {
+        relay_slot_with_service(hosts, true)
+    }
+
+    /// The relay slot с SERVICE-гейтом `dns.enable: false` (AUD-T2-04 —
+    /// паритет `executor.go:238-246` → `service.go:16-21` →
+    /// `relay.go:94-98`): классификация жива, резолвер НЕ
+    /// консумируется — честный SERVFAIL-эхо (hosts-запись «dns.test»
+    /// НЕ срабатывает: гейт обслуживания, а не политика).
+    fn disabled_relay_slot() -> DnsRelaySlot {
+        relay_slot_with_service(true, false)
+    }
+
+    fn relay_slot_with_service(hosts: bool, enabled: bool) -> DnsRelaySlot {
         use crate::dns_runtime::{ResolverInjections, build_relay_resolver};
         use aeris_dns::{BootstrapResolver, DnsCache, RawDnsConfig};
         let injections = ResolverInjections {
@@ -6348,7 +6361,10 @@ mod tests {
         } else {
             RawDnsConfig::default()
         };
-        DnsRelaySlot::new(build_relay_resolver(&raw, injections).expect("build"))
+        DnsRelaySlot::new_with_service(
+            build_relay_resolver(&raw, injections).expect("build"),
+            enabled,
+        )
     }
 
     #[test]
@@ -6436,6 +6452,53 @@ mod tests {
         assert_eq!(parsed.id, 0x0002);
         let counters = pipeline.dns_relay_counters().expect("the seam installed");
         assert_eq!(counters.failed, 1);
+    }
+
+    #[test]
+    fn pump_udp_dns_hijack_disabled_service_echoes_server_failure() {
+        // AUD-T2-04 паритет (executor.go:238-246 → service.go:16-21
+        // → relay.go:94-98): `dns.enable: false` — классификация
+        // hijack ЖИВА (:53-перехват сохраняется, нога НЕ трогается),
+        // но резолвер НЕ консумируется: клиент получает честный
+        // SERVFAIL-эхо; машинный счётчик `disabled` атрибутирует.
+        // Контраст с relay_slot(true): тот же запрос «dns.test» при
+        // включённом сервисе разрешился бы из hosts УСПЕШНО.
+        let plan =
+            crate::dns_pipeline::parse_dns_hijack(&["0.0.0.0:53".to_owned()]).expect("parse");
+        let mut harness = Harness::new("testproxy");
+        let query =
+            aeris_dns::encode_query(0xABCD, "dns.test", aeris_dns::Qtype::A).expect("encode");
+        assert_eq!(
+            harness
+                .registry
+                .enqueue(test_datagram_to(REMOTE, 53, &query), 0),
+            EnqueueOutcome::Queued
+        );
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
+        )
+        .with_dns_hijack(plan)
+        .with_dns_relay(disabled_relay_slot());
+        let mut replies = Vec::new();
+        pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.udp_dns_relayed, 1, "SERVFAIL rides as a response");
+        assert_eq!(stats.udp_dns_hijack_drops, 0, "the seam stayed installed");
+        assert_eq!(stats.udp_sessions_opened, 0);
+        assert!(harness.state.borrow().udp_dials.is_empty(), "never dialed");
+        assert_eq!(replies.len(), 1);
+        let parsed = aeris_dns::parse_response(&replies[0][28..]).expect("parse response");
+        assert_eq!(parsed.rcode, 2, "the service is off — SERVFAIL");
+        assert_eq!(parsed.id, 0xABCD, "the transaction id echoes the query");
+        assert!(parsed.answers.is_empty(), "the resolver never ran");
+        // Машинные счётчики — честная атрибуция (AGENTS §2).
+        let counters = pipeline.dns_relay_counters().expect("the seam installed");
+        assert_eq!(counters.disabled, 1);
+        assert_eq!(counters.relayed, 0);
+        assert_eq!(counters.failed, 0, "не провал резолва — гейт");
     }
 
     #[test]

@@ -30,13 +30,19 @@
 //!
 //! # Boundaries (задокументированы, НЕ выдуманы)
 //!
-//! - **`dns.enable` — НЕ гейт реле** (референс-факт 3: единственное
-//!   потребление `dns.enable` в mihomo — Linux iptables DNS-redirect,
-//!   `executor.go:506-510`; TUN-реле ставится БЕЗУСЛОВНО при
+//! - **`dns.enable` — НЕ гейт классификации/установки шва, но гейт
+//!   обслуживания** (AUD-T2-04): шов ставится БЕЗУСЛОВНО при
 //!   включённом TUN-листенере + совпадении назначения со списком
-//!   `tun.dns-hijack`). Формулировка `dns_pipeline.rs:78-83`
-//!   («решение установки rides этап-12 рантайм-проводку») —
-//!   уточняется: решение = TUN-листенер + список, НЕ `dns.enable`.
+//!   `tun.dns-hijack` (`ShouldHijackDns` — `sing_tun/dns.go:21-28`,
+//!   `dns.enable` не читает); НО при `dns.enable: false` эталон
+//!   обнуляет `DefaultService` (`executor.go:238-246`) → `ServeMsg`
+//!   даёт `ErrIPNotFound` (`service.go:16-21`) → реле эхоит
+//!   `ServerFailure` (`relay.go:94-98`). Аналог — [`DnsRelay::
+//!   new_disabled`]: машина жива (классификация + честный дроп
+//!   неразобранного), резолвер НЕ консумируется. Прежняя
+//!   формулировка «НЕ гейт реле — единственное потребление
+//!   `dns.enable` — iptables-листнер, `executor.go:506-510» —
+//!   ОТМЕНЕНА находкой AUD-T2-04: потребление #2 — `updateDNS`.
 //! - **Живая привязка к TUN-пути — стадия 4** (реле-машина
 //!   тестируется in-process с фейковыми соединениями — решение 1
 //!   PROJECT 12-10); соккетный слушатель + применение таймаутов —
@@ -230,6 +236,12 @@ pub struct DnsRelayCounters {
     pub unparseable: u64,
     /// Даттограммы сверх `SAFE_DNS_PACKET_SIZE` — дроп на приёме.
     pub oversized: u64,
+    /// Запросы, принятые при `dns.enable: false` (AUD-T2-04): парс
+    /// состоялся → `ServerFailure`-эхо БЕЗ консумации резолвера
+    /// (паритет `executor.go:238-246` → `service.go:16-21` →
+    /// `relay.go:94-98` — сервис обнулён, `ServeMsg` отказывает);
+    /// честная атрибуция «реле живо, обслуживание выключено».
+    pub disabled: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -237,21 +249,45 @@ pub struct DnsRelayCounters {
 // ---------------------------------------------------------------------------
 
 /// The dns-hijack relay machine (срез 12-10-ii): UDP-даттограммы +
-/// TCP-фрейминг поверх шва [`RelayResolver`]; состояние — только
-/// счётчики (машина НЕ держит сокетов — слушатель/живая привязка
-/// стадия 4).
+/// TCP-фрейминг поверх шва [`RelayResolver`]; состояние — счётчики +
+/// SERVICE-гейт `dns.enable` (AUD-T2-04) (машина НЕ держит сокетов —
+/// слушатель/живая привязка стадия 4).
 #[derive(Clone, Debug)]
 pub struct DnsRelay<R: RelayResolver> {
     resolver: R,
+    /// The `dns.enable` SERVICE gate (AUD-T2-04): шов/классификация
+    /// живы БЕЗУСЛОВНО (`ShouldHijackDns` — `sing_tun/dns.go:21-28`
+    /// гейт не читает), но при `false` эталон обнуляет
+    /// `DefaultService` (`executor.go:238-246`) → `ServeMsg`
+    /// отказывает (`service.go:16-21`) → реле эхоит `ServerFailure`
+    /// (`relay.go:94-98`). [`Self::new_disabled`] — это состояние.
+    enabled: bool,
     counters: DnsRelayCounters,
 }
 
 impl<R: RelayResolver> DnsRelay<R> {
-    /// A fresh machine over the injected resolver seam (D-54).
+    /// A fresh machine over the injected resolver seam (D-54),
+    /// `dns.enable: true` (обслуживание включено).
     #[must_use]
     pub fn new(resolver: R) -> Self {
         Self {
             resolver,
+            enabled: true,
+            counters: DnsRelayCounters::default(),
+        }
+    }
+
+    /// A fresh machine with the SERVICE gate OFF (AUD-T2-04 — паритет
+    /// `executor.go:238-246` + `service.go:16-21` + `relay.go:94-98`):
+    /// шов жив (классификация hijack — [`super::DnsRelay`] ставится
+    /// безусловно), НО резолвер НЕ консумируется — разобранный запрос
+    /// получает честный `ServerFailure`-эхо (счётчик `disabled`);
+    /// неразобранное — честный дроп (паритет: декод-провал).
+    #[must_use]
+    pub fn new_disabled(resolver: R) -> Self {
+        Self {
+            resolver,
+            enabled: false,
             counters: DnsRelayCounters::default(),
         }
     }
@@ -276,6 +312,9 @@ impl<R: RelayResolver> DnsRelay<R> {
     /// 12-15 — recovery-ребинд: честная атрибуция НЕПРЕРЫВНА —
     /// счётчики не в retention-списке 11-5, но обнулять их на каждом
     /// сетевом событии — операционная регрессия отчётности драйвера).
+    /// The SERVICE gate (AUD-T2-04) НЕ сбрасывается: ребинд пересобирает
+    /// носитель над тем же документом сессии — `dns.enable` от события
+    /// НЕ меняется.
     pub fn replace_resolver(&mut self, next: R) {
         self.resolver = next;
     }
@@ -298,6 +337,17 @@ impl<R: RelayResolver> DnsRelay<R> {
                 return None;
             }
         };
+        // AUD-T2-04 (паритет `executor.go:238-246` → `service.go:16-21`
+        // → `relay.go:94-98`): сервис ВЫКЛЮЧЕН — резолвер НЕ
+        // консумируется вовсе; разобранный запрос получает честный
+        // `ServerFailure`-эхо (классификация/шов живы — гейт
+        // обслуживания, НЕ установки). Проверка ДО подмножества
+        // qtype: при выключенном сервисе эталон отказывает на LЮБОМ
+        // типе (ServeMsg — единая точка отказа).
+        if !self.enabled {
+            self.counters.disabled += 1;
+            return self.server_failure(bytes);
+        }
         // Подмножество реле (задокументированная граница): A/AAAA/
         // CNAME/HTTPS — покрытие RecordData; DS/DNSKEY off-path,
         // прочие типы (PTR — стадия 4) — ServerFailure.
@@ -464,6 +514,69 @@ mod tests {
         assert_eq!(parsed.rcode, 2, "ServerFailure");
         assert_eq!(parsed.id, 0xABCD);
         assert_eq!(relay.counters().failed, 1);
+    }
+
+    #[test]
+    fn disabled_machine_echoes_server_failure_without_consuming() {
+        // AUD-T2-04 паритет (executor.go:238-246 → service.go:16-21
+        // → relay.go:94-98): `dns.enable: false` — резолвер НЕ
+        // консумируется («example.com» включённая машина разрешила бы
+        // УСПЕШНО); разобранный запрос → честный ServerFailure-эхо +
+        // счётчик `disabled`. Ребинд (replace_resolver) гейт НЕ
+        // сбрасывает.
+        let mut relay = DnsRelay::new_disabled(FakeResolver);
+        let response = relay
+            .accept_datagram(&query("example.com", 1))
+            .expect("failure rides");
+        let parsed = aeris_dns::parse_response(&response).expect("parse");
+        assert_eq!(parsed.rcode, 2, "the service is off — SERVFAIL");
+        assert_eq!(parsed.id, 0xABCD, "the transaction id echoes");
+        assert!(parsed.answers.is_empty(), "the resolver never ran");
+        assert_eq!(relay.counters().disabled, 1);
+        assert_eq!(relay.counters().relayed, 0);
+        assert_eq!(relay.counters().failed, 0, "не провал резолва — гейт");
+        // Ребинд носителя: гейт обслуживания НЕ сбрасывается.
+        relay.replace_resolver(FakeResolver);
+        assert!(relay.accept_datagram(&query("example.com", 1)).is_some());
+        assert_eq!(relay.counters().disabled, 2, "the gate survived rebind");
+    }
+
+    #[test]
+    fn disabled_machine_keeps_the_honest_drops() {
+        // Гейт обслуживания НЕ отменяет честные дропы грамматики:
+        // неразобранное/сверхлимита — по-прежнему дроп со своими
+        // счётчиками (паритет: декод-провал — эхоить нечего).
+        let mut relay = DnsRelay::new_disabled(FakeResolver);
+        assert!(relay.accept_datagram(&[0x00; 8]).is_none());
+        let mut big = query("example.com", 1);
+        big.resize(SAFE_DNS_PACKET_SIZE + 1, 0);
+        assert!(relay.accept_datagram(&big).is_none());
+        assert_eq!(relay.counters().unparseable, 1);
+        assert_eq!(relay.counters().oversized, 1);
+        assert_eq!(relay.counters().disabled, 0, "не принят — не эхоен");
+    }
+
+    #[test]
+    fn disabled_tcp_path_echoes_server_failure() {
+        // TCP-путь (делегат accept_datagram) под гейтом: framed
+        // SERVFAIL-ответ, соединение НЕ рвётся (паритет: одно
+        // сообщение-провал не закрывает RelayDnsConn).
+        let mut relay = DnsRelay::new_disabled(FakeResolver);
+        let q = query("example.com", 1);
+        let mut input = Vec::new();
+        input.extend_from_slice(&(q.len() as u16).to_be_bytes());
+        input.extend_from_slice(&q);
+        let mut reader = Cursor::new(input);
+        let mut writer = Vec::new();
+        relay
+            .serve_tcp(&mut reader, &mut writer)
+            .expect("clean eof");
+        let out = writer;
+        assert_eq!(out.len(), 2 + q.len(), "one framed SERVFAIL echo");
+        let len = u16::from_be_bytes([out[0], out[1]]) as usize;
+        let parsed = aeris_dns::parse_response(&out[2..2 + len]).expect("parse");
+        assert_eq!(parsed.rcode, 2);
+        assert_eq!(relay.counters().disabled, 1);
     }
 
     #[test]

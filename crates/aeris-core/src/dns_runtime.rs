@@ -776,11 +776,27 @@ pub struct DnsRelaySlot {
 impl DnsRelaySlot {
     /// A fresh slot over the built adapter (фабрика
     /// [`build_relay_resolver`] — тот же конвейер, что
-    /// [`build_resolver`]).
+    /// [`build_resolver`]), `dns.enable: true` (обслуживание
+    /// включено).
     #[must_use]
     pub fn new(adapter: PolicyRelayResolver) -> Self {
+        Self::new_with_service(adapter, true)
+    }
+
+    /// A fresh slot с SERVICE-гейтом `dns.enable` (AUD-T2-04 —
+    /// паритет `executor.go:238-246` + `service.go:16-21` +
+    /// `relay.go:94-98`): `enabled: false` — шов/классификация
+    /// живы (реле ставится безусловно), но резолвер НЕ
+    /// консумируется — разобранные запросы получают честный
+    /// `ServerFailure`-эхо (делегат [`DnsRelay::new_disabled`]).
+    #[must_use]
+    pub fn new_with_service(adapter: PolicyRelayResolver, enabled: bool) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(DnsRelay::new(adapter))),
+            inner: Arc::new(Mutex::new(if enabled {
+                DnsRelay::new(adapter)
+            } else {
+                DnsRelay::new_disabled(adapter)
+            })),
         }
     }
 

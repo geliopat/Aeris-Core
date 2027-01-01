@@ -254,15 +254,19 @@ pub mod dns_config;
 // normalization + match; no dial, counters ride the pipeline), the
 // separate cleaning surfaces (cache vs fake-ip table) and the one
 // production composition binding (document → mapper → factory →
-// handle + report; the enable gate reports, the listener boundary and
-// the CLI ride этап 12). Platform-neutral pure data surfaces (the
+// handle + report; the enable gate reports AND gates the relay
+// SERVICE — AUD-T2-04, the listener boundary and the CLI ride
+// этап 12). Platform-neutral pure data surfaces (the
 // dns_config precedent; the D-54 injections).
 pub mod dns_pipeline;
 // 12-10-ii (стадия 3): the dns-hijack relay machine — байтовый
 // реле-конвейер (паритет mihomo relayDnsPacket/RelayDnsConn:
 // decode→резолв-шов→encode; ServerFailure-паритет; UDP-лимит 2048;
-// TCP длина-префикс). `dns.enable` — НЕ гейт TUN-реле
-// (референс-факт 3). Живая привязка к TUN-пути + prod-адаптер
+// TCP длина-префикс). `dns.enable` — НЕ гейт установки TUN-реле
+// (классификация безусловна), но гейт ОБСЛУЖИВАНИЯ: выключен →
+// честный SERVFAIL-эхо без консумации резолвера (AUD-T2-04;
+// паритет executor.go:238-246 → service.go:16-21 → relay.go:94-98).
+// Живая привязка к TUN-пути + prod-адаптер
 // резолвера + таймауты-на-сокете — стадия 4 (границы в модуле).
 pub mod dns_relay;
 // 11-2b: the resolver factory + the production DnsModule handle — the
