@@ -59,6 +59,13 @@ pub struct V2Stream<S> {
     /// `readHeader` + `readHeaderOffset`).
     read_header: [u8; TLS_HEADER_SIZE],
     read_header_offset: usize,
+    /// AUD-T3A-03: длина payload СОБРАННОЙ записи между poll-
+    /// вызовами. Если чтение тела вернуло `Pending`, заголовок уже
+    /// собран и сброшен — следующий poll обязан продолжить ЧТЕНИЕ
+    /// ТЕЛА (иначе тело будет истолковано как новый заголовок →
+    /// `InvalidData`). `0` — записи не собрано (собирается заголовок)
+    /// либо тело полностью прочитано.
+    record_length: usize,
     /// Scratch для ограниченного чтения (запись меньше буфера
     /// вызывающего: паритет `p = p[:readRemaining]`-слайса).
     read_scratch: Vec<u8>,
@@ -79,6 +86,7 @@ impl<S> V2Stream<S> {
             read_remaining: 0,
             read_header: [0; TLS_HEADER_SIZE],
             read_header_offset: 0,
+            record_length: 0,
             read_scratch: Vec::new(),
             out_buf: Vec::new(),
             out_pos: 0,
@@ -249,6 +257,12 @@ impl<S: AsyncRead + Unpin> AsyncRead for V2Stream<S> {
             return match this.fill_from_inner(cx, buf, take) {
                 Poll::Ready(Ok(n)) => {
                     this.read_remaining -= n;
+                    if this.read_remaining == 0 {
+                        // AUD-T3A-03: остаток дочитан — запись
+                        // завершена (иначе следующий poll пропустил бы
+                        // заголовок следующей записи).
+                        this.record_length = 0;
+                    }
                     Poll::Ready(Ok(()))
                 }
                 Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
@@ -257,55 +271,76 @@ impl<S: AsyncRead + Unpin> AsyncRead for V2Stream<S> {
         }
         // 2. Заголовок записи (паритет io.ReadFull(header): частичный
         //    заголовок сохраняется между poll-вызовами).
-        loop {
-            while this.read_header_offset < TLS_HEADER_SIZE {
-                let n = {
-                    let mut tmp = ReadBuf::new(&mut this.read_header[this.read_header_offset..]);
-                    match Pin::new(&mut this.inner).poll_read(cx, &mut tmp) {
-                        Poll::Ready(Ok(())) => tmp.filled().len(),
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Pending => return Poll::Pending,
+        // AUD-T3A-03: `record_length > 0` — заголовок УЖЕ собран,
+        // предыдущий poll завис на чтении тела (`Pending`): входим
+        // прямо в чтение тела, НЕ пересобирая заголовок из байт
+        // payload (иначе тело истолковывается как новый заголовок →
+        // ложный `InvalidData`).
+        if this.record_length == 0 {
+            'assemble: loop {
+                while this.read_header_offset < TLS_HEADER_SIZE {
+                    let n = {
+                        let mut tmp =
+                            ReadBuf::new(&mut this.read_header[this.read_header_offset..]);
+                        match Pin::new(&mut this.inner).poll_read(cx, &mut tmp) {
+                            Poll::Ready(Ok(())) => tmp.filled().len(),
+                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                            Poll::Pending => return Poll::Pending,
+                        }
+                    };
+                    if n == 0 {
+                        // EOF: частичный заголовок → UnexpectedEof
+                        // (паритет io.ReadFull); пустое накопление →
+                        // чистый EOF-сигнал (токio-маппинг io.EOF).
+                        return Poll::Ready(if this.read_header_offset == 0 {
+                            Ok(())
+                        } else {
+                            Err(unexpected_eof())
+                        });
                     }
-                };
-                if n == 0 {
-                    // EOF: частичный заголовок → UnexpectedEof
-                    // (паритет io.ReadFull); пустое накопление →
-                    // чистый EOF-сигнал (токio-маппинг io.EOF).
-                    return Poll::Ready(if this.read_header_offset == 0 {
-                        Ok(())
-                    } else {
-                        Err(unexpected_eof())
-                    });
+                    this.read_header_offset += n;
                 }
-                this.read_header_offset += n;
-            }
-            // Заголовок собран: проверка типа (паритет).
-            if this.read_header[0] != RECORD_APP_DATA {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "shadow-tls: unexpected TLS record type: {}",
-                        this.read_header[0]
-                    ),
-                )));
-            }
-            let length = u16::from_be_bytes([this.read_header[3], this.read_header[4]]) as usize;
-            this.read_header_offset = 0;
-            if length == 0 {
-                // Zero-длина запись — пропуск (модуль-док).
-                continue;
-            }
-            // 3. Payload: ОДИН Read, ограниченный длиной записи
-            //    (паритет readLength = min(len(p), length)).
-            let take = buf.remaining().min(length);
-            return match this.fill_from_inner(cx, buf, take) {
-                Poll::Ready(Ok(n)) => {
-                    this.read_remaining = length - n;
-                    Poll::Ready(Ok(()))
+                // Заголовок собран: проверка типа (паритет).
+                if this.read_header[0] != RECORD_APP_DATA {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "shadow-tls: unexpected TLS record type: {}",
+                            this.read_header[0]
+                        ),
+                    )));
                 }
-                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-                Poll::Pending => Poll::Pending,
-            };
+                let length =
+                    u16::from_be_bytes([this.read_header[3], this.read_header[4]]) as usize;
+                this.read_header_offset = 0;
+                if length == 0 {
+                    // Zero-длина запись — пропуск (модуль-док).
+                    continue 'assemble;
+                }
+                this.record_length = length;
+                break 'assemble;
+            }
+        }
+        // 3. Payload: ОДИН Read, ограниченный длиной записи
+        //    (паритет readLength = min(len(p), length)).
+        // AUD-T3A-03: счётчик `record_length` — между poll-вызовами
+        // (запись ещё не дочитана); `Pending` сохраняет его —
+        // следующий poll продолжает тело. К этой ветке
+        // `read_remaining == 0` (иначе сработала ветка остатка выше).
+        let length = this.record_length;
+        let take = buf.remaining().min(length);
+        match this.fill_from_inner(cx, buf, take) {
+            Poll::Ready(Ok(n)) => {
+                this.read_remaining = length - n;
+                if this.read_remaining == 0 {
+                    // Запись дочитана — следующий вызов собирает
+                    // новый заголовок.
+                    this.record_length = 0;
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
         }
     }
 }
@@ -486,6 +521,151 @@ mod tests {
         stream.read_exact(&mut rest).await.expect("read 2");
         assert!(rest[..70].iter().all(|&b| b == 0x11));
         assert_eq!(&rest[70..], b"short!");
+    }
+
+    /// AUD-T3A-03 регрессия: мок, который после полного заголовка
+    /// возвращает `Pending` на ПЕРВОМ чтении тела (честный wake —
+    /// задача переспрашивается), затем отдаёт байты тела.
+    struct PendingBodyMock {
+        wire: Vec<u8>,
+        pos: usize,
+        /// Заголовок уже отдан полностью.
+        header_sent: bool,
+        /// `Pending` на теле уже отдан.
+        body_pending: bool,
+    }
+
+    impl PendingBodyMock {
+        fn new(wire: Vec<u8>) -> Self {
+            Self {
+                wire,
+                pos: 0,
+                header_sent: false,
+                body_pending: false,
+            }
+        }
+    }
+
+    impl AsyncRead for PendingBodyMock {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            if !this.header_sent {
+                // Заголовок: отдаём до TLS_HEADER_SIZE байт.
+                let avail = (this.wire.len() - this.pos).min(TLS_HEADER_SIZE);
+                let take = buf.remaining().min(avail);
+                buf.put_slice(&this.wire[this.pos..this.pos + take]);
+                this.pos += take;
+                if this.pos >= TLS_HEADER_SIZE {
+                    this.header_sent = true;
+                }
+                return Poll::Ready(Ok(()));
+            }
+            // Тело: первый вызов → Pending (с честным wake),
+            // следующий — данные.
+            if !this.body_pending {
+                this.body_pending = true;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            let take = buf.remaining().min(this.wire.len() - this.pos);
+            buf.put_slice(&this.wire[this.pos..this.pos + take]);
+            this.pos += take;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// AUD-T3A-03: корректный заголовок (длина 5), чтение тела
+    /// возвращает `Pending` — следующий poll обязан продолжить
+    /// чтение ТЕЛА. ДО фикса заголовок уже сброшен (`offset=0`), а
+    /// счётчик записи не сохранялся: тело `ABCDE` трактовалось как
+    /// новый заголовок → ложный `InvalidData` (запись #16 в
+    /// офлайн-модели аудита).
+    #[tokio::test]
+    async fn pending_body_read_continues_the_body_not_a_new_header() {
+        let mut wire = header(5).to_vec();
+        wire.extend_from_slice(b"ABCDE");
+        let mut stream = V2Stream::new(PendingBodyMock::new(wire), PREFIX);
+        let mut buf = [0u8; 16];
+        let n = stream
+            .read(&mut buf)
+            .await
+            .expect("тело продолжается после Pending");
+        assert_eq!(n, 5, "длина записи = 5");
+        assert_eq!(&buf[..n], b"ABCDE", "байты ТЕЛА, не заголовка");
+    }
+
+    /// AUD-T3A-03 (дополнение): `Pending` на теле + последующие
+    /// записи — состояние записи переживает `Pending` и НЕ
+    /// блокирует следующий заголовок (запись дочитана → заголовок
+    /// #2 читается корректно).
+    #[tokio::test]
+    async fn pending_body_does_not_stick_across_records() {
+        // Мок: тело записи #1 — с Pending; затем полная запись #2
+        // (заголовок+тело) без задержек.
+        struct TwoRecordsMock {
+            wire: Vec<u8>,
+            pos: usize,
+            stage: u8, // 0: заголовок #1, 1: тело #1 (Pending), 2+: данные
+        }
+        impl AsyncRead for TwoRecordsMock {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                let this = self.get_mut();
+                match this.stage {
+                    0 => {
+                        let avail = (this.wire.len() - this.pos).min(TLS_HEADER_SIZE);
+                        let take = buf.remaining().min(avail);
+                        buf.put_slice(&this.wire[this.pos..this.pos + take]);
+                        this.pos += take;
+                        if this.pos >= TLS_HEADER_SIZE {
+                            this.stage = 1;
+                        }
+                        Poll::Ready(Ok(()))
+                    }
+                    1 => {
+                        this.stage = 2;
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    }
+                    _ => {
+                        if this.pos >= this.wire.len() {
+                            return Poll::Ready(Ok(())); // EOF
+                        }
+                        let take = buf.remaining().min(this.wire.len() - this.pos);
+                        buf.put_slice(&this.wire[this.pos..this.pos + take]);
+                        this.pos += take;
+                        Poll::Ready(Ok(()))
+                    }
+                }
+            }
+        }
+        let mut wire = header(2).to_vec();
+        wire.extend_from_slice(b"AB");
+        wire.extend_from_slice(&header(3));
+        wire.extend_from_slice(b"CDF");
+        let mut stream = V2Stream::new(
+            TwoRecordsMock {
+                wire,
+                pos: 0,
+                stage: 0,
+            },
+            PREFIX,
+        );
+        // Запись #1: «AB» (переживает Pending).
+        let mut first = [0u8; 8];
+        let n = stream.read(&mut first).await.expect("record 1");
+        assert_eq!(&first[..n], b"AB", "запись #1 — тело после Pending");
+        // Запись #2: «CDF» (новый заголовок читается корректно).
+        let mut second = [0u8; 8];
+        let n = stream.read(&mut second).await.expect("record 2");
+        assert_eq!(&second[..n], b"CDF", "запись #2 — следующий заголовок");
     }
 
     /// Заголовок не application_data → ошибка с паритет-сообщением.
