@@ -12,19 +12,28 @@
 //! and the shutdown order are SHARED — the two paths differ only in
 //! the plane implementations (one loop, one discipline).
 //!
+//! D-71 срез 2 (01.01): the UDP side left the forwarder — the loop
+//! carries the [`UdpTerminator`] as a SEPARATE parameter (единый
+//! путь: EVERY UDP frame — System/Rips/Mixed — rides the rips
+//! transport regardless of the plane; решение владельца 01.01 (a) —
+//! UDP плоскостнезависим, роли лупа [`StackPlane`]/[`TcpCarry`] не
+//! меняются). The loop composition ([`LoopDispatch`]) routes the
+//! inbound frames: TCP/ICMP to the plane, UDP to the terminator.
+//!
 //! # Shape (contract decision 4)
 //!
 //! [`run`] is a BLOCKING function: the production composition puts it
 //! on a dedicated `std::thread` (the domain stays synchronous; the
 //! tokio-task shape is the d4b async bridge's concern). One iteration
-//! runs the phases in order (the sequential borrows resolve the
-//! Forwarder-registry ownership conflict — journal FACT D4-1):
+//! runs the phases in order (the sequential borrows resolve the layer
+//! ownership conflicts — journal FACT D4-1):
 //!
-//! 1. `forwarder.pump_step` — frames in (dispatch to the plane,
-//!    UDP enqueue, dispatch replies written back);
+//! 1. `forwarder.pump_step` — frames in (the dispatch composition
+//!    routes TCP/ICMP to the plane and UDP to the terminator; dispatch
+//!    replies written back);
 //! 2. `pipeline.pump_tcp` — the payload shelf through the bridge;
-//! 3. `pipeline.pump_udp` — the registry drains through the bridge
-//!    (the dequeue refreshes the flow activity);
+//! 3. `pipeline.pump_udp` — the terminator transport drains through
+//!    the bridge (the dequeue refreshes the flow activity);
 //! 4. `forwarder.write_back_replies` — the pipeline replicas out
 //!    (the fragmentation discipline rides the shared writer);
 //! 5. the TICK GRID (every `tick_interval_ms`): `plane_tick`
@@ -32,11 +41,11 @@
 //!    then `plane_sweep` (the idle horizon — keepalive-disabled
 //!    profiles; System: the EOF closures + the idle kernel sessions),
 //!    the pipeline cache eviction with the swept keys,
-//!    `registry.sweep_idle` (the UDP idle horizon) and the
-//!    owed reply flush; the live seams consumption (12-12-i) and
-//!    the recovery phase (12-15 — аддитивный `Option`-шов: поллинг
-//!    источников восстановления + исполнение плана; `None` —
-//!    инертная фаза, д4a-контракт цел);
+//!    `transport.sweep_idle` (the UDP idle horizon — the terminator
+//!    transport) and the owed reply flush; the live seams consumption
+//!    (12-12-i) and the recovery phase (12-15 — аддитивный `Option`-
+//!    шов: поллинг источников восстановления + исполнение плана;
+//!    `None` — инертная фаза, д4a-контракт цел);
 //! 6. empty ring → the injected pause (the device contract leaves
 //!    the wait to the caller) + the cancellation check.
 //!
@@ -50,12 +59,19 @@
 //! construction — divergent clocks would make the idle comparisons
 //! meaningless.
 //!
+//! The UDP side injects its own clock with the terminator (D-71 срез
+//! 2 — the `UdpTerminator` mirror): the production composition injects
+//! the system clock family (both bases share the real-time reference;
+//! the construction gap stays bounded and far below any idle
+//! horizon); the tests inject stepping grids (their assertions ride
+//! the counters, not the grid alignment).
+//!
 //! # Shutdown discipline (contract decision 5)
 //!
 //! Cancellation ([`StopHandle`]) or a device error exits the loop
-//! into the drain path: the registry closes (new work refuses,
-//! drains finish into EOF) → one residual pass each (complete by
-//! construction: `drain_payloads` takes the whole shelf, `pump_udp`
+//! into the drain path: the terminator transport closes (new work
+//! refuses, drains finish into EOF) → one residual pass each (complete
+//! by construction: `drain_payloads` takes the whole shelf, `pump_udp`
 //! loops every flow until Empty/EOF) → the owed frames flush → the
 //! final write-back → the plane shutdown (12-48C: the
 //! plane-internal threads stop + the remaining sessions close —
@@ -82,9 +98,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use aeris_rips::udp_transport::UDP_FLOW_IDLE_HORIZON_NS;
 use aeris_tun::{
     Forwarder, FrameDispatch, TCP_SESSION_IDLE_HORIZON_NS, TcpSessionKey, TcpTerminator,
-    TimeSource, TunDevice, UDP_FLOW_IDLE_HORIZON_NS,
+    TimeSource, TunDevice, UdpTerminator,
 };
 
 use crate::direct_leg::DirectDialer;
@@ -340,12 +357,46 @@ pub struct RuntimeStats {
     pub health_stop: Option<HealthStopDiagnostic>,
 }
 
+/// The loop dispatch composition (D-71 срез 2): the plane carries the
+/// TCP/ICMP dispatch; the UDP side rides the terminator (единый путь —
+/// EVERY UDP frame reaches the rips transport regardless of the
+/// plane; решение владельца 01.01 (a)). The composition lives INSIDE
+/// the iteration scope (the sequential borrows — FACT D4-1): the
+/// plane and the terminator stay independently usable in the phases
+/// that follow the pump.
+struct LoopDispatch<'a, P> {
+    plane: &'a mut P,
+    udp: &'a mut UdpTerminator,
+}
+
+impl<P: FrameDispatch> FrameDispatch for LoopDispatch<'_, P> {
+    fn on_tcp(&mut self, frame: &[u8]) {
+        self.plane.on_tcp(frame);
+    }
+    fn on_icmp(&mut self, frame: &[u8]) {
+        self.plane.on_icmp(frame);
+    }
+    fn on_udp(&mut self, frame: &[u8]) {
+        self.udp.on_udp(frame);
+    }
+    fn drain_replies(&mut self, out: &mut Vec<Vec<u8>>) {
+        self.plane.drain_replies(out);
+        self.udp.drain_replies(out);
+    }
+}
+
 /// The blocking loop (contract decision 4). Returns the final
 /// snapshot after the shutdown discipline.
 ///
-/// The caller keeps every ownership handle (the forwarder/terminator/
-/// pipeline ride as mutable borrows): the device stays inspectable
-/// after the loop (the tests assert the write-back through it).
+/// The caller keeps every ownership handle (the forwarder/plane/
+/// terminator/pipeline ride as mutable borrows): the device stays
+/// inspectable after the loop (the tests assert the write-back
+/// through it).
+///
+/// D-71 срез 2: `udp` — отдельный параметр лупа (единый путь: UDP
+/// плоскостнезависим — весь UDP, включая System, идёт через
+/// rips-транспорт терминатора; роли плоскости [`StackPlane`] не
+/// меняются).
 ///
 /// 12-12-ii: аддитивная генерализация `H: DnsHostLookup` — пайплайн
 /// с хост-фидом (`ResolverHostLookup` живой сессии — шов 11-2c)
@@ -356,9 +407,14 @@ pub struct RuntimeStats {
 /// 12-15: аддитивный `recovery`-шов — фаза тик-грида восстановления
 /// (`None` — инертный NO-OP; прецедент аддитивных фаз health/
 /// consume_runtime_seams: фазы/грид/дисциплина остановки д4a целы).
+// 8 аргументов: аддитивный `udp`-шов D-71 срез 2 (единый путь —
+// UDP-сторона отдельным параметром лупа); прецедент точечных
+// allow-обоснований в кодовой базе (tcp_session/dnssec и др.).
+#[allow(clippy::too_many_arguments)]
 pub fn run<D, X, H, DEV, PAUSE, P>(
     forwarder: &mut Forwarder<DEV>,
     plane: &mut P,
+    udp: &mut UdpTerminator,
     pipeline: &mut Pipeline<D, X, H>,
     pause: &mut PAUSE,
     config: &RuntimeConfig,
@@ -395,16 +451,25 @@ where
         // Phase 1: the pump step (frames in). A device error (closed/
         // inactive) exits to the shutdown discipline — the error
         // itself has no consumer beyond the graceful flag (the loop
-        // is ending; the device RAII closes anyway).
-        let pumped = match forwarder.pump_step(plane, now_ms) {
-            Ok(outcome) => outcome,
-            Err(_) => break,
+        // is ending; the device RAII closes anyway). The dispatch
+        // composition lives inside the iteration scope (the
+        // sequential borrows — FACT D4-1): the plane and the
+        // terminator stay independently usable in the phases below.
+        let pumped = {
+            let mut dispatch = LoopDispatch {
+                plane: &mut *plane,
+                udp: &mut *udp,
+            };
+            match forwarder.pump_step(&mut dispatch, now_ms) {
+                Ok(outcome) => outcome,
+                Err(_) => break,
+            }
         };
         if pumped.is_some() {
             // Phases 2-4: the pipeline bridge + the write-back (the
             // sequential borrows — no aliasing).
             pipeline.pump_tcp(plane, now_ns, &mut replies);
-            pipeline.pump_udp(forwarder.registry_mut(), now_ns, &mut replies);
+            pipeline.pump_udp(udp.transport_mut(), now_ns, &mut replies);
             forwarder.write_back_replies(&mut replies);
         }
         // Phase 5: the tick grid — time passes regardless of ring
@@ -416,12 +481,13 @@ where
             plane.plane_tick(now_ns);
             let swept = plane.plane_sweep(now_ns, config.tcp_idle_horizon_ns);
             pipeline.evict_tcp_sessions(&swept);
-            forwarder
-                .registry_mut()
+            udp.transport_mut()
                 .sweep_idle(now_ns, config.udp_idle_horizon_ns);
             // The owed frames flush (the discipline keeps the buffer
-            // empty across phases — a cheap no-op when empty).
+            // empty across phases — a cheap no-op when empty). Both
+            // dispatch sides ride the flush (D-71 срез 2).
             FrameDispatch::drain_replies(plane, &mut replies);
+            FrameDispatch::drain_replies(udp, &mut replies);
             forwarder.write_back_replies(&mut replies);
             // The live seams consumption (12-12-i — аддитивный вызов,
             // d4a-контракт цел): коалесцирующий drain снимков
@@ -467,19 +533,21 @@ where
     }
 
     // ===== The shutdown discipline (contract decision 5) =====
-    // 1. The registry closes: new work refuses, drains finish into
-    //    EOF (the closeAll discipline).
-    forwarder.registry_mut().close_all();
+    // 1. The transport closes: new work refuses, drains finish into
+    //    EOF (the closeAll discipline — D-71 срез 2: the terminator
+    //    owns the machine).
+    udp.transport_mut().close_all();
     // 2. The residual drain: ONE pass each is complete by
     //    construction — drain_payloads takes the whole shelf, and
     //    pump_udp loops every flow until Empty/EOF. The UDP pass may
     //    observe EOF evictions (the proxy-path cache drains).
     let now_ns = plane.plane_clock().now_ns();
     pipeline.pump_tcp(plane, now_ns, &mut replies);
-    pipeline.pump_udp(forwarder.registry_mut(), now_ns, &mut replies);
+    pipeline.pump_udp(udp.transport_mut(), now_ns, &mut replies);
     // 3. The owed frames flush (the close emissions ride the
-    //    plane buffer).
+    //    plane buffer; both dispatch sides — D-71 срез 2).
     FrameDispatch::drain_replies(plane, &mut replies);
+    FrameDispatch::drain_replies(udp, &mut replies);
     // 4. The final write-back (the fragmentation discipline applies).
     forwarder.write_back_replies(&mut replies);
     // 4b. The plane shutdown (срез 12-48C): the plane-internal
@@ -512,8 +580,8 @@ where
     stats.tcp_dial_errors = pipeline_stats.tcp_dial_errors;
     stats.udp_dial_errors = pipeline_stats.udp_dial_errors;
     stats.idle_swept_tcp = plane.plane_idle_swept();
-    stats.idle_closed_udp = forwarder.registry().stats().idle_closed;
-    stats.idle_removed_udp = forwarder.registry().stats().idle_removed;
+    stats.idle_closed_udp = udp.transport().stats().idle_closed;
+    stats.idle_removed_udp = udp.transport().stats().idle_removed;
     stats
 }
 
@@ -527,6 +595,7 @@ where
 pub fn start<DEV, D, X, H>(
     mut forwarder: Forwarder<DEV>,
     mut terminator: TcpTerminator,
+    mut udp: UdpTerminator,
     mut pipeline: Pipeline<D, X, H>,
     config: RuntimeConfig,
 ) -> (JoinHandle<RuntimeStats>, StopHandle)
@@ -553,6 +622,7 @@ where
             run(
                 &mut forwarder,
                 &mut terminator,
+                &mut udp,
                 &mut pipeline,
                 &mut pause,
                 &config,
@@ -608,10 +678,11 @@ pub fn occupied_adapter_names() -> Result<Vec<String>, aeris_iphlpapi::IphlpapiE
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aeris_rips::udp_transport::{UdpAddr, UdpDatagram};
     use aeris_routing::{ChainRule, GroupKind, GroupSet, GroupSpec, RuleProviderSet, RuleSource};
     use aeris_tun::{
         FakeTunDevice, ForwardPolicy, IssError, IssSource, TcpTerminationProfile, TunWiring,
-        UdpAddr, UdpDatagram,
+        UdpTerminator,
     };
     use std::cell::RefCell;
     use std::collections::{BTreeMap, VecDeque};
@@ -1019,11 +1090,15 @@ mod tests {
     // ===== Fixture bundles =====
 
     /// The runtime fixture: the forwarder over an ACTIVE fake device,
-    /// the terminator over the stepping clock, the pipeline over the
-    /// given chain.
+    /// the TCP terminator over the stepping clock, the UDP terminator
+    /// over its OWN stepping grid (D-71 срез 2 — единый путь: the
+    /// loop carries the terminator as a separate parameter; the two
+    /// grids stay independent — both monotonic, the assertions ride
+    /// the counters), the pipeline over the given chain.
     struct RtFixture {
         forwarder: Forwarder<FakeTunDevice>,
         terminator: TcpTerminator,
+        udp: UdpTerminator,
     }
 
     impl RtFixture {
@@ -1043,9 +1118,14 @@ mod tests {
                 },
                 FixedIss(FRAG_ID_SEED),
             );
+            let udp = UdpTerminator::new(StepClock {
+                value: 0,
+                step: clock_step_ns,
+            });
             Self {
                 forwarder: Forwarder::new(device, ForwardPolicy::default(), minimal_wiring()),
                 terminator,
+                udp,
             }
         }
 
@@ -1088,6 +1168,7 @@ mod tests {
         let stats = run(
             &mut fixture.forwarder,
             &mut fixture.terminator,
+            &mut fixture.udp,
             &mut pipeline,
             &mut pause,
             &config,
@@ -1132,6 +1213,7 @@ mod tests {
         let stats = run(
             &mut fixture.forwarder,
             &mut fixture.terminator,
+            &mut fixture.udp,
             &mut pipeline,
             &mut pause,
             &RuntimeConfig::default(),
@@ -1177,6 +1259,7 @@ mod tests {
         let stats = run(
             &mut fixture.forwarder,
             &mut fixture.terminator,
+            &mut fixture.udp,
             &mut pipeline,
             &mut pause,
             &RuntimeConfig::default(),
@@ -1188,9 +1271,9 @@ mod tests {
         assert_eq!(stats.frames_read, 0);
         assert!(stats.graceful);
         assert!(fixture.device().tx_log().is_empty());
-        // The shutdown discipline still ran: the registry closed and
+        // The shutdown discipline still ran: the transport closed and
         // the device closed.
-        assert!(fixture.forwarder.registry().is_closed());
+        assert!(fixture.udp.transport().is_closed());
         assert!(!fixture.device().session_active());
         assert_eq!(pause.pauses, 0);
     }
@@ -1212,6 +1295,10 @@ mod tests {
             },
             FixedIss(FRAG_ID_SEED),
         );
+        let mut udp = UdpTerminator::new(StepClock {
+            value: 0,
+            step: 1_000_000,
+        });
         let mut pipeline = pipeline_with(empty_chain(), ScriptDialer::default());
         let stop = StopHandle::new();
         let mut pause = PauseGate {
@@ -1222,6 +1309,7 @@ mod tests {
         let stats = run(
             &mut forwarder,
             &mut terminator,
+            &mut udp,
             &mut pipeline,
             &mut pause,
             &RuntimeConfig::default(),
@@ -1230,8 +1318,8 @@ mod tests {
         );
         assert_eq!(stats.iterations, 1);
         assert!(!stats.graceful, "the error-driven exit");
-        // The shutdown closed the registry and the device.
-        assert!(forwarder.registry().is_closed());
+        // The shutdown closed the transport and the device.
+        assert!(udp.transport().is_closed());
         assert!(!forwarder.device().session_active());
     }
 
@@ -1241,7 +1329,7 @@ mod tests {
         // fires immediately, the shutdown drain forwards it through
         // the scripted proxy path and writes the response back.
         let mut fixture = RtFixture::new(1_000_000, false);
-        fixture.forwarder.registry_mut().enqueue(
+        fixture.udp.transport_mut().enqueue(
             UdpDatagram {
                 src: UdpAddr::V4(LOCAL),
                 src_port: 4000,
@@ -1263,6 +1351,7 @@ mod tests {
         let stats = run(
             &mut fixture.forwarder,
             &mut fixture.terminator,
+            &mut fixture.udp,
             &mut pipeline,
             &mut pause,
             &RuntimeConfig::default(),
@@ -1311,6 +1400,7 @@ mod tests {
         let stats = run(
             &mut fixture.forwarder,
             &mut fixture.terminator,
+            &mut fixture.udp,
             &mut pipeline,
             &mut pause,
             &config,
@@ -1349,6 +1439,7 @@ mod tests {
         let stats = run(
             &mut fixture.forwarder,
             &mut fixture.terminator,
+            &mut fixture.udp,
             &mut pipeline,
             &mut pause,
             &config,
@@ -1358,7 +1449,7 @@ mod tests {
         assert_eq!(stats.udp_datagrams_routed, 1);
         assert_eq!(stats.idle_closed_udp, 1);
         assert_eq!(stats.idle_removed_udp, 1);
-        assert_eq!(fixture.forwarder.registry().flow_count(), 0);
+        assert_eq!(fixture.udp.transport().flow_count(), 0);
         assert!(stats.graceful);
     }
 
@@ -1377,6 +1468,7 @@ mod tests {
         let stats = run(
             &mut fixture.forwarder,
             &mut fixture.terminator,
+            &mut fixture.udp,
             &mut pipeline,
             &mut pause,
             &RuntimeConfig::default(),
@@ -1429,6 +1521,7 @@ mod tests {
         let stats = run(
             &mut fixture.forwarder,
             &mut fixture.terminator,
+            &mut fixture.udp,
             &mut pipeline,
             &mut pause,
             &config,
@@ -1482,6 +1575,7 @@ mod tests {
         let stats = run(
             &mut fixture.forwarder,
             &mut fixture.terminator,
+            &mut fixture.udp,
             &mut pipeline,
             &mut pause,
             &RuntimeConfig::default(),
@@ -1553,6 +1647,7 @@ mod tests {
         let stats = run(
             &mut fixture.forwarder,
             &mut fixture.terminator,
+            &mut fixture.udp,
             &mut pipeline,
             &mut pause,
             &config,
@@ -1604,6 +1699,7 @@ mod tests {
         let stats = run(
             &mut fixture.forwarder,
             &mut fixture.terminator,
+            &mut fixture.udp,
             &mut pipeline,
             &mut pause,
             &config,
@@ -1680,6 +1776,7 @@ mod tests {
         let stats = run(
             &mut fixture.forwarder,
             &mut fixture.terminator,
+            &mut fixture.udp,
             &mut pipeline,
             &mut pause,
             &config,
@@ -1723,6 +1820,7 @@ mod tests {
         let stats = run(
             &mut fixture.forwarder,
             &mut fixture.terminator,
+            &mut fixture.udp,
             &mut pipeline,
             &mut pause,
             &config,
@@ -1754,7 +1852,14 @@ mod tests {
             FixedIss(FRAG_ID_SEED),
         );
         let pipeline = pipeline_with(empty_chain(), ScriptDialer::default());
-        let (handle, stop) = start(forwarder, terminator, pipeline, RuntimeConfig::default());
+        let udp = UdpTerminator::new(SystemClock::new());
+        let (handle, stop) = start(
+            forwarder,
+            terminator,
+            udp,
+            pipeline,
+            RuntimeConfig::default(),
+        );
         // The stop handle stays usable after the join (the clone
         // shares the state — no assertion needed beyond the shape).
         assert!(!stop.is_stopped());

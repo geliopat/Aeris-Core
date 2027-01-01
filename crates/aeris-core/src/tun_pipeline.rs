@@ -110,11 +110,13 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use aeris_rips::udp_transport::{
+    DequeueOutcome, UdpAddr, UdpDatagram, UdpFlowKey, UdpFlowRegistry,
+};
 use aeris_routing::{GroupSet, MemberHealthTable, Metadata, Network, RuleChain, SelectionContext};
 use aeris_tun::{
-    DequeueOutcome, FrameDispatch, Ipv4Cidr, Ipv6Cidr, TcpAddr, TcpSessionKey, TcpTerminator,
-    UdpAddr, UdpDatagram, UdpFlowKey, UdpFlowRegistry, build_udp_reply_frame, cidr_contains_v4,
-    cidr_contains_v6,
+    FrameDispatch, Ipv4Cidr, Ipv6Cidr, TcpAddr, TcpSessionKey, TcpTerminator,
+    build_udp_reply_frame, cidr_contains_v4, cidr_contains_v6,
 };
 
 use crate::direct_leg::{DirectDialer, DirectTcpSession, DirectUdpSession};
@@ -2513,10 +2515,11 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aeris_rips::udp_transport::EnqueueOutcome;
     use aeris_routing::{
         ChainRule, GroupKind, GroupSet, GroupSpec, LoadBalanceStrategy, RuleProviderSet, RuleSource,
     };
-    use aeris_tun::{EnqueueOutcome, IssError, IssSource, TcpTerminationProfile, TimeSource};
+    use aeris_tun::{IssError, IssSource, TcpTerminationProfile, TimeSource};
     use std::cell::RefCell;
     use std::collections::{BTreeMap, VecDeque};
     use std::rc::Rc;

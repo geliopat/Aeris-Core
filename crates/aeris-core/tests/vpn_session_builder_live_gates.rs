@@ -627,7 +627,8 @@ fn full_assembled_path_on_real_host() {
     use aeris_core::vpn_session_builder::resolve_vpn_host_probes;
     use aeris_tun::{
         DEFAULT_RING_CAPACITY, DeviceStartRequest, ForwardPolicy, Forwarder, IphlpapiInterfaceOps,
-        RandomIss, TcpTerminationProfile, TcpTerminator, WfpRuntimeSession, WintunTunDevice,
+        RandomIss, TcpTerminationProfile, TcpTerminator, UdpTerminator, WfpRuntimeSession,
+        WintunTunDevice,
     };
 
     let Some(library) = live_gates() else { return };
@@ -705,6 +706,9 @@ fn full_assembled_path_on_real_host() {
         SystemClock::new(),
         RandomIss,
     );
+    // D-71 срез 2: единый путь — UDP-сторона отдельным параметром
+    // лупа (терминатор поверх rips-транспорта).
+    let mut udp = UdpTerminator::new(SystemClock::new());
     let stop = StopHandle::new();
     let mut pause = BoundedPause {
         remaining: 3,
@@ -725,6 +729,7 @@ fn full_assembled_path_on_real_host() {
             let stats = run(
                 &mut forwarder,
                 &mut terminator,
+                &mut udp,
                 &mut pipeline,
                 &mut pause,
                 &config,

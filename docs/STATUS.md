@@ -7133,3 +7133,76 @@ S1…S6`), ревью оркестратора, матрица
 - **Scope (честно):** диспатч-шов `on_udp` + `UdpTerminator` +
   миграция плоскостей — срезы 2/3; модуль пока консумируется
   существующим путём через shim (поведение рантайма не изменилось).
+
+## 01.01.2027 — п.1(б) срез 2: UDP-диспатч + `UdpTerminator` — единый путь через rips-транспорт (D-71)
+
+- **Основание:** план п.1(б) (решения владельца 01.01; D-71): срез 2 —
+  диспатч-шов + терминатор + композиция лупа. **ПЕРЕКРОЙ контракта
+  D-71 п.5** (решение владельца 01.01 (a) + оркестратор): UDP
+  плоскостнезависим — «единый путь» в чистом виде (D-71 п.4
+  «плоскостных ролей нет»): UDP-сторона — ОТДЕЛЬНЫЙ параметр лупа
+  (`UdpTerminator`), а не роль внутри `PlaneChoice`; роли лупа
+  `StackPlane`/`TcpCarry` не тронуты; контракт п.1-7 (семантика/капы/
+  жизненный цикл/чексуммы/диспатч/маршрутизация/терминатор) не
+  изменился.
+- **Реализовано:**
+  - `aeris-tun/src/udp_terminator.rs` (новый): `UdpTerminator` —
+    зеркало `TcpTerminator` (owns rips-транспорт + инъекционные
+    часы + replies-буфер); `FrameDispatch::on_udp` — аддитивный шов
+    (default-пустышка — прецедент `drain_replies`); сырой кадр
+    пересекает границу, терминатор ре-парсит (прецедент
+    `parse_tcp_frame`: v4/v6/4in6-embedded, fail-closed —
+    дисциплина грамматики форвардера; extension-цепочки границу не
+    пересекают — форвардер перестраивает synthetic-кадры); часы —
+    инъекцией (D-54): прод-композиция — системное семейство (обе
+    базы — реальная база времени, зазор ≪ idle-горизонта), тесты —
+    независимые сетки `StepClock` (ассерты по счётчикам); MTU — НЕ
+    забота терминатора (фрагментация — форвардер/write-back; «1420» —
+    якорь WG-профиля, не хардкодить); 7 тестов шва (v4/v6/4in6-
+    идентичность, 8 форм отказов грамматики, штампы часов,
+    инертность TCP/ICMP-ролей, алиас транспорта).
+  - `forwarder.rs`: поле `registry` + аксессоры `registry()`/
+    `registry_mut()` УДАЛЕНЫ (владение — на dispatch-стороне);
+    `ForwardStats.udp_enqueued`/`udp_dropped` УДАЛЕНЫ (избыточны —
+    реестр считает инлайн: `UdpFlowStats` enqueued/dropped_flow_full/
+    dropped_nic_cap/dropped_closed/idle_closed/idle_removed);
+    `StepOutcome::UdpEnqueued(EnqueueOutcome)` →
+    `StepOutcome::UdpDispatched`; обе UDP-ветки (v4/v6) → метод
+    `dispatch_udp` (грамматика-гейт + loopback-рефлексия остаются в
+    форвардере — контрактный порядок); `dispatch_v6_upper`
+    разгружен от неиспользуемых `header`/`now_ms`.
+  - `udp_flow.rs` (шим среза 1) УДАЛЁН — контрактное положение D-71
+    срез 2 «REMOVES this shim»; консюмеры импортируют
+    `aeris_rips::udp_transport::*` напрямую (aeris-tun: `pub use
+    udp_terminator::UdpTerminator`; `udp_reply`/`wg_leg`/
+    `tun_pipeline`/`pipeline_composition` — rips-путь).
+  - aeris-core: `tun_runtime` — `UdpTerminator` ОТДЕЛЬНЫМ параметром
+    `run()`/`start()`; композиция `LoopDispatch` (TCP/ICMP →
+    плоскость, UDP → терминатор, `drain_replies` → оба); точки дрена
+    (pump_udp / tick-sweep / shutdown / статистика) →
+    `udp.transport_mut()`; доки часов/фаз/shutdown — D-71; точечный
+    `#[allow(clippy::too_many_arguments)]` на `run()` (аддитивный
+    шов; прецеденты кодовой базы). `worker_runtime::
+    drive_live_session` — терминатор создаётся ВНУТРИ (подпись не
+    менялась). `tun_pipeline` — маршрутизация `pump_udp`/
+    `forward_udp` БЕЗ изменений (меняется только вход).
+    `system_stack.rs` — док-фикс дивергенции UDP-механизма.
+    Живые гейты (`tun_session_live_gates`/
+    `vpn_session_builder_live_gates`) — мебель + вызов `run()`
+    (компиляция обязательна; ПРОГОН — только с согласия владельца).
+- **Тесты:** миграция инлайн-UDP-тестов форвардера (полный конус,
+  поздний датаграмм после close, v6-эндпоинты, 4in6-идентичность,
+  грамматика-гейт, аксессоры) + `forwarder_semantics` (полный цикл
+  config→wiring→терминатор→рефлексия с независимым чексумм-ораклом)
+  + рантайм-фикстуры (`RtFixture` + сетки `StepClock`) на единую
+  форму; все ассерты — по счётчикам транспорта (полная конус-
+  семантика не потеряна).
+- **Гейты 6/6:** fmt --check / clippy --workspace --all-targets
+  --locked -D warnings / test --workspace --locked -j 2 (234
+  тестовых прогона «ok», 0 failed, exit 0 — полный прогон завершён) /
+  check_docs / deny (advisories/bans/licenses/sources ok) /
+  MSRV 1.89.0 check --workspace --locked (exit 0).
+- **Scope (честно):** хвост п.1(б) — срез 4 (мутационный корпус для
+  парсинг-границ терминатора, PARITY-док, пин-тест
+  «маршрутизация не изменилась» — кандидат); живой прогон
+  TUN-сессии — не выполнялся (согласие владельца).

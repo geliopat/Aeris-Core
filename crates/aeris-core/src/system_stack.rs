@@ -79,11 +79,12 @@
 //!
 //! - **UDP path**: the reference routes System-stack UDP through
 //!   `handler.NewPacket` + the rewrite-back writer; the Aeris UDP
-//!   path is STACK-AGNOSTIC (the forwarder registry + the pipeline —
-//!   the existing packet path). `System` and `Mixed` therefore build
-//!   the IDENTICAL plane here (the reference `mixed` = the System TCP
-//!   loop + UDP through the session layer — Aeris UDP already rides
-//!   the session layer).
+//!   path is STACK-AGNOSTIC (D-71 срез 2: the runtime loop carries
+//!   the `UdpTerminator` over the rips transport — единый путь,
+//!   every plane's UDP — System/Rips/Mixed — rides the SAME machine).
+//!   `System` and `Mixed` therefore build the IDENTICAL plane here
+//!   (the reference `mixed` = the System TCP loop + UDP through the
+//!   session layer — Aeris UDP already rides the session layer).
 //! - **Accept thread**: the reference blocks on `Accept()` (a
 //!   goroutine per stack); Aeris polls a non-blocking listener
 //!   (`accept_poll_ms`) so the shutdown joins deterministically —

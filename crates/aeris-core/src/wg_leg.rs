@@ -92,10 +92,11 @@ use aeris_connect::wireguard::{WireGuardConnectError, WireGuardNodeSpec, WireGua
 use aeris_rips::engine::{Engine, EngineConfig};
 use aeris_rips::rto::TCP_TICK_NS;
 use aeris_rips::seqnum::Value;
+use aeris_rips::udp_transport::UdpAddr;
 use aeris_rips::{ipv4 as ipv4_grammar, tcp as tcp_grammar, udp as udp_grammar};
 use aeris_tun::{
     IpCidr, Ipv4Cidr, Ipv6Cidr, IssSource, RandomIss, ReplyTarget, TcpAddr, TcpTerminationProfile,
-    TcpWireFamily, UdpAddr, build_udp_reply_frame, encode_reply_frame, parse_tcp_frame,
+    TcpWireFamily, build_udp_reply_frame, encode_reply_frame, parse_tcp_frame,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::{

@@ -117,8 +117,8 @@ mod system_nat;
 mod system_rewrite;
 mod tcp_session;
 mod tcp_wire;
-mod udp_flow;
 mod udp_reply;
+mod udp_terminator;
 #[cfg(windows)]
 mod wfp_bridge;
 #[cfg(windows)]
@@ -186,11 +186,12 @@ pub use tcp_session::{
 pub use tcp_wire::{
     ParsedTcpFrame, ReplyTarget, TcpAddr, TcpWireFamily, encode_reply_frame, parse_tcp_frame,
 };
-pub use udp_flow::{
-    DequeueOutcome, EnqueueOutcome, NIC_DATAGRAM_CAP, UDP_FLOW_IDLE_HORIZON_NS,
-    UDP_FLOW_QUEUE_CAPACITY, UdpAddr, UdpDatagram, UdpFlowKey, UdpFlowRegistry, UdpFlowStats,
-};
 pub use udp_reply::build_udp_reply_frame;
+// D-71 срез 2: UDP-типы транспорта канонически живут в
+// `aeris_rips::udp_transport` (срез 1 перенёс домен; transitional
+// ре-экспорт `udp_flow` удалён — консюмеры импортируют rips-путь
+// напрямую).
+pub use udp_terminator::UdpTerminator;
 #[cfg(windows)]
 pub use wfp_bridge::{filter_spec, plan_specs, sublayer_spec};
 #[cfg(windows)]

@@ -247,8 +247,8 @@ mod tests {
     use super::*;
     use crate::zapret_outbound::ZapretMode;
     use aeris_dns::{BootstrapResolver, DnsCache, Qtype, RawDnsConfig, RecordData};
+    use aeris_rips::udp_transport::{EnqueueOutcome, UdpAddr, UdpDatagram, UdpFlowRegistry};
     use aeris_routing::{ChainRule, GroupKind, GroupSet, GroupSpec, RuleProviderSet, RuleSource};
-    use aeris_tun::{EnqueueOutcome, UdpAddr, UdpDatagram, UdpFlowRegistry};
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::io;

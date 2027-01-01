@@ -1,15 +1,18 @@
 //! Integration semantics of the C.7c forwarder layer — the full
 //! forward cycle exercised through the public API: config → wiring →
-//! forwarder over the test double → dispatch/registry/reflection,
+//! forwarder over the test double → dispatch/terminator/reflection,
 //! with an INDEPENDENT checksum oracle (aeris_rips grammar) verifying
 //! the reflected frame (no driver, no admin rights required; D-54).
+//! D-71 срез 2: the UDP side terminates through the `UdpTerminator`
+//! (единый путь — the rips transport carries every plane's UDP).
 
 use aeris_rips::checksum;
 use aeris_rips::ipv4::Ipv4Header;
 use aeris_rips::udp::{self as udp_grammar, UdpHeader};
+use aeris_rips::udp_transport::{DequeueOutcome, UdpAddr, UdpFlowKey};
 use aeris_tun::{
-    DequeueOutcome, EnqueueOutcome, FakeTunDevice, ForwardPolicy, ForwardStats, Forwarder,
-    FrameDispatch, RawTunConfig, StepOutcome, TunConfig, UdpAddr, UdpFlowKey,
+    FakeTunDevice, ForwardPolicy, ForwardStats, Forwarder, FrameDispatch, RawTunConfig,
+    StepOutcome, TimeSource, TunConfig, UdpTerminator,
 };
 
 const PROTO_TCP: u8 = 6;
@@ -103,6 +106,45 @@ impl FrameDispatch for RecordingDispatch {
     }
 }
 
+/// The stepping clock for the terminator (D-54).
+struct StepClock {
+    value: u64,
+    step: u64,
+}
+
+impl TimeSource for StepClock {
+    fn now_ns(&mut self) -> u64 {
+        let current = self.value;
+        self.value = self.value.saturating_add(self.step);
+        current
+    }
+}
+
+/// The composite dispatch (the loop composition mirror — the
+/// production shape rides aeris-core `tun_runtime`): the UDP side
+/// terminates into the rips machine, the TCP/ICMP frames ride the
+/// recorder.
+struct CompositeDispatch {
+    udp: UdpTerminator,
+    recorder: RecordingDispatch,
+}
+
+impl FrameDispatch for CompositeDispatch {
+    fn on_tcp(&mut self, frame: &[u8]) {
+        self.recorder.on_tcp(frame);
+    }
+    fn on_icmp(&mut self, frame: &[u8]) {
+        self.recorder.on_icmp(frame);
+    }
+    fn on_udp(&mut self, frame: &[u8]) {
+        self.udp.on_udp(frame);
+    }
+    fn drain_replies(&mut self, out: &mut Vec<Vec<u8>>) {
+        self.udp.drain_replies(out);
+        self.recorder.drain_replies(out);
+    }
+}
+
 /// Config-driven wiring snapshot: the exception list comes from the
 /// typed config boundary (family split already applied by `wiring()`).
 fn config_wiring(exclude_v4: &[&str]) -> aeris_tun::TunWiring {
@@ -118,7 +160,7 @@ fn config_wiring(exclude_v4: &[&str]) -> aeris_tun::TunWiring {
     config.wiring()
 }
 
-/// The full forward cycle from config to dispatch/registry/reflection.
+/// The full forward cycle from config to dispatch/terminator/reflection.
 #[test]
 fn full_forward_cycle_from_config() {
     let wiring = config_wiring(&["192.168.0.0/16"]);
@@ -138,17 +180,23 @@ fn full_forward_cycle_from_config() {
     device.push_rx_frame(v4_frame(PROTO_TCP, global_src, [224, 0, 0, 1], b"mcast"));
     device.push_rx_frame(v4_udp_frame(1111, 2222, loop_src, loop_dst, b"loop", false));
     let mut forwarder = Forwarder::new(device, ForwardPolicy::default(), wiring);
-    let mut dispatch = RecordingDispatch::default();
+    let mut dispatch = CompositeDispatch {
+        udp: UdpTerminator::new(StepClock {
+            value: 0,
+            step: 1_000_000,
+        }),
+        recorder: RecordingDispatch::default(),
+    };
 
     // 1. TCP dispatch.
     assert_eq!(
         forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
         StepOutcome::TcpDispatched
     );
-    // 2. UDP into the full-cone registry.
+    // 2. UDP into the full-cone transport.
     assert_eq!(
         forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
-        StepOutcome::UdpEnqueued(EnqueueOutcome::Queued)
+        StepOutcome::UdpDispatched
     );
     // 3. Excluded destination: dropped excluded (no leak through the
     //    tunnel — the wiring exception list is consumed).
@@ -173,21 +221,24 @@ fn full_forward_cycle_from_config() {
     let stats: &ForwardStats = forwarder.stats();
     assert_eq!(stats.frames_read, 5);
     assert_eq!(stats.tcp_dispatched, 1);
-    assert_eq!(stats.udp_enqueued, 1);
     assert_eq!(stats.udp_reflected, 1);
     assert_eq!(stats.dropped_excluded, 1);
     assert_eq!(stats.dropped_filtered, 1);
-    assert_eq!(stats.udp_dropped, 0);
     assert_eq!(stats.reflection_write_drops, 0);
-    assert_eq!(dispatch.tcp.len(), 1);
-    assert!(dispatch.icmp.is_empty());
+    // The UDP queue diagnostics ride the transport (D-71 срез 2).
+    assert_eq!(dispatch.udp.stats().enqueued, 1);
+    assert_eq!(dispatch.udp.stats().dropped_flow_full, 0);
+    assert_eq!(dispatch.udp.stats().dropped_nic_cap, 0);
+    assert_eq!(dispatch.udp.stats().dropped_closed, 0);
+    assert_eq!(dispatch.recorder.tcp.len(), 1);
+    assert!(dispatch.recorder.icmp.is_empty());
 
-    // Registry: the UDP datagram drains under the full-cone key.
+    // Transport: the UDP datagram drains under the full-cone key.
     let key = UdpFlowKey {
         src: UdpAddr::V4(global_src),
         src_port: 5353,
     };
-    match forwarder.registry_mut().dequeue(&key, 0) {
+    match dispatch.udp.transport_mut().dequeue(&key, 0) {
         DequeueOutcome::Datagram(datagram) => {
             assert_eq!(datagram.dst, UdpAddr::V4(global_dst));
             assert_eq!(datagram.dst_port, 53);
@@ -217,7 +268,7 @@ fn full_forward_cycle_from_config() {
     assert_eq!(&reflected[hdr_len + 8..hdr_len + 12], b"loop");
 }
 
-/// Closed-registry discipline through the forwarder: enqueues after
+/// Closed-transport discipline through the forwarder: enqueues after
 /// close_all drop with the closed diagnostic; the pump keeps running.
 #[test]
 fn closed_registry_drops_through_forwarder() {
@@ -233,16 +284,19 @@ fn closed_registry_drops_through_forwarder() {
         false,
     ));
     let mut forwarder = Forwarder::new(device, ForwardPolicy::default(), wiring);
-    forwarder.registry_mut().close_all();
-    let mut dispatch = RecordingDispatch::default();
+    let mut dispatch = CompositeDispatch {
+        udp: UdpTerminator::new(StepClock {
+            value: 0,
+            step: 1_000_000,
+        }),
+        recorder: RecordingDispatch::default(),
+    };
+    dispatch.udp.transport_mut().close_all();
 
     let outcome = forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap();
-    assert_eq!(
-        outcome,
-        StepOutcome::UdpEnqueued(EnqueueOutcome::DroppedFlowClosed)
-    );
-    assert_eq!(forwarder.stats().udp_dropped, 1);
-    assert_eq!(forwarder.stats().udp_enqueued, 0);
+    assert_eq!(outcome, StepOutcome::UdpDispatched);
+    assert_eq!(dispatch.udp.stats().dropped_closed, 1);
+    assert_eq!(dispatch.udp.stats().enqueued, 0);
     // The loop keeps running (the reference loop never stops on drops).
     assert_eq!(forwarder.pump_step(&mut dispatch, 0).unwrap(), None);
 }

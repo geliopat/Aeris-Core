@@ -54,7 +54,7 @@ use aeris_routing::{GroupKind, GroupSet, GroupSpec, RuleChain, RuleProviderSet};
 use aeris_tun::{
     DeviceStartRequest, ForwardPolicy, Forwarder, InterfaceAddress, InterfaceConfigPlan,
     InterfaceRoute, IphlpapiInterfaceOps, KillSwitchMode, TcpTerminationProfile, TcpTerminator,
-    TunDevice, TunWiring, WfpPlan, WfpPlanInput, WfpRuntimeSession, WintunTunDevice,
+    TunDevice, TunWiring, UdpTerminator, WfpPlan, WfpPlanInput, WfpRuntimeSession, WintunTunDevice,
     resolve_tun_if_index,
 };
 use aeris_wintun::WintunLibrary;
@@ -306,12 +306,15 @@ fn full_composition_on_real_host() {
 
     // (3) The loop furniture: the terminator over the production
     // clock, the pipeline over the empty chain, the bounded pause.
+    // D-71 срез 2: the UDP terminator rides the production clock
+    // family too (единый путь — UDP плоскостнезависим).
     let mut terminator = TcpTerminator::new(
         aeris_tun::RandomIss,
         TcpTerminationProfile::default(),
         SystemClock::new(),
         aeris_tun::RandomIss,
     );
+    let mut udp = UdpTerminator::new(SystemClock::new());
     let mut pipeline = aeris_core::tun_pipeline::Pipeline::new(
         empty_chain(),
         GroupSet::compile(&[GroupSpec::new(
@@ -345,6 +348,7 @@ fn full_composition_on_real_host() {
             let stats = run(
                 &mut forwarder,
                 &mut terminator,
+                &mut udp,
                 &mut pipeline,
                 &mut pause,
                 &config,

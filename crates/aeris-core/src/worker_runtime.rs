@@ -42,7 +42,7 @@ use std::time::Duration;
 
 use aeris_tun::{
     ForwardPolicy, Forwarder, FrameDispatch, InterfaceConfigPlan, InterfaceOps, TunDevice,
-    TunWiring, WfpPlan, WfpSessionOps,
+    TunWiring, UdpTerminator, WfpPlan, WfpSessionOps,
 };
 
 use crate::direct_leg::DirectDialer;
@@ -116,6 +116,11 @@ where
     // drops at the function end, AFTER the flush inside the
     // composition).
     let mut forwarder = Forwarder::new(device, ForwardPolicy::default(), wiring);
+    // D-71 срез 2: единый путь — UDP-сторона живёт ОТДЕЛЬНЫМ
+    // параметром лупа (терминатор поверх rips-транспорта; UDP
+    // плоскостнезависим — System/Rips/Mixed одинаково). Часы —
+    // системное семейство (прецедент прод-инъекции фикстур драйвера).
+    let mut udp = UdpTerminator::new(crate::tun_runtime::SystemClock::new());
     // The loop snapshot escapes the closure (присваивание — финальный
     // снимок, не копирование).
     let mut loop_stats = RuntimeStats::default();
@@ -123,6 +128,7 @@ where
         loop_stats = run(
             &mut forwarder,
             plane,
+            &mut udp,
             session.pipeline(),
             pause,
             config,

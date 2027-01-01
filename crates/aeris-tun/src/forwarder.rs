@@ -43,6 +43,14 @@
 //!   the v4 rule set to the extracted v4 address (documented policy);
 //!   loopback reflection reverses the OUTER v6 addresses and reflects
 //!   the embedded v4 through the existing v4 logic (C.7d2).
+//! - D-71 срез 2 (01.01): the UDP side left the forwarder — the flow
+//!   registry ownership migrated to the rips transport via the
+//!   `UdpTerminator` (единый путь: EVERY UDP frame rides the rips
+//!   transport regardless of the plane). The forwarder keeps the
+//!   classification gate (the UDP grammar drops ride its counters),
+//!   the loopback reflection and the dispatch boundary
+//!   ([`FrameDispatch::on_udp`]); the queue outcomes ride the
+//!   transport diagnostics (`UdpFlowStats`).
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -63,7 +71,6 @@ use crate::config::{
 use crate::device::TunDevice;
 use crate::error::TunError;
 use crate::frag_write::{FragmentFamily, fragment_frames};
-use crate::udp_flow::{EnqueueOutcome, UdpAddr, UdpDatagram, UdpFlowRegistry};
 
 /// Minimum forwardable frame length: the IPv4 header minimum (the
 /// reference loop drops anything shorter — journal fact).
@@ -358,8 +365,10 @@ fn build_v6_synthetic(frame: &[u8], next_header: u8, payload: &[u8]) -> Vec<u8> 
 
 /// Handler boundary (contract decision 10, C.7d1 amendment): the TCP
 /// handler landed with C.7d1 (the session registry + terminator in
-/// `tcp_session`); the ICMP handlers join with C.7d2. The UDP path is
-/// complete in C.7c via the flow registry (the handler side dequeues).
+/// `tcp_session`); the ICMP handlers join with C.7d2. The UDP side
+/// landed with D-71 срез 2: the dispatch boundary carries the raw UDP
+/// frames to the `UdpTerminator` (the rips datagram machine — единый
+/// путь: every plane's UDP rides the rips transport).
 pub trait FrameDispatch {
     /// A TCP frame reached the dispatch boundary (raw frame bytes;
     /// the C.7d1 terminator converts and terminates).
@@ -369,6 +378,17 @@ pub trait FrameDispatch {
     /// handling lands with C.7d2).
     fn on_icmp(&mut self, frame: &[u8]);
 
+    /// A UDP frame reached the dispatch boundary (D-71 срез 2: the
+    /// UDP side terminates it into the rips datagram machine — the
+    /// raw frame crosses the boundary, the terminator re-parses it
+    /// (the `parse_tcp_frame` discipline: an extension chain never
+    /// rides the boundary)). The default is empty — a dispatch side
+    /// WITHOUT the UDP role (test doubles) does not override it (the
+    /// `drain_replies` precedent).
+    fn on_udp(&mut self, frame: &[u8]) {
+        let _ = frame;
+    }
+
     /// The replies the dispatch side owes the wire (C.7d1 contract
     /// decision 6): the pump writes them back through the device
     /// after the dispatch (the drop state rides the stats counters).
@@ -377,7 +397,11 @@ pub trait FrameDispatch {
     fn drain_replies(&mut self, _out: &mut Vec<Vec<u8>>) {}
 }
 
-/// Cumulative pump diagnostics (contract decisions 4/9/11).
+/// Cumulative pump diagnostics (contract decisions 4/9/11). The UDP
+/// queue diagnostics (enqueued / dropped per cause / idle lifecycle)
+/// ride the transport side since D-71 срез 2 (`UdpFlowStats` — the
+/// terminator owns the registry); this struct keeps the pump-side
+/// counters (classification, reflection, write-back).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ForwardStats {
     /// Frames read from the device.
@@ -411,10 +435,6 @@ pub struct ForwardStats {
     pub tcp_dispatched: u64,
     /// Frames dispatched to the ICMP handler.
     pub icmp_dispatched: u64,
-    /// UDP datagrams enqueued (registry outcome `Queued`).
-    pub udp_enqueued: u64,
-    /// UDP datagram drops (flow full / NIC cap / closed).
-    pub udp_dropped: u64,
     /// Loopback UDP frames reflected back to the device.
     pub udp_reflected: u64,
     /// Reflection write-back drops (send ring full).
@@ -437,8 +457,11 @@ pub enum StepOutcome {
     TcpDispatched,
     /// ICMP frame dispatched.
     IcmpDispatched,
-    /// UDP datagram entered the registry (outcome carried).
-    UdpEnqueued(EnqueueOutcome),
+    /// UDP frame dispatched to the UDP side (D-71 срез 2): the queue
+    /// outcomes (enqueued / dropped per cause) ride the transport
+    /// diagnostics (`UdpFlowStats`), the step outcome stays at the
+    /// dispatch granularity (the `TcpDispatched` mirror).
+    UdpDispatched,
     /// Loopback UDP frame reflected to the device (the write-back
     /// drop state is visible via the stats counters).
     UdpReflected,
@@ -463,17 +486,16 @@ pub enum StepOutcome {
 
 /// The synchronous forwarder (C.7c): device frames in, dispatch out.
 ///
-/// Ownership: the device, the policy, the wiring snapshot and the UDP
-/// flow registry all live here; the handler side reaches the registry
-/// through [`Forwarder::registry`] / [`Forwarder::registry_mut`]
-/// (drain API) and the device through [`Forwarder::device`] /
-/// [`Forwarder::device_mut`]. The threaded loop lifetime landed with
-/// C.7d4 (aeris-core `tun_runtime`).
+/// Ownership: the device, the policy and the wiring snapshot live
+/// here; the UDP flow registry lives on the DISPATCH side (D-71 срез
+/// 2: the `UdpTerminator` owns the rips transport — единый путь) and
+/// the handler side reaches it through the terminator; the device
+/// through [`Forwarder::device`] / [`Forwarder::device_mut`]. The
+/// threaded loop lifetime landed with C.7d4 (aeris-core `tun_runtime`).
 pub struct Forwarder<D: TunDevice> {
     device: D,
     policy: ForwardPolicy,
     wiring: TunWiring,
-    registry: UdpFlowRegistry,
     /// Fragment reassembly table (C.7d2; the rips defaults — the
     /// injectable configuration lands with d3 if the wiring needs it).
     fragments: Fragmentation,
@@ -494,7 +516,6 @@ impl<D: TunDevice> Forwarder<D> {
             device,
             policy,
             wiring,
-            registry: UdpFlowRegistry::new(),
             fragments: Fragmentation::with_defaults(),
             fragment_ids: 1,
             stats: ForwardStats::default(),
@@ -505,17 +526,6 @@ impl<D: TunDevice> Forwarder<D> {
     #[must_use]
     pub fn stats(&self) -> &ForwardStats {
         &self.stats
-    }
-
-    /// The UDP flow registry (handler-side drain API).
-    #[must_use]
-    pub fn registry(&self) -> &UdpFlowRegistry {
-        &self.registry
-    }
-
-    /// Mutable registry access (drain/close).
-    pub fn registry_mut(&mut self) -> &mut UdpFlowRegistry {
-        &mut self.registry
     }
 
     /// The forwarding policy in effect.
@@ -793,13 +803,9 @@ impl<D: TunDevice> Forwarder<D> {
                 dispatch.on_icmp(frame);
                 StepOutcome::IcmpDispatched
             }
-            udp_grammar::PROTOCOL_NUMBER => self.enqueue_udp(
-                frame,
-                ip_offset + header.header_len(),
-                UdpAddr::V4(header.src_addr()),
-                UdpAddr::V4(dst),
-                now_ms,
-            ),
+            udp_grammar::PROTOCOL_NUMBER => {
+                self.dispatch_udp(frame, ip_offset + header.header_len(), dispatch)
+            }
             _ => {
                 self.stats.dropped_protocol += 1;
                 StepOutcome::DroppedProtocol
@@ -1011,7 +1017,7 @@ impl<D: TunDevice> Forwarder<D> {
                     let upper_offset = iter.parse_offset();
                     if upper_offset == 0 {
                         // Clean frame: dispatch the raw bytes directly.
-                        return self.dispatch_v6_upper(frame, protocol, &header, dispatch, now_ms);
+                        return self.dispatch_v6_upper(frame, protocol, dispatch);
                     }
                     if synthetic {
                         // Bounded unwrap budget (documented): a
@@ -1132,14 +1138,14 @@ impl<D: TunDevice> Forwarder<D> {
 
     /// Dispatch a clean v6 upper layer (C.7d2: the chain walk reached
     /// the terminal at offset 0 — the raw frame carries the protocol
-    /// directly, or the synthetic rebuild made it so).
+    /// directly, or the synthetic rebuild made it so). The addressing
+    /// no longer rides as a parameter (D-71 срез 2: the UDP side
+    /// re-parses the raw frame — the `parse_tcp_frame` discipline).
     fn dispatch_v6_upper(
         &mut self,
         frame: &[u8],
         protocol: u8,
-        header: &Ipv6Header<'_>,
         dispatch: &mut impl FrameDispatch,
-        now_ms: u64,
     ) -> StepOutcome {
         match protocol {
             PROTO_TCP => {
@@ -1156,13 +1162,7 @@ impl<D: TunDevice> Forwarder<D> {
                 // The upper layer rides at the fixed-header end: the
                 // walk consumed the extensions, and a synthetic frame
                 // carries none (C.7d2).
-                self.enqueue_udp(
-                    frame,
-                    ipv6_grammar::FIXED_HEADER_SIZE,
-                    UdpAddr::V6(header.src_addr()),
-                    UdpAddr::V6(header.dst_addr()),
-                    now_ms,
-                )
+                self.dispatch_udp(frame, ipv6_grammar::FIXED_HEADER_SIZE, dispatch)
             }
             _ => {
                 self.stats.dropped_protocol += 1;
@@ -1171,19 +1171,21 @@ impl<D: TunDevice> Forwarder<D> {
         }
     }
 
-    /// Parse the UDP header at `udp_start`, build the datagram and
-    /// enqueue it into the full-cone registry. The address family and
-    /// the endpoints come from the caller (which parsed the frame
-    /// header at the right offset): for 4in6 frames the caller passes
-    /// the EXTRACTED v4 addressing — the embedded v4 identity is the
-    /// effective flow identity (documented policy).
-    fn enqueue_udp(
+    /// The UDP grammar gate + dispatch (D-71 срез 2): the forwarder
+    /// owns the classification-side diagnostics (the broken-header
+    /// drops ride `dropped_invalid`); the datagram machine owns the
+    /// flow state — the raw frame crosses the dispatch boundary and
+    /// the UDP side (the terminator) re-parses it (the
+    /// `parse_tcp_frame` discipline: the extension chain cannot ride
+    /// the boundary — the walk above rebuilds synthetic clean frames
+    /// for exactly this reason). The queue outcomes (enqueued /
+    /// dropped per cause) ride the transport diagnostics
+    /// (`UdpFlowStats`), not the forwarder counters.
+    fn dispatch_udp(
         &mut self,
         frame: &[u8],
         udp_start: usize,
-        src: UdpAddr,
-        dst: UdpAddr,
-        now_ms: u64,
+        dispatch: &mut impl FrameDispatch,
     ) -> StepOutcome {
         let Some(udp_header) = UdpHeader::parse(frame.get(udp_start..).unwrap_or(&[])).ok() else {
             self.stats.dropped_invalid += 1;
@@ -1194,29 +1196,8 @@ impl<D: TunDevice> Forwarder<D> {
             self.stats.dropped_invalid += 1;
             return StepOutcome::DroppedInvalid;
         }
-        let datagram = UdpDatagram {
-            src,
-            src_port: udp_header.source_port(),
-            dst,
-            dst_port: udp_header.destination_port(),
-            payload: frame[udp_start + udp_grammar::MIN_SIZE..udp_start + udp_len].to_vec(),
-        };
-        // The registry activity clock is nanosecond-scale (the idle
-        // sweep horizon); the pump clock is milliseconds (the d1
-        // consumer-API precedent) — the conversion is exact at this
-        // magnitude (saturating: a pathological clock never wraps).
-        let outcome = self
-            .registry
-            .enqueue(datagram, now_ms.saturating_mul(1_000_000));
-        match outcome {
-            EnqueueOutcome::Queued => self.stats.udp_enqueued += 1,
-            EnqueueOutcome::DroppedFlowFull
-            | EnqueueOutcome::DroppedNicCap
-            | EnqueueOutcome::DroppedFlowClosed => {
-                self.stats.udp_dropped += 1;
-            }
-        }
-        StepOutcome::UdpEnqueued(outcome)
+        dispatch.on_udp(frame);
+        StepOutcome::UdpDispatched
     }
 
     /// Reflect a loopback UDP frame back to the device (write-back
@@ -1252,7 +1233,9 @@ impl<D: TunDevice> Forwarder<D> {
 mod tests {
     use super::*;
     use crate::device_test::FakeTunDevice;
-    use crate::udp_flow::UdpFlowKey;
+    use crate::tcp_session::TimeSource;
+    use crate::udp_terminator::UdpTerminator;
+    use aeris_rips::udp_transport::{DequeueOutcome, UdpAddr, UdpFlowKey};
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     // ===== Frame builders (test-local grammars) =====
@@ -1377,6 +1360,52 @@ mod tests {
         }
         fn on_icmp(&mut self, frame: &[u8]) {
             self.icmp.push(frame.to_vec());
+        }
+    }
+
+    /// The stepping clock for the terminator-backed tests (D-54).
+    struct StepClock {
+        value: u64,
+        step: u64,
+    }
+
+    impl TimeSource for StepClock {
+        fn now_ns(&mut self) -> u64 {
+            let current = self.value;
+            self.value = self.value.saturating_add(self.step);
+            current
+        }
+    }
+
+    fn udp_terminator() -> UdpTerminator {
+        UdpTerminator::new(StepClock {
+            value: 0,
+            step: 1_000_000,
+        })
+    }
+
+    /// The composite dispatch (the loop composition mirror — the
+    /// production shape rides aeris-core `tun_runtime`): the UDP side
+    /// terminates into the rips machine, the TCP/ICMP frames ride the
+    /// recorder.
+    struct CompositeDispatch {
+        udp: UdpTerminator,
+        recorder: RecordingDispatch,
+    }
+
+    impl FrameDispatch for CompositeDispatch {
+        fn on_tcp(&mut self, frame: &[u8]) {
+            self.recorder.on_tcp(frame);
+        }
+        fn on_icmp(&mut self, frame: &[u8]) {
+            self.recorder.on_icmp(frame);
+        }
+        fn on_udp(&mut self, frame: &[u8]) {
+            self.udp.on_udp(frame);
+        }
+        fn drain_replies(&mut self, out: &mut Vec<Vec<u8>>) {
+            self.udp.drain_replies(out);
+            self.recorder.drain_replies(out);
         }
     }
 
@@ -1567,22 +1596,19 @@ mod tests {
         device.push_rx_frame(v4_udp_frame(5353, 80, src, dst, b"query", false));
         let mut forwarder =
             Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
-        let mut dispatch = RecordingDispatch::default();
+        let mut dispatch = udp_terminator();
 
         let outcome = forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap();
-        assert!(matches!(
-            outcome,
-            StepOutcome::UdpEnqueued(EnqueueOutcome::Queued)
-        ));
-        assert_eq!(forwarder.stats().udp_enqueued, 1);
-        // The registry holds the datagram under the full-cone key.
+        assert_eq!(outcome, StepOutcome::UdpDispatched);
+        assert_eq!(dispatch.stats().enqueued, 1);
+        // The transport holds the datagram under the full-cone key.
         let key = UdpFlowKey {
             src: UdpAddr::V4(src),
             src_port: 5353,
         };
-        let drained = forwarder.registry_mut().dequeue(&key, 0);
+        let drained = dispatch.transport_mut().dequeue(&key, 0);
         match drained {
-            crate::udp_flow::DequeueOutcome::Datagram(datagram) => {
+            DequeueOutcome::Datagram(datagram) => {
                 assert_eq!(datagram.src_port, 5353);
                 assert_eq!(datagram.dst_port, 80);
                 assert_eq!(datagram.dst, UdpAddr::V4(dst));
@@ -1595,8 +1621,9 @@ mod tests {
     #[test]
     fn pump_udp_late_datagram_after_flow_close_counts_the_drop() {
         // The C.7d2 per-flow close: a datagram arriving for a closed
-        // flow refuses at the registry boundary - the forwarder counts
-        // the drop (the dispatch stats parity).
+        // flow refuses at the transport boundary — the registry counts
+        // the drop (the `UdpFlowStats` diagnostics carry the causes
+        // since D-71 срез 2).
         let src = [198, 51, 100, 1];
         let dst = [203, 0, 113, 2];
         let mut device = FakeTunDevice::new("aeris0", 1500);
@@ -1605,23 +1632,23 @@ mod tests {
         device.push_rx_frame(v4_udp_frame(5353, 80, src, dst, b"late", false));
         let mut forwarder =
             Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
-        let mut dispatch = RecordingDispatch::default();
-        assert!(matches!(
+        let mut dispatch = udp_terminator();
+        assert_eq!(
             forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
-            StepOutcome::UdpEnqueued(EnqueueOutcome::Queued)
-        ));
+            StepOutcome::UdpDispatched
+        );
         // The consumer closes the flow; the late datagram refuses.
         let key = UdpFlowKey {
             src: UdpAddr::V4(src),
             src_port: 5353,
         };
-        forwarder.registry_mut().close(&key);
-        assert!(matches!(
+        dispatch.transport_mut().close(&key);
+        assert_eq!(
             forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
-            StepOutcome::UdpEnqueued(EnqueueOutcome::DroppedFlowClosed)
-        ));
-        assert_eq!(forwarder.stats().udp_enqueued, 1);
-        assert_eq!(forwarder.stats().udp_dropped, 1);
+            StepOutcome::UdpDispatched
+        );
+        assert_eq!(dispatch.stats().enqueued, 1);
+        assert_eq!(dispatch.stats().dropped_closed, 1);
     }
 
     #[test]
@@ -1634,20 +1661,17 @@ mod tests {
         device.push_rx_frame(v6_frame(udp_grammar::PROTOCOL_NUMBER, src, dst, &udp));
         let mut forwarder =
             Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
-        let mut dispatch = RecordingDispatch::default();
+        let mut dispatch = udp_terminator();
         let outcome = forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap();
-        assert!(matches!(
-            outcome,
-            StepOutcome::UdpEnqueued(EnqueueOutcome::Queued)
-        ));
-        // The registry holds v6 endpoints (src AND dst — the v6 path
-        // passes both explicitly; no src/dst aliasing).
+        assert_eq!(outcome, StepOutcome::UdpDispatched);
+        // The transport holds v6 endpoints (the terminator re-parse
+        // carries both explicitly; no src/dst aliasing).
         let key = UdpFlowKey {
             src: UdpAddr::V6(src),
             src_port: 5353,
         };
-        match forwarder.registry_mut().dequeue(&key, 0) {
-            crate::udp_flow::DequeueOutcome::Datagram(datagram) => {
+        match dispatch.transport_mut().dequeue(&key, 0) {
+            DequeueOutcome::Datagram(datagram) => {
                 assert_eq!(datagram.dst, UdpAddr::V6(dst));
                 assert_eq!(datagram.dst_port, 53);
                 assert_eq!(datagram.payload, b"v6query");
@@ -1909,20 +1933,18 @@ mod tests {
         device.push_rx_frame(frame);
         let mut forwarder =
             Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
-        let mut dispatch = RecordingDispatch::default();
+        let mut dispatch = udp_terminator();
         let outcome = forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap();
-        assert!(matches!(
-            outcome,
-            StepOutcome::UdpEnqueued(EnqueueOutcome::Queued)
-        ));
-        // Registry key carries the EXTRACTED v4 source (documented).
+        assert_eq!(outcome, StepOutcome::UdpDispatched);
+        // The flow key carries the EXTRACTED v4 source (documented:
+        // the terminator re-parse applies the embedded-identity policy).
         let key = UdpFlowKey {
             src: UdpAddr::V4(embedded_src),
             src_port: 5353,
         };
         assert!(matches!(
-            forwarder.registry_mut().dequeue(&key, 0),
-            crate::udp_flow::DequeueOutcome::Datagram(_)
+            dispatch.transport_mut().dequeue(&key, 0),
+            DequeueOutcome::Datagram(_)
         ));
     }
 
@@ -2020,7 +2042,7 @@ mod tests {
     }
 
     #[test]
-    fn accessors_registry_and_policy() {
+    fn accessors_policy_and_terminator_transport() {
         let mut device = FakeTunDevice::new("aeris0", 1500);
         device.start_session().unwrap();
         device.push_rx_frame(v4_udp_frame(
@@ -2033,11 +2055,12 @@ mod tests {
         ));
         let mut forwarder =
             Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
-        let mut dispatch = RecordingDispatch::default();
+        let mut dispatch = udp_terminator();
         forwarder.pump_step(&mut dispatch, 0).unwrap();
-        // Immutable registry access (handler-side inspection).
-        assert_eq!(forwarder.registry().flow_count(), 1);
-        assert_eq!(forwarder.registry().pending_total(), 1);
+        // The UDP side lives on the terminator now (D-71 срез 2): the
+        // handler-side inspection rides the transport handle.
+        assert_eq!(dispatch.transport().flow_count(), 1);
+        assert_eq!(dispatch.transport().pending_total(), 1);
         // Policy accessor mirrors construction.
         let policy = forwarder.policy();
         assert!(policy.reflect_loopback);
@@ -2195,13 +2218,14 @@ mod tests {
 
         let mut forwarder =
             Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
-        let mut dispatch = RecordingDispatch::default();
+        let mut dispatch = udp_terminator();
         for _ in 0..3 {
             let outcome = forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap();
             assert_eq!(outcome, StepOutcome::DroppedInvalid);
         }
         assert_eq!(forwarder.stats().dropped_invalid, 3);
-        assert_eq!(forwarder.stats().udp_enqueued, 0);
+        // The grammar gate protects the terminator: nothing enqueued.
+        assert_eq!(dispatch.stats().enqueued, 0);
     }
 
     #[test]
@@ -3264,7 +3288,7 @@ mod tests {
     fn pump_v6_hop_by_hop_udp_enqueues_and_icmp_dispatches() {
         let mut device = FakeTunDevice::new("aeris0", 1500);
         device.start_session().unwrap();
-        // [HbH, UDP]: the rebuild lands the datagram in the registry
+        // [HbH, UDP]: the rebuild lands the datagram in the transport
         // under the v6 addressing.
         let mut udp_payload = vec![udp_grammar::PROTOCOL_NUMBER, 0, 0, 0, 0, 0, 0, 0];
         udp_payload.extend_from_slice(&udp_datagram(5353, 53, b"q", &V6_SRC, &V6_DST, false));
@@ -3276,11 +3300,14 @@ mod tests {
         device.push_rx_frame(v6_frame(0, V6_SRC, V6_DST, &icmp_payload));
         let mut forwarder =
             Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
-        let mut dispatch = RecordingDispatch::default();
-        assert!(matches!(
+        let mut dispatch = CompositeDispatch {
+            udp: udp_terminator(),
+            recorder: RecordingDispatch::default(),
+        };
+        assert_eq!(
             forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
-            StepOutcome::UdpEnqueued(EnqueueOutcome::Queued)
-        ));
+            StepOutcome::UdpDispatched
+        );
         assert_eq!(
             forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
             StepOutcome::IcmpDispatched
@@ -3289,16 +3316,16 @@ mod tests {
             src: UdpAddr::V6(V6_SRC),
             src_port: 5353,
         };
-        match forwarder.registry_mut().dequeue(&key, 0) {
-            crate::udp_flow::DequeueOutcome::Datagram(dg) => {
+        match dispatch.udp.transport_mut().dequeue(&key, 0) {
+            DequeueOutcome::Datagram(dg) => {
                 assert_eq!(dg.dst, UdpAddr::V6(V6_DST));
                 assert_eq!(dg.dst_port, 53);
                 assert_eq!(dg.payload, b"q");
             }
             other => panic!("unexpected dequeue: {other:?}"),
         }
-        assert_eq!(dispatch.icmp.len(), 1);
-        let icmp_frame = &dispatch.icmp[0];
+        assert_eq!(dispatch.recorder.icmp.len(), 1);
+        let icmp_frame = &dispatch.recorder.icmp[0];
         let header = Ipv6Header::parse(icmp_frame).unwrap();
         assert_eq!(header.next_header(), 58);
         assert_eq!(header.payload_len(), 8);

@@ -32,7 +32,7 @@
 //! (header + datagram ≤ 65535) — oversized payloads refuse instead of
 //! wrapping.
 
-use crate::udp_flow::UdpAddr;
+use aeris_rips::udp_transport::UdpAddr;
 use aeris_rips::{checksum, ipv4, ipv6, udp};
 
 /// The IPv4 fixed header length (the templates carry no options).
