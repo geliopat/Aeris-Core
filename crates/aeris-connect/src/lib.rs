@@ -2400,8 +2400,16 @@ pub(crate) fn ws_tls_sni(
 /// * `mkcp` → нодный `alpn` как есть (оркл: `NextProtos: v.option.ALPN`
 ///   без переопределений; `None` → профиль вызывающей стороны без
 ///   изменений — задокументированное отклонение, прецедент `http`);
-/// * `tcp`/`xhttp` → без изменений (профиль вызывающей стороны как есть;
-///   скоуп среза H).
+/// * `tcp` → без изменений (профиль вызывающей стороны как есть;
+///   скоуп среза H);
+/// * `xhttp` → профиль БЕЗ изменений (T3B-05): нодный ALPN консумирует
+///   сессионный селектор ([`xhttp_session::xhttp_transport_version`] —
+///   паритет `NewTransport` @ `transport/xhttp/client.go:158-195`):
+///   h2-ноги строго офферят `["h2"]` ([`xhttp_upload_http_config`]),
+///   h3-ноги форсируют `["h3"]`
+///   ([`aeris_xhttp_transport::H3Client::with_tls_config`]); профиль
+///   rustls здесь не источник ALPN (хендшейк-ноги переопределяют
+///   оффер сами).
 ///
 /// `None` — профиль вызывающей стороны применяется без изменений;
 /// `Some(protocols)` — переопределяет `ClientConfig::alpn_protocols`.
@@ -2928,7 +2936,12 @@ pub(crate) async fn apply_node_encryption(
 /// 30 с).
 pub(crate) fn xhttp_upload_http_config(spec: &NodeSpec) -> aeris_xhttp_transport::HttpClientConfig {
     aeris_xhttp_transport::HttpClientConfig {
-        alpn: vec!["h2".to_owned(), "http/1.1".to_owned()],
+        // Строгий оффер h2-ветки (T3B-05 — паритет isH2-перекрытия
+        // `vless.go:328-330`: `NextProtos: ["h2"]` независимо от значения
+        // ALPN ноды/блока). Версии h1/h3 селектор сессии
+        // ([`xhttp_session::xhttp_transport_version`]) консумирует ДО
+        // построения исполнителя: h1/h3 здесь не достижимы.
+        alpn: vec!["h2".to_owned()],
         server_name: spec.server_name.clone(),
         timeout_secs: Some(30),
         fingerprint: spec.fingerprint.clone(),
@@ -2964,8 +2977,8 @@ pub(crate) async fn xhttp_download_tls_config(
 
 /// Конфигурация rustls-ноги download-стороны сессии (единый
 /// источник: пул-фабрика И сессионный путь без пула — дисциплина
-/// конструктора сессии: ALPN из блока (дефолт — хардкод сессионного
-/// пути), SNI — download-servername (дефолт от родителя),
+/// конструктора сессии: ALPN — строгий оффер h2-ветки (T3B-05),
+/// SNI — download-servername (дефолт от родителя),
 /// client-fingerprint — из блока (дефолт от родителя; конвенция A1:
 /// `"none"`/пусто = отсутствие)).
 pub(crate) fn xhttp_download_http_config(
@@ -2973,10 +2986,13 @@ pub(crate) fn xhttp_download_http_config(
     ds: &xhttp_download::XHttpDownloadBlock,
 ) -> aeris_xhttp_transport::HttpClientConfig {
     aeris_xhttp_transport::HttpClientConfig {
-        alpn: ds
-            .alpn
-            .clone()
-            .unwrap_or_else(|| vec!["h2".to_owned(), "http/1.1".to_owned()]),
+        // Строгий оффер h2-ветки (T3B-05 — паритет
+        // `downloadALPN := lo.FromPtrOr(ds.ALPN, v.option.ALPN)` @
+        // `vless.go:735` + isH2-перекрытие `vless.go:865-867`:
+        // `NextProtos: ["h2"]`). Версии h1/h3 по ЭФФЕКТИВНОМУ ALPN
+        // (`ds.alpn ?? spec.alpn`) селектор сессии гейтит ДО
+        // построения исполнителя — здесь достижим только H2.
+        alpn: vec!["h2".to_owned()],
         server_name: crate::xhttp_download::download_servername(ds, spec),
         timeout_secs: Some(30),
         fingerprint: ds
@@ -5661,6 +5677,41 @@ mod tests {
         let spec = NodeSpec::from_proxy_json(&inert, target()).expect("inert parse");
         assert_eq!(spec.network, NodeNetwork::Tcp);
         assert!(spec.grpc_opts.is_some());
+    }
+
+    #[test]
+    fn xhttp_leg_alpn_offers_strict_h2() {
+        // T3B-05: h2-ветка строго офферит ["h2"] (паритет isH2-
+        // перекрытия `vless.go:328-330` / `865-867`: `NextProtos:
+        // ["h2"]` независимо от значения ALPN ноды/блока). Версии
+        // h1/h3 селектор сессии ([`super::xhttp_session::
+        // xhttp_transport_version`]) гейтит ДО построения исполнителя.
+        let mut card = minimal_vless();
+        card.as_object_mut()
+            .unwrap()
+            .insert("network".into(), serde_json::json!("xhttp"));
+        let spec = NodeSpec::from_proxy_json(&card, target()).expect("xhttp спека");
+        assert_eq!(
+            super::xhttp_upload_http_config(&spec).alpn,
+            vec!["h2".to_owned()]
+        );
+        // Download-сторона: строгий оффер (эффективный ALPN —
+        // `ds.alpn ?? spec.alpn` — консумирует гейт сессии).
+        let mut dl_card = minimal_vless();
+        {
+            let obj = dl_card.as_object_mut().unwrap();
+            obj.insert("network".into(), serde_json::json!("xhttp"));
+            obj.insert(
+                "xhttp-opts".into(),
+                serde_json::json!({ "download-settings": {} }),
+            );
+        }
+        let dl_spec = NodeSpec::from_proxy_json(&dl_card, target()).expect("xhttp+dl спека");
+        let ds = dl_spec.xhttp_download.as_deref().expect("download блок");
+        assert_eq!(
+            super::xhttp_download_http_config(&dl_spec, ds).alpn,
+            vec!["h2".to_owned()]
+        );
     }
 
     #[test]

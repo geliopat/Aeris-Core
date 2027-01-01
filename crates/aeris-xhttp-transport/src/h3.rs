@@ -75,6 +75,17 @@ impl H3Downlink {
     }
 }
 
+/// Живучесть h3-сессии (T3B-05 — проводка h3 в сессионный путь
+/// `aeris-connect`): sender-хендл + guard фоновых задач (драйвер
+/// соединения, uplink-памп, downlink-форвардер). Потребитель держит
+/// её до своего дропа: дроп = abort задач + закрытие QUIC-соединения
+/// (h3 0.0.9 закрывает соединение при дропе последнего sender-хендла —
+/// `connection.rs:256-267`; семантика сессионного `Conn.Close`).
+pub struct H3SessionKeepAlive {
+    _sender: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    _guard: H3Guard,
+}
+
 /// Stream-one session over h3 (PROTO-01 h3-стрим): single full-duplex QUIC
 /// stream; uplink pumped from the caller channel, downlink read incrementally.
 pub struct H3StreamSession {
@@ -99,6 +110,38 @@ pub struct StreamUpSessionH3 {
     /// Keeps the h3 sender alive (see [`H3StreamSession::_sender`]).
     _sender: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
     _guard: H3Guard,
+}
+
+impl H3StreamSession {
+    /// Расщепление сессии для потребителя (T3B-05 — проводка в
+    /// сессионный путь `aeris-connect`): статус + downlink + живучесть.
+    /// Потребитель держит [`H3SessionKeepAlive`] до своего дропа (его
+    /// дроп закрывает QUIC-соединение — семантика `Conn.Close`).
+    #[must_use]
+    pub fn into_parts(self) -> (u16, H3Downlink, H3SessionKeepAlive) {
+        (
+            self.status,
+            self.downlink,
+            H3SessionKeepAlive {
+                _sender: self._sender,
+                _guard: self._guard,
+            },
+        )
+    }
+}
+
+impl StreamUpSessionH3 {
+    /// Расщепление сессии (см. [`H3StreamSession::into_parts`]).
+    #[must_use]
+    pub fn into_parts(self) -> (H3Downlink, H3SessionKeepAlive) {
+        (
+            self.downlink,
+            H3SessionKeepAlive {
+                _sender: self._sender,
+                _guard: self._guard,
+            },
+        )
+    }
 }
 
 /// Per-frame budget for downlink forwarding (same as the buffered paths).

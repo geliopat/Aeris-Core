@@ -67,6 +67,21 @@
 //!   (`client.go:461`/`:588`). Границы блока (вложенный
 //!   `reuse-settings`/security-аддоны/`tls: false`) — док модуля
 //!   [`crate::xhttp_download`].
+//! - ALPN-селектор транспорта ноды (T3B-05 — паритет mihomo
+//!   `xhttp.NewTransport` @ `transport/xhttp/client.go:158-195`):
+//!   нодный `alpn` СТРОГО выбирает версию транспорта — `["h3"]` →
+//!   QUIC-ноги ([`aeris_xhttp_transport::H3Client`]; режимы
+//!   stream-one/stream-up), `["http/1.1"]` → честный `Unsupported`
+//!   (HTTP/1.1-путь сессии не реализован — дисциплина D-32: «не
+//!   молча понижать версию»), иначе → H2 (ноги chromium; строгий
+//!   оффер `["h2"]` — паритет isH2-перекрытия @ `vless.go:328-330`).
+//!   Границы h3 (честный `Unsupported` — долги T3B-05): REALITY/
+//!   ShadowTLS (паритет `vless.go:699-704`), `reuse-settings` (h3-
+//!   ноги — QUIC-на-вызов, пул — TCP-слой), `download-settings` и
+//!   packet-up (персистентный h3-downlink не проведён). Download-
+//!   сторона — тот же селектор для `ds.alpn ?? spec.alpn` (паритет
+//!   `downloadALPN := lo.FromPtrOr(ds.ALPN, v.option.ALPN)` @
+//!   `vless.go:735`).
 //! - VLESS-фрейминг — СВЕРХУ сессии (вызывающая сторона: XHTTP-3
 //!   диспетч `dial_transport`).
 //!
@@ -102,7 +117,10 @@ use aeris_xhttp_transport::h2_chromium::{
     H2Downlink, h2_exchange_with_profile, h2_open_with_profile,
     h2_uplink_fire_and_forget_with_profile, prepared_body,
 };
+// h3-ветка сессии (T3B-05 — паритет `NewTransport` h3-ветки @
+// `transport/xhttp/client.go:159-176`).
 use aeris_xhttp_transport::stream::UplinkGuard;
+use aeris_xhttp_transport::{H3Client, H3ClientConfig, H3Downlink, H3SessionKeepAlive};
 
 use crate::xhttp_pool::{PoolGuard, PooledLeg, RealityLeg, XhttpPool};
 use crate::{ConnectError, NodeResolver, NodeSpec};
@@ -118,6 +136,38 @@ const UPLINK_QUEUE_DEPTH: usize = 64;
 /// Глубина очереди downlink-помпы (кадры — рёвкий поток; та же
 /// дисциплина ограниченных очередей).
 const DOWNLINK_QUEUE_DEPTH: usize = 64;
+
+// ===================== ALPN-селектор транспорта (T3B-05) =====================
+
+/// Версия транспорта XHTTP, выбранная нодным ALPN (паритет mihomo
+/// `xhttp.NewTransport` @ `transport/xhttp/client.go:158-195`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum XhttpTransportVersion {
+    /// QUIC/HTTP-3 — `alpn: ["h3"]` (строгое совпадение единственного
+    /// элемента; ветка `dialQUIC` @ `client.go:159-176`).
+    H3,
+    /// HTTP/1.1 — `alpn: ["http/1.1"]` (ветка @ `client.go:177-196`).
+    H1,
+    /// HTTP/2 — все прочие ALPN, включая пустые (ветка @
+    /// `client.go:197-229`; эталон ПЕРЕКРЫВАЕТ `NextProtos` в `["h2"]`
+    /// — `vless.go:328-330`).
+    H2,
+}
+
+/// ALPN-селектор (чистая функция — юнит-тестируема): СТРОГОЕ
+/// совпадение единственного элемента — `["h3"]` → H3,
+/// `["http/1.1"]` → H1, иначе → H2 (семантика `NewTransport`:
+/// `len(alpn) == 1 && alpn[0] == ...`). Download-сторона консумирует
+/// тот же селектор для `ds.alpn ?? spec.alpn` (паритет
+/// `downloadALPN := lo.FromPtrOr(ds.ALPN, v.option.ALPN)` @
+/// `vless.go:735`).
+pub(crate) fn xhttp_transport_version(alpn: Option<&[String]>) -> XhttpTransportVersion {
+    match alpn {
+        Some([one]) if one.as_str() == "h3" => XhttpTransportVersion::H3,
+        Some([one]) if one.as_str() == "http/1.1" => XhttpTransportVersion::H1,
+        _ => XhttpTransportVersion::H2,
+    }
+}
 
 // ===================== сессия =====================
 
@@ -147,6 +197,11 @@ pub struct XhttpSession {
     /// (download-сторона на upload-аренде — отдельной аренды нет;
     /// `onlyRoundTripper`-семантика @ `client.go:336`).
     _download_guard: Option<PoolGuard>,
+    /// h3-живучесть ноги (T3B-05): sender-хендл + guard фоновых задач
+    /// h3-сессии ([`H3SessionKeepAlive`]). Дроп сессии = закрытие
+    /// QUIC-соединения (паритет `Conn.Close`). `None` — сессия на
+    /// h2/рекорд-ногах (дисциплина прежняя).
+    _h3_alive: Option<H3SessionKeepAlive>,
 }
 
 impl XhttpSession {
@@ -376,6 +431,43 @@ fn spawn_downlink_pump(mut downlink: H2Downlink) -> (DownlinkReader, JoinHandle<
                     let _ = tx
                         .send(Err(io::Error::other(format!(
                             "xhttp session: downlink frame: {err}"
+                        ))))
+                        .await;
+                    break;
+                }
+                None => break,
+            }
+        }
+    });
+    let reader = DownlinkReader {
+        rx,
+        buf: Vec::new(),
+        eof: false,
+    };
+    (reader, handle)
+}
+
+/// Помпа downlink h3-ноги (T3B-05): чанки [`H3Downlink`] → очередь —
+/// зеркало [`spawn_downlink_pump`]. Живучесть h3-сессии
+/// ([`H3SessionKeepAlive`]) держится потребителем: его дроп абортит
+/// форвардер h3 → sender очереди закрывается → помпа завершается EOS
+/// (каскад без утечки задач).
+fn spawn_downlink_pump_h3(mut downlink: H3Downlink) -> (DownlinkReader, JoinHandle<()>) {
+    let (tx, rx) = mpsc::channel(DOWNLINK_QUEUE_DEPTH);
+    let handle = tokio::spawn(async move {
+        loop {
+            // `H3Downlink::next`: `None` — форвардер завершён (поток
+            // закончился либо guard абортил задачу) — EOF для читалки.
+            match downlink.next().await {
+                Some(Ok(chunk)) => {
+                    if tx.send(Ok(chunk)).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Err(err)) => {
+                    let _ = tx
+                        .send(Err(io::Error::other(format!(
+                            "xhttp session: h3 downlink frame: {err}"
                         ))))
                         .await;
                     break;
@@ -948,6 +1040,56 @@ pub async fn connect_xhttp_session(
             "xhttp mode stream-one with download-settings",
         ));
     }
+    // 5b. ALPN-селектор транспорта ноды (T3B-05 — паритет mihomo
+    //     `NewTransport` @ `transport/xhttp/client.go:158-195`).
+    //     Гейты — ДО сети (дисциплина п.1: конфигурационный отказ не
+    //     резолвит и не долбит сервер).
+    let version = xhttp_transport_version(spec.alpn.as_deref());
+    if version == XhttpTransportVersion::H1 {
+        // HTTP/1.1-путь сессии не реализован — честный отказ вместо
+        // молчаливого понижения до H2 (дисциплина D-32: «не молча
+        // понижать версию» — та же, что рантайм применял к `alpn: [h3]`
+        // до реализации h3-подпункта).
+        return Err(ConnectError::Unsupported(
+            "xhttp alpn [http/1.1] (HTTP/1.1 session path not implemented)",
+        ));
+    }
+    if version == XhttpTransportVersion::H3 {
+        // Паритет mihomo `vless.go:699-704`: h3 требует TLS (прод-путь
+        // сессии TLS-only — гейт разбора `from_proxy_json`) и НЕ
+        // поддерживает security-аддоны.
+        if reality_config.is_some() {
+            return Err(ConnectError::Unsupported(
+                "xhttp HTTP/3 does not support REALITY",
+            ));
+        }
+        if spec.shadow_tls.is_some() {
+            return Err(ConnectError::Unsupported(
+                "xhttp HTTP/3 does not support ShadowTLS",
+            ));
+        }
+        // h3-ноги — QUIC-на-вызов (пул — TCP-слой; отложен — док
+        // [`crate::xhttp_pool`]).
+        if pool.is_some() {
+            return Err(ConnectError::Unsupported(
+                "xhttp alpn [h3] with reuse-settings (h3 pooling deferred)",
+            ));
+        }
+        // Download-сторона на h3 не проведена (персистентный h3-GET —
+        // долг T3B-05).
+        if ds.is_some() {
+            return Err(ConnectError::Unsupported(
+                "xhttp alpn [h3] with download-settings (h3 download side not wired)",
+            ));
+        }
+        // Пакетный режим на h3: персистентный h3-downlink не проведён
+        // (долг T3B-05).
+        if mode == Mode::PacketUp {
+            return Err(ConnectError::Unsupported(
+                "xhttp alpn [h3] with packet-up mode (persistent h3 downlink not wired)",
+            ));
+        }
+    }
     // 6. Session-id по опциям ноды (паритет-фикс хардкода). ОБЩИЙ для
     //    обеих сторон (паритет `client.go:461`/`:588`: один
     //    `generateSessionID` на основных настройках).
@@ -966,6 +1108,23 @@ pub async fn connect_xhttp_session(
         scheme: "https".to_owned(),
         host: addr.to_string(),
     };
+    // 7a. h3-ветка (T3B-05 — паритет h3-ветки `NewTransport` @
+    //     `client.go:159-176`): гейт 5b отсеял всё, кроме стрим-режимов
+    //     (packet-up/download/пул/reality/ShadowTLS — честный
+    //     `Unsupported`). rustls-исполнитель шага 8 НЕ строится — h3-
+    //     ноги его не консумируют (прецедент ресурсной дисциплины:
+    //     reality-ветка тоже не строит rustls-клиент).
+    if version == XhttpTransportVersion::H3 {
+        let h3 = H3Client::with_tls_config(
+            H3ClientConfig {
+                timeout_secs: Some(30),
+                server_name: spec.server_name.clone(),
+            },
+            (*tls).clone(),
+        )
+        .map_err(ConnectError::XHttp)?;
+        return connect_h3_stream_session(&h3, mode, &settings, &target, &session_id).await;
+    }
     // 8. Исполнитель основной стороны. Пул-аренда (паритет-
     //    фоллоу-ауты 4а/4б): запись пула — на время жизни сессии
     //    (дроп = release — паритет `ReuseTransport.Close` @
@@ -1071,6 +1230,25 @@ pub async fn connect_xhttp_session(
     let download = match ds {
         None => None,
         Some(ds) => {
+            // ALPN-селектор download-стороны (T3B-05 — паритет
+            // `downloadALPN := lo.FromPtrOr(ds.ALPN, v.option.ALPN)` @
+            // `vless.go:735`): версия — по ЭФФЕКТИВНОМУ ALPN (блок →
+            // нода). h1/h3-путь download-стороны не проведён — честный
+            // отказ ДО сети (основной таргет резолвётся шагом 7;
+            // download-таргет — здесь).
+            match xhttp_transport_version(ds.alpn.as_deref().or(spec.alpn.as_deref())) {
+                XhttpTransportVersion::H2 => {}
+                XhttpTransportVersion::H1 => {
+                    return Err(ConnectError::Unsupported(
+                        "xhttp download-settings alpn [http/1.1] (HTTP/1.1 session path not implemented)",
+                    ));
+                }
+                XhttpTransportVersion::H3 => {
+                    return Err(ConnectError::Unsupported(
+                        "xhttp download-settings alpn [h3] (h3 download side not wired)",
+                    ));
+                }
+            }
             // PING-период download-стороны (5а — h-keep-alive-period):
             // вложенный `reuse-settings` ПЕРЕКРЫВАЕТ родительский
             // (паритет `downloadHKeepAlivePeriod` @ `vless.go:816/:827-836`).
@@ -1333,6 +1511,94 @@ pub async fn connect_xhttp_session(
         tasks,
         _pool_guard: pool_guard,
         _download_guard: download_guard,
+        // h3-живучесть — только h3-ветка (шаг 7a; ранний возврат).
+        _h3_alive: None,
+    })
+}
+
+/// h3-ветка сессии (T3B-05 — паритет h3-ветки mihomo `NewTransport` @
+/// `transport/xhttp/client.go:159-176`): топологии stream-one/stream-
+/// up поверх QUIC-клиента ([`H3Client`]; ALPN форсируется в `["h3"]`
+/// — [`aeris_xhttp_transport::H3Client::with_tls_config`]).
+/// packet-up/download/пул/reality/ShadowTLS отсеяны гейтом 5b — здесь
+/// остаются только стрим-режимы (защитный отказ packet-up —
+/// fail-closed при изменении порядка гейтов).
+async fn connect_h3_stream_session(
+    h3: &H3Client,
+    mode: Mode,
+    settings: &XHttpSettings,
+    target: &RequestTarget,
+    session_id: &str,
+) -> Result<XhttpSession, ConnectError> {
+    let mut rng = SystemRng;
+    // Задачи-помпы (дроп сессии — каскад через живучесть: guard
+    // абортит форвардер h3 → канал помпы закрывается → помпа
+    // завершается).
+    let mut tasks: Vec<JoinHandle<()>> = Vec::new();
+    let (reader, writer, keepalive) = match mode {
+        Mode::StreamOne => {
+            // ONE полный дуплексный обмен: тело — канал uplink, ответ
+            // — инкрементальный downlink того же QUIC-стрима (дисциплина
+            // — зеркало `execute_stream_one_chromium`).
+            let (up_tx, up_rx) = mpsc::channel(UPLINK_QUEUE_DEPTH);
+            let prepared = prepare_stream_request(settings, target, session_id, &mut rng)
+                .map_err(ConnectError::XHttp)?;
+            let h3_session = h3
+                .execute_stream_one_h3(&prepared, target, up_rx, SESSION_OPEN_DEADLINE)
+                .await
+                .map_err(ConnectError::XHttp)?;
+            let (_status, downlink, keepalive) = h3_session.into_parts();
+            let (reader, pump) = spawn_downlink_pump_h3(downlink);
+            tasks.push(pump);
+            let writer = UplinkWriter {
+                tx: Some(PollSender::new(up_tx)),
+            };
+            (reader, UplinkSink::Stream(writer), keepalive)
+        }
+        Mode::StreamUp => {
+            // GET-downlink + POST-uplink НА ОДНОМ QUIC-соединении (h3-
+            // мультиплексия; uplink-памп — ВНУТРИ h3-сессии, покрыт
+            // живучесть-гардом: отдельного uplink-хендла нет). GET —
+            // `prepare_download_request` (дисциплина основной ветки:
+            // GET-запрос сессионной формы).
+            let (up_tx, up_rx) = mpsc::channel(UPLINK_QUEUE_DEPTH);
+            let get = prepare_download_request(settings, target, session_id, &mut rng)
+                .map_err(ConnectError::XHttp)?;
+            let post = prepare_stream_request(settings, target, session_id, &mut rng)
+                .map_err(ConnectError::XHttp)?;
+            let h3_session = h3
+                .execute_stream_up_h3(&get, &post, target, up_rx, SESSION_OPEN_DEADLINE)
+                .await
+                .map_err(ConnectError::XHttp)?;
+            let (downlink, keepalive) = h3_session.into_parts();
+            let (reader, pump) = spawn_downlink_pump_h3(downlink);
+            tasks.push(pump);
+            let writer = UplinkWriter {
+                tx: Some(PollSender::new(up_tx)),
+            };
+            (reader, UplinkSink::Stream(writer), keepalive)
+        }
+        // Пакетный режим на h3 отсеян гейтом 5b (персистентный h3-
+        // downlink не проведён); защитный отказ — честная ошибка
+        // (не паника) при изменении порядка гейтов.
+        Mode::PacketUp => {
+            return Err(ConnectError::Unsupported(
+                "xhttp alpn [h3] with packet-up mode (persistent h3 downlink not wired)",
+            ));
+        }
+    };
+    Ok(XhttpSession {
+        mode,
+        reader,
+        writer,
+        // h3 stream-up: uplink-памп внутри h3-сессии (покрыт живучесть-
+        // гардом) — отдельного uplink-гарда нет.
+        _uplink_guard: None,
+        tasks,
+        // h3-ветка: пул не консумируется (гейт 5b) — аренды нет.
+        _pool_guard: None,
+        _download_guard: None,
+        _h3_alive: Some(keepalive),
     })
 }
 
@@ -1691,6 +1957,306 @@ mod tests {
         assert!(
             !matches!(err, ConnectError::Unsupported(_)),
             "гейты не сработали: {err}"
+        );
+    }
+
+    // -- ALPN-селектор транспорта (T3B-05) ----------------------------
+
+    #[test]
+    fn alpn_selector_matches_reference_strictly() {
+        // Паритет `NewTransport` @ `client.go:158-195`: СТРОГОЕ
+        // совпадение единственного элемента; всё прочее — H2.
+        assert_eq!(
+            xhttp_transport_version(Some(&["h3".to_owned()])),
+            XhttpTransportVersion::H3
+        );
+        assert_eq!(
+            xhttp_transport_version(Some(&["http/1.1".to_owned()])),
+            XhttpTransportVersion::H1
+        );
+        for alpn in [
+            None,
+            Some(vec![]),
+            Some(vec!["h2".to_owned()]),
+            Some(vec!["h2".to_owned(), "http/1.1".to_owned()]),
+            Some(vec!["h3".to_owned(), "h2".to_owned()]),
+            Some(vec!["h3".to_owned(), "http/1.1".to_owned()]),
+            // Регистр и пробелы — не совпадение (эталон — строковое
+            // равенство Go-ветки `alpn[0] == "h3"`).
+            Some(vec!["HTTP/1.1".to_owned()]),
+            Some(vec!["h3 ".to_owned()]),
+        ] {
+            assert_eq!(
+                xhttp_transport_version(alpn.as_deref()),
+                XhttpTransportVersion::H2,
+                "{alpn:?}"
+            );
+        }
+    }
+
+    /// Спека с нодным `alpn` (T3B-05): хост — несуществующий (гейты
+    /// ДО сети недолбятся).
+    fn spec_with_alpn(alpn: &[&str]) -> NodeSpec {
+        let card = serde_json::json!({
+            "uuid": "11223344-5566-7788-9900-aabbccddeeff",
+            "server": "aeris-xhttp-alpn.invalid",
+            "port": 443,
+            "tls": true,
+            "network": "xhttp",
+        });
+        let mut card = card;
+        card.as_object_mut().expect("карта").insert(
+            "alpn".into(),
+            serde_json::to_value(alpn).expect("alpn → JSON"),
+        );
+        NodeSpec::from_proxy_json(
+            &card,
+            crate::TargetSpec {
+                host: "127.0.0.1".to_owned(),
+                port: 80,
+            },
+        )
+        .expect("спека")
+    }
+
+    #[tokio::test]
+    async fn alpn_h1_refuses_before_network() {
+        // HTTP/1.1-путь сессии не реализован — честный отказ вместо
+        // молчаливого понижения до H2 (дисциплина D-32).
+        let spec = spec_with_alpn(&["http/1.1"]);
+        let err =
+            match connect_xhttp_session(&spec, inert_tls(), &XHttpOptions::default(), None, None)
+                .await
+            {
+                Ok(_) => panic!("alpn [http/1.1] отклоняется"),
+                Err(err) => err,
+            };
+        assert!(matches!(err, ConnectError::Unsupported(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn alpn_h3_with_security_addons_refuse() {
+        // Паритет `vless.go:699-704`: h3 не поддерживает security-
+        // аддоны (REALITY/ShadowTLS).
+        let mut spec = spec_with_alpn(&["h3"]);
+        spec.reality = Some(crate::RealityOpts {
+            public_key: [0u8; 32],
+            short_id: [0u8; 8],
+        });
+        let err =
+            match connect_xhttp_session(&spec, inert_tls(), &XHttpOptions::default(), None, None)
+                .await
+            {
+                Ok(_) => panic!("h3 + REALITY отклоняется"),
+                Err(err) => err,
+            };
+        assert!(
+            matches!(
+                err,
+                ConnectError::Unsupported("xhttp HTTP/3 does not support REALITY")
+            ),
+            "{err}"
+        );
+
+        let mut spec = spec_with_alpn(&["h3"]);
+        spec.shadow_tls = Some(aeris_shadowtls_core::Spec::new(
+            aeris_shadowtls_core::Version::V1,
+            "t3b05",
+        ));
+        let err =
+            match connect_xhttp_session(&spec, inert_tls(), &XHttpOptions::default(), None, None)
+                .await
+            {
+                Ok(_) => panic!("h3 + ShadowTLS отклоняется"),
+                Err(err) => err,
+            };
+        assert!(
+            matches!(
+                err,
+                ConnectError::Unsupported("xhttp HTTP/3 does not support ShadowTLS")
+            ),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn alpn_h3_with_pool_refuses_before_lease() {
+        // h3-ноги — QUIC-на-вызов (пул — TCP-слой; отложен): отказ ДО
+        // аренды записи (фабрика-проба НЕ вызывается).
+        let settings = crate::xhttp_pool::XmuxSettings {
+            max_concurrency: Range { from: 0, to: 0 },
+            max_connections: Range { from: 0, to: 0 },
+            c_max_reuse_times: Range { from: 0, to: 0 },
+            h_max_request_times: Range { from: 0, to: 0 },
+            h_max_reusable_secs: Range { from: 0, to: 0 },
+            h_keep_alive_period: 0,
+        };
+        let maker: crate::xhttp_pool::PoolMaker =
+            Arc::new(|| Err(ConnectError::InvalidField("pool factory probe")));
+        let pool =
+            Arc::new(crate::xhttp_pool::XhttpPool::new(&settings, maker, None).expect("пул"));
+        let spec = spec_with_alpn(&["h3"]);
+        let err = match connect_xhttp_session(
+            &spec,
+            inert_tls(),
+            &XHttpOptions::default(),
+            None,
+            Some(pool),
+        )
+        .await
+        {
+            Ok(_) => panic!("h3 + reuse-settings отклоняется"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(
+                err,
+                ConnectError::Unsupported(
+                    "xhttp alpn [h3] with reuse-settings (h3 pooling deferred)"
+                )
+            ),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn alpn_h3_with_download_or_packet_up_refuse() {
+        // Границы h3-проводки (долги T3B-05): download-сторона и
+        // packet-up (персистентный h3-downlink не проведён).
+        // Download-блок — вложенный в `xhttp-opts` (схема mihomo).
+        let card = serde_json::json!({
+            "uuid": "11223344-5566-7788-9900-aabbccddeeff",
+            "server": "aeris-xhttp-alpn.invalid",
+            "port": 443,
+            "tls": true,
+            "network": "xhttp",
+            "alpn": ["h3"],
+            "xhttp-opts": { "download-settings": { "path": "/dl" } },
+        });
+        let spec = NodeSpec::from_proxy_json(
+            &card,
+            crate::TargetSpec {
+                host: "127.0.0.1".to_owned(),
+                port: 80,
+            },
+        )
+        .expect("спека");
+        let err =
+            match connect_xhttp_session(&spec, inert_tls(), &XHttpOptions::default(), None, None)
+                .await
+            {
+                Ok(_) => panic!("h3 + download-settings отклоняется"),
+                Err(err) => err,
+            };
+        assert!(matches!(err, ConnectError::Unsupported(_)), "{err}");
+
+        // packet-up: явный режим И auto (эффективный packet-up без
+        // reality/download).
+        for mode in ["packet-up", "auto"] {
+            let spec = spec_with_alpn(&["h3"]);
+            let opts = XHttpOptions {
+                mode: mode.to_owned(),
+                ..Default::default()
+            };
+            let err = match connect_xhttp_session(&spec, inert_tls(), &opts, None, None).await {
+                Ok(_) => panic!("h3 + packet-up отклоняется (mode={mode})"),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err, ConnectError::Unsupported(_)),
+                "mode={mode}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn alpn_h3_stream_one_passes_gates_to_resolve() {
+        // Гейты НЕ переотказывают: h3 + stream-one (без аддонов/пула/
+        // download) — гейты пройдены, конструктор доходит до резолва
+        // (хост несуществующий → честный Resolve).
+        let spec = spec_with_alpn(&["h3"]);
+        let opts = XHttpOptions {
+            mode: "stream-one".to_owned(),
+            ..Default::default()
+        };
+        let err = match connect_xhttp_session(&spec, inert_tls(), &opts, None, None).await {
+            Ok(_) => panic!("несуществующий хост отклоняется"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, ConnectError::Resolve(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn download_alpn_selector_refuses_h1_h3_before_network() {
+        // Паритет `downloadALPN := lo.FromPtrOr(ds.ALPN, v.option.ALPN)`
+        // @ `vless.go:735`: версия download-стороны — по эффективному
+        // ALPN (блок → нода; нода без ALPN — H2, гейт молчит).
+        // Основной хост — литерал (резолв шага 7 — short-circuit, сети
+        // нет); гейт download-ветки — ДО резолва download-таргета.
+        let card = serde_json::json!({
+            "uuid": "11223344-5566-7788-9900-aabbccddeeff",
+            "server": "127.0.0.1",
+            "port": 443,
+            "tls": true,
+            "network": "xhttp",
+            "xhttp-opts": { "download-settings": { "alpn": ["h3"] } },
+        });
+        let spec = NodeSpec::from_proxy_json(
+            &card,
+            crate::TargetSpec {
+                host: "127.0.0.1".to_owned(),
+                port: 80,
+            },
+        )
+        .expect("спека");
+        let err =
+            match connect_xhttp_session(&spec, inert_tls(), &XHttpOptions::default(), None, None)
+                .await
+            {
+                Ok(_) => panic!("download alpn [h3] отклоняется"),
+                Err(err) => err,
+            };
+        assert!(
+            matches!(
+                err,
+                ConnectError::Unsupported(
+                    "xhttp download-settings alpn [h3] (h3 download side not wired)"
+                )
+            ),
+            "{err}"
+        );
+
+        let card = serde_json::json!({
+            "uuid": "11223344-5566-7788-9900-aabbccddeeff",
+            "server": "127.0.0.1",
+            "port": 443,
+            "tls": true,
+            "network": "xhttp",
+            "xhttp-opts": { "download-settings": { "alpn": ["http/1.1"] } },
+        });
+        let spec = NodeSpec::from_proxy_json(
+            &card,
+            crate::TargetSpec {
+                host: "127.0.0.1".to_owned(),
+                port: 80,
+            },
+        )
+        .expect("спека");
+        let err =
+            match connect_xhttp_session(&spec, inert_tls(), &XHttpOptions::default(), None, None)
+                .await
+            {
+                Ok(_) => panic!("download alpn [http/1.1] отклоняется"),
+                Err(err) => err,
+            };
+        assert!(
+            matches!(
+                err,
+                ConnectError::Unsupported(
+                    "xhttp download-settings alpn [http/1.1] (HTTP/1.1 session path not implemented)"
+                )
+            ),
+            "{err}"
         );
     }
 
