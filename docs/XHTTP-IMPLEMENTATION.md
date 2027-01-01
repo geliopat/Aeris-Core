@@ -69,10 +69,29 @@ Wire-peer Aeris — сервер Xray, поэтому при расхожден�
   отложены до этапа fingerprint/uTLS вместе с `client-fingerprint` (схема PR #27
   отложила поле; значения зависят от времени; серверы их не требуют). Ядро
   использует только явно сконфигурированные `headers`.
-- **XMUX-пул и `downloadSettings`**: реализовано (PR #31 — чистая логика
-  `xmux.rs`/`download.rs`; PR #33 — wiring исполнения через
+- **XMUX-пул и `downloadSettings`**: примитивы реализованы (PR #31 — чистая
+  логика `xmux.rs`/`download.rs`; PR #33 — wiring исполнения через
   `DownloadOrchestrator::execute_uplink`/`execute_downlink` с acquire/release
-  permit). Блоки конфигурации валидируются `aeris-config`.
+  permit). Блоки конфигурации валидируются `aeris-config`. Статус прод-
+  проводки (обновлено — паритет-фоллоу-аут 2а, 01.01):
+  - **XMUX `reuse-settings`** — ОТЛОЖЕН (решение владельца 01.01:
+    «2а сейчас, развилка позже» — развилка исполнения = перестройка
+    топологии сессий, граница D-35): блок отклоняется честным
+    `Unsupported` на разборе `aeris-connect` (`parse_xhttp_opts`);
+    прод-вызывающих у примитивов нет.
+  - **`download-settings`** — ВОТКНУТ в прод-путь сессии
+    (`aeris-connect::xhttp_download` + `connect_xhttp_session`):
+    нисходящий GET сессии уходит на download-адрес (свой таргет/
+    настройки/TLS-конструкция с дефолтами от родителя), аплинк — на
+    основной адрес ноды; session-id — ОДИН на диал (паритет mihomo
+    `DialStreamUp`/`DialPacketUp` @ `transport/xhttp/client.go`).
+    Границы (честные, задокументированы в доке `xhttp_download`):
+    вложенный `reuse-settings`/security-аддоны — `Unsupported` на
+    разборе; `tls: false` — `Unsupported` на конструкторе сессии
+    (прод-путь TLS-only); `host`/`max-receive-buffer-per-stream` —
+    дормантны (как у основного блока). `DownloadOrchestrator`
+    (XMUX-оркестрация) в этой проводке НЕ используется — она
+    привязана к отложенной XMUX-развилке.
 - **HTTP/3 транспорт**: реализовано (PR #34 — `h3.rs`: quinn `=0.11.12`
   без дефолтных фичей — ring исключён из runtime-дерева, инвариант D-30;
   `h3 =0.0.9` + `h3-quinn =0.0.12`; ALPN форсируется в `["h3"]`).

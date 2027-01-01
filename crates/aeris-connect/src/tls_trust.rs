@@ -418,7 +418,7 @@ fn hex_nibble(b: u8) -> u8 {
 /// [`TrustError::KeyPair`] при неуспешном разборе (включая
 /// несовпадение ключа с сертификатом — паритет `X509KeyPair`);
 /// [`TrustError::UnsafePath`] при пути вне безопасной зоны.
-fn load_client_pair(
+pub(crate) fn load_client_pair(
     certificate: Option<&str>,
     private_key: Option<&str>,
 ) -> Result<Option<Arc<CertifiedKey>>, TrustError> {

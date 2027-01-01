@@ -2001,6 +2001,7 @@ mod tests {
             h2_opts: None,
             mkcp_opts: None,
             xhttp_opts: None,
+            xhttp_download: None,
             alpn: None,
             dial: Default::default(),
             smux: None,

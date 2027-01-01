@@ -179,6 +179,17 @@ pub use plain_http::{PlainHttpStream, ResolvedHttpParams};
 pub mod xhttp_session;
 pub use xhttp_session::{XhttpSession, connect_xhttp_session};
 
+/// XHTTP `download-settings` — download-стриминг (паритет-фоллоу-аут
+/// 2а): разбор блока (семантический слой: типы/дефолты/гейты границ) +
+/// резолв дефолтов от родителя для сессии
+/// ([`xhttp_session::connect_xhttp_session`]). Границы (честные) —
+/// док модуля: вложенный `reuse-settings` (XMUX-развилка — решение
+/// владельца 01.01) и security-аддоны (парсеров на download-уровне
+/// нет) — `Unsupported` на разборе; `tls: false` — на конструкторе
+/// сессии (прод-путь TLS-only).
+pub mod xhttp_download;
+pub use xhttp_download::XHttpDownloadBlock;
+
 /// The destination requested through the proxy node (what the proxy forwards
 /// traffic to). Mirrors [`aeris_vless::client::VlessTarget`] but kept as a
 /// plain host string so the spec can be built from unvalidated config text.
@@ -837,11 +848,25 @@ pub struct NodeSpec {
     /// `aeris-xhttp`); `None` → значения по умолчанию.
     /// Используется только при `network == XHttp` (инертность —
     /// семантика mihomo: поле структуры используется только своей
-    /// веткой dispatch). Блоки `reuse-settings`/`download-settings`
-    /// — запрос фичи → `Unsupported` на разборе (прецедент
-    /// контент-гейта restls/jls: XMUX/download-проводка —
-    /// паритет-фоллоу-аут, отложен документированно).
+    /// веткой dispatch). Блок `reuse-settings` — XMUX-развилка
+    /// (решение владельца 01.01 «2а сейчас, развилка позже») →
+    /// честный `Unsupported` на разборе; `download-settings` —
+    /// разобран в [`Self::xhttp_download`] (паритет-фоллоу-аут 2а).
     pub xhttp_opts: Option<Box<aeris_xhttp::XHttpOptions>>,
+    /// `xhttp-opts.download-settings` (паритет-фоллоу-аут 2а): блок
+    /// download-стриминга (mihomo `XHTTPDownloadSettings` @
+    /// `vless.go:131-154`) — нисходящий GET сессии уходит на
+    /// download-адрес, аплинк (POST stream-up / POST-цикл packet-up)
+    /// — на основной адрес ноды (паритет `DialStreamUp`/
+    /// `DialPacketUp` @ `transport/xhttp/client.go`); `None` → блок
+    /// НЕ задан (диал инертен, нулевая форма D-66 п.1). Инертен вне
+    /// `network == XHttp` (семантика mihomo: поле структуры
+    /// используется только своей веткой dispatch); вложенный
+    /// `reuse-settings` (XMUX-развилка — решение владельца 01.01) и
+    /// security-аддоны (парсеров на download-уровне нет) — честный
+    /// `Unsupported` на разборе. Границы и консумпция — док модуля
+    /// [`xhttp_download`] и [`xhttp_session::connect_xhttp_session`].
+    pub xhttp_download: Option<Box<xhttp_download::XHttpDownloadBlock>>,
     /// Нодный `alpn` (Mihomo `ALPN []string`): `None` → поле отсутствовало
     /// (протокольный дефолт / профиль вызывающей стороны); `Some(vec![])` →
     /// присутствует, но пусто (ALPN-расширение не отправляется — mihomo
@@ -1234,6 +1259,10 @@ impl NodeSpec {
         let h2_opts = parse_h2_opts(obj)?;
         let mkcp_opts = parse_mkcp_opts(obj)?;
         let xhttp_opts = parse_xhttp_opts(obj)?;
+        // Паритет-фоллоу-аут 2а: `download-settings` — семантический
+        // слой разбора ([`xhttp_download`]); инертность — та же, что у
+        // `xhttp_opts` (блок консумируется только XHttp-ветвью).
+        let xhttp_download = xhttp_download::parse_download_settings(obj)?;
         let alpn = optional_str_array(obj, "alpn", "proxies[].alpn")?;
         // C7 12-40c: нодный BasicOption (пять ключей диал-опций — слабые
         // формы эталона; матрица консумпции — [`basic_dial`]).
@@ -1261,6 +1290,7 @@ impl NodeSpec {
             h2_opts,
             mkcp_opts,
             xhttp_opts,
+            xhttp_download,
             alpn,
             dial,
             smux,
@@ -1551,7 +1581,7 @@ fn contains_control(bytes: &[u8]) -> bool {
 /// Строже Go (fail-closed): ключ с байтами вне набора токена (пробел, `:`,
 /// управляющие, не-ASCII) отклоняется — Go оставляет такой ключ как есть, а
 /// `writeSubset` молча его теряет; Aeris отклоняет явной ошибкой конфига.
-fn canonical_header_key(key: &str, path: &'static str) -> Result<String, ConnectError> {
+pub(crate) fn canonical_header_key(key: &str, path: &'static str) -> Result<String, ConnectError> {
     if key.is_empty() || !key.bytes().all(is_token_char) {
         return Err(ConnectError::InvalidField(path));
     }
@@ -1622,7 +1652,7 @@ fn validate_host_header(host: &str, p: &'static str) -> Result<(), ConnectError>
 /// Значение заголовка: управляющие байты отклоняются (защита от инъекции в
 /// заголовочную строку; Go санитизирует newline→space + `TrimString` — Aeris
 /// отклоняет, строгее и задокументировано).
-fn validate_header_value(value: &str, p: &'static str) -> Result<(), ConnectError> {
+pub(crate) fn validate_header_value(value: &str, p: &'static str) -> Result<(), ConnectError> {
     if contains_control(value.as_bytes()) {
         return Err(ConnectError::InvalidField(p));
     }
@@ -2091,19 +2121,25 @@ pub(crate) fn parse_xhttp_opts(
         .as_object()
         .ok_or(ConnectError::InvalidField(PREFIX))?;
     // Неизвестные ключи отклоняются (прецедент aeris-config: отклонять, а
-    // не молча игнорировать); блоки-фичи — запрос фичи → Unsupported
-    // (прецедент контент-гейта restls/jls: XMUX/download-проводка
-    // отложена документированно — молчаливый игнор солгал бы о поведении).
+    // не молча игнорировать); блоки-фичи: `reuse-settings` — запрос фичи
+    // → Unsupported (прецедент контент-гейта restls/jls: XMUX-развилка —
+    // решение владельца 01.01 «2а сейчас, развилка позже» — молчаливый
+    // игнор солгал бы о поведении); `download-settings` — разобран
+    // [`crate::xhttp_download::parse_download_settings`] (паритет-
+    // фоллоу-аут 2а), здесь — известен (нулевая форма терпима).
     for key in opts.keys() {
         let name = key.as_str();
-        if matches!(name, "reuse-settings" | "download-settings") {
+        if name == "reuse-settings" {
             // Явный null = НЕ задан (D-66 п.1 — шейп-гейт aeris-config
             // фильтрует null: нулевая форма терпима).
             if !matches!(opts.get(name), Some(serde_json::Value::Null)) {
                 return Err(ConnectError::Unsupported(
-                    "xhttp-opts reuse-settings/download-settings (XMUX/download wiring deferred)",
+                    "xhttp-opts reuse-settings (XMUX fork — deferred, owner 01.01)",
                 ));
             }
+            continue;
+        }
+        if name == "download-settings" {
             continue;
         }
         let known = STRING_FIELDS.contains(&name)
@@ -4373,6 +4409,7 @@ mod tests {
             h2_opts: None,
             mkcp_opts: None,
             xhttp_opts: None,
+            xhttp_download: None,
             alpn: None,
             dial: basic_dial::DialOptions::default(),
             smux: None,
@@ -4716,24 +4753,41 @@ mod tests {
     }
 
     #[test]
-    fn xhttp_opts_blocks_are_unsupported_until_wiring() {
-        // `reuse-settings`/`download-settings` — запрос фичи →
-        // Unsupported на разборе (прецедент контент-гейта restls/jls:
-        // XMUX/download-проводка отложена документированно —
-        // молчаливый игнор солгал бы о поведении).
-        for block in ["reuse-settings", "download-settings"] {
-            let card = vless_with_xhttp_opts(serde_json::json!({ block: {} }));
-            let err = match NodeSpec::from_proxy_json(&proxy_json(card), target()) {
-                Err(err) => err,
-                Ok(_) => panic!("блок-фича должна отклоняться"),
-            };
-            assert!(matches!(err, ConnectError::Unsupported(_)), "{err}");
-            // Явный null блока = НЕ задан (нулевая форма — D-66 п.1).
-            let card = vless_with_xhttp_opts(serde_json::json!({ block: null }));
-            let spec =
-                NodeSpec::from_proxy_json(&proxy_json(card), target()).expect("нулевая форма");
-            assert!(spec.xhttp_opts.is_some(), "null-блок инертен");
-        }
+    fn xhttp_opts_reuse_settings_unsupported_download_parsed() {
+        // `reuse-settings` — XMUX-развилка (решение владельца 01.01
+        // «2а сейчас, развилка позже») → Unsupported на разборе
+        // (молчаливый игнор солгал бы о поведении — прецедент
+        // контент-гейта restls/jls).
+        let card = vless_with_xhttp_opts(serde_json::json!({ "reuse-settings": {} }));
+        let err = match NodeSpec::from_proxy_json(&proxy_json(card), target()) {
+            Err(err) => err,
+            Ok(_) => panic!("reuse-settings должен отклоняться"),
+        };
+        assert!(matches!(err, ConnectError::Unsupported(_)), "{err}");
+        // Явный null = НЕ задан (нулевая форма — D-66 п.1).
+        let card = vless_with_xhttp_opts(serde_json::json!({ "reuse-settings": null }));
+        let spec = NodeSpec::from_proxy_json(&proxy_json(card), target()).expect("нулевая форма");
+        assert!(spec.xhttp_opts.is_some(), "null-блок инертен");
+        // `download-settings` — разобран (паритет-фоллоу-аут 2а):
+        // блок в `xhttp_download`; основной блок — инертен.
+        let card = vless_with_xhttp_opts(serde_json::json!({
+            "path": "/main",
+            "download-settings": { "path": "/dl" },
+        }));
+        let spec = NodeSpec::from_proxy_json(&proxy_json(card), target()).expect("спека");
+        assert_eq!(
+            spec.xhttp_opts.as_deref().map(|o| o.path.as_str()),
+            Some("/main")
+        );
+        let ds = spec
+            .xhttp_download
+            .as_deref()
+            .expect("download-блок разобран");
+        assert_eq!(ds.path.as_deref(), Some("/dl"));
+        // Явный null download-settings = НЕ задан (D-66 п.1).
+        let card = vless_with_xhttp_opts(serde_json::json!({ "download-settings": null }));
+        let spec = NodeSpec::from_proxy_json(&proxy_json(card), target()).expect("нулевая форма");
+        assert!(spec.xhttp_download.is_none(), "null download-блок инертен");
     }
 
     #[test]

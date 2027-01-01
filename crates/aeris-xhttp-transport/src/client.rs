@@ -293,6 +293,28 @@ impl HttpClient {
                 .await?;
 
         // 2. Uplink POST fire-and-forget on a fresh connection.
+        let guard = self.spawn_uplink_fire_and_forget(uplink_prepared, target, body_rx)?;
+        Ok(crate::stream::StreamUpSessionH2::new(downlink, guard))
+    }
+
+    /// Uplink POST fire-and-forget на НОВОМ соединении (stream-up).
+    ///
+    /// Вынесено из [`Self::execute_stream_up_chromium`] для download-
+    /// топологии (паритет mihomo `DialStreamUp` @
+    /// `transport/xhttp/client.go:553-565`): аплинк может идти на
+    /// ДРУГОЙ таргет, чем GET-downlink (download-адрес ноды), —
+    /// uplink-нога спавнится отдельным методом на своём клиенте.
+    /// Ошибки соединения здесь НЕ всплывают — они всплывают на
+    /// downlink (эталонная дисциплина: Xray не флашит uplink-ответ
+    /// promptly). Дроп возвращаемого guard отменяет задачу (паритет
+    /// `Conn.Close`).
+    pub fn spawn_uplink_fire_and_forget(
+        &self,
+        uplink_prepared: &PreparedRequest,
+        target: &RequestTarget,
+        body_rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
+    ) -> Result<crate::stream::UplinkGuard, Error> {
+        let profile = self.resolved_profile();
         let up_req = build_h2_request(uplink_prepared, target)?;
         let tls = self.tls.clone();
         let sni = self.config.server_name.clone();
@@ -305,10 +327,7 @@ impl HttpClient {
                 .await;
             }
         });
-        Ok(crate::stream::StreamUpSessionH2::new(
-            downlink,
-            crate::stream::UplinkGuard::new(handle),
-        ))
+        Ok(crate::stream::UplinkGuard::new(handle))
     }
 
     /// Open a persistent downlink-only stream (XHTTP-2, packet-up GET
