@@ -77,6 +77,19 @@ use crate::ConnectError;
 /// только для привязанной ветки).
 const BOUND_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// AUD-T3A-04: бюджет ХЕНДШЕЙКА прокси (HTTP CONNECT / SOCKS5
+/// CONNECT / SOCKS5 UDP ASSOCIATE). Эталон: mihomo
+/// `tunnel/tunnel.go:581-584` — контекст `DefaultTCPTimeout` (5s,
+/// `component/dialer/dialer.go:22`) охватывает ДИАЛ ЦЕЛИКОМ, ВМЕСТЕ
+/// С ХЕНДШЕЙКОМ (`DialContext` → `NeedHandshake` → shakeHand внутри
+/// того же ctx); `:473-475` — UDP-путь (ASSOCIATE) в том же
+/// `DefaultUDPTimeout = DefaultTCPTimeout`. Прежняя форма: таймаут
+/// только на привязанный TCP-диал (D-66 п.9) — подключившийся, но
+/// НЕЗАВЕРШАЮЩИХ хендшейк прокси мог задержать синхронный насос TUN
+/// (`block_on` без дедлайна на чтении ответа). Значение — тот же
+/// паритет 5s (единый эталонный бюджет).
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Предпочтение IP-семейства (mihomo `constant.DNSPrefer` —
 /// `dns.go:54-100`: dual/ipv4/ipv6/ipv4-prefer/ipv6-prefer).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

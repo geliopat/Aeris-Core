@@ -1034,6 +1034,15 @@ pub enum ConnectError {
     /// Отказ CSPRNG при случайном выборе параметров транспорта
     /// (путь/хост/значения заголовков plain HTTP); fail-closed.
     Random,
+    /// AUD-T3A-04: хендшейк прокси (HTTP CONNECT / SOCKS5 CONNECT /
+    /// SOCKS5 UDP ASSOCIATE) не завершился за бюджет
+    /// [`basic_dial::HANDSHAKE_TIMEOUT`](5s — паритет эталонного
+    /// `DefaultTCPTimeout`, охватывающего диал ЦЕЛИКОМ с
+    /// хендшейком: mihomo `tunnel/tunnel.go:581-584`). Прежняя
+    /// форма: подключившийся, но не отвечающий прокси мог
+    /// задержать синхронный насос TUN (дедлайна на чтении ответа
+    /// хендшейка не было).
+    HandshakeTimeout,
     /// The target host could not be represented as a protocol wire address
     /// (VLESS/VMess), or the TLS SNI name is not a valid domain.
     InvalidTarget,
@@ -1074,6 +1083,9 @@ impl std::fmt::Display for ConnectError {
             Self::Xudp(err) => write!(f, "vless xudp session failed: {err}"),
             Self::Encryption(err) => write!(f, "vless encryption failed: {err}"),
             Self::Random => f.write_str("random selection of transport parameters failed (CSPRNG)"),
+            Self::HandshakeTimeout => {
+                f.write_str("the proxy handshake did not complete within the budget")
+            }
             Self::InvalidTarget => f.write_str("target host is not a valid proxy address"),
             Self::MissingField(path) => write!(f, "config field is required: {path}"),
             Self::InvalidField(path) => write!(f, "config field has invalid type/format: {path}"),

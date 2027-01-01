@@ -430,21 +430,56 @@ async fn upgrade_tls(
 /// контракт крейта).
 ///
 /// UDP-пути НЕТ (паритет — модуль-док: `SupportUDP()` эталона false).
+///
+/// AUD-T3A-04: фаза ПОСЛЕ диала (TLS-апгрейд + CONNECT-хендшейк)
+/// ограничена бюджетом [`HANDSHAKE_TIMEOUT`](crate::basic_dial::HANDSHAKE_TIMEOUT)
+/// — паритет эталонного контекста `DefaultTCPTimeout`
+/// (tunnel.go:581-584: диал ЦЕЛИКОМ с хендшейком в 5s); подключившийся,
+/// но не завершающий хендшейк прокси отказывает бюджетом, НЕ
+/// задерживая синхронный насос TUN.
 pub async fn connect_http(
     spec: &HttpNodeSpec,
     tls: Option<Arc<ClientConfig>>,
     node_resolver: Option<&NodeResolver>,
 ) -> Result<HttpStream, ConnectError> {
+    connect_http_with_budget(
+        spec,
+        tls,
+        node_resolver,
+        crate::basic_dial::HANDSHAKE_TIMEOUT,
+    )
+    .await
+}
+
+/// [`connect_http`] с ИНЪЕКТИРУЕМЫМ бюджетом фазы после диала
+/// (тестируемая серцевина — домашний паттерн инъектируемого
+/// дедлайна, прецедент `LazyTfoStream::timeout`).
+async fn connect_http_with_budget(
+    spec: &HttpNodeSpec,
+    tls: Option<Arc<ClientConfig>>,
+    node_resolver: Option<&NodeResolver>,
+    budget: std::time::Duration,
+) -> Result<HttpStream, ConnectError> {
     // Цель: паритет `net.JoinHostPort` (формат — крейт).
     let target = aeris_http_proxy::format_connect_target(&spec.target.host, spec.target.port)
         .map_err(ConnectError::HttpProxy)?;
     let stream = dial_node_stream(spec, node_resolver).await?;
-    let mut stream = upgrade_tls(spec, stream, tls.as_ref()).await?;
     let auth = spec.credentials()?;
-    aeris_http_proxy::handshake_connect(&mut stream, &target, auth.as_ref(), &spec.headers)
-        .await
-        .map_err(ConnectError::HttpProxy)?;
-    Ok(stream)
+    // AUD-T3A-04: бюджет покрывает ВСЮ фазу после успешного TCP-диала
+    // (TLS-апгрейд + обмен CONNECT) — после коннекта дедлайна не
+    // было, мёртвый прокси держал бы `block_on` пампа.
+    let phase = tokio::time::timeout(budget, async {
+        let mut upgraded = upgrade_tls(spec, stream, tls.as_ref()).await?;
+        aeris_http_proxy::handshake_connect(&mut upgraded, &target, auth.as_ref(), &spec.headers)
+            .await
+            .map_err(ConnectError::HttpProxy)?;
+        Ok(upgraded)
+    })
+    .await;
+    match phase {
+        Ok(inner) => inner,
+        Err(_elapsed) => Err(ConnectError::HandshakeTimeout),
+    }
 }
 
 #[cfg(test)]
@@ -621,5 +656,47 @@ mod tests {
         entry["skip-cert-verify"] = serde_json::json!(true);
         let spec = HttpNodeSpec::from_proxy_json(&entry, target()).expect("spec");
         assert!(spec.tls_overrides_active());
+    }
+
+    /// AUD-T3A-04 регрессия: подключившийся, но НЕ завершающий
+    /// CONNECT-хендшейк прокси отказывается бюджетом (паритет
+    /// `DefaultTCPTimeout` — tunnel.go:581-584: диал ЦЕЛИКОМ с
+    /// хендшейком в контексте). ДО фикса: после успешного TCP-
+    /// коннекта дедлайна на чтении ответа НЕТ — синхронный насос
+    /// TUN (`block_on`) задерживался мёртвым прокси.
+    #[tokio::test]
+    async fn a_dead_proxy_refuses_the_connect_handshake_by_budget() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        // Пир ПРИНИМАЕТ соединение, но ответа не даёт (держит его).
+        let holder = tokio::spawn(async move {
+            if let Ok((_stream, _peer)) = listener.accept().await {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+        });
+
+        let mut entry = base();
+        entry["server"] = serde_json::json!(addr.ip().to_string());
+        entry["port"] = serde_json::json!(addr.port());
+        let spec = HttpNodeSpec::from_proxy_json(&entry, target()).expect("spec");
+
+        // Малый бюджет — важна ПОВЕРХНОСТЬ поведения, не величина
+        // продакшен-константы (5s — паритет эталона).
+        let start = std::time::Instant::now();
+        let result =
+            connect_http_with_budget(&spec, None, None, std::time::Duration::from_millis(150))
+                .await;
+        assert!(result.is_err(), "бюджет обязан отказать");
+        if let Err(err) = result {
+            assert!(matches!(err, ConnectError::HandshakeTimeout), "{err}");
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "отказ в пределах бюджета: {:?}",
+            start.elapsed()
+        );
+        holder.abort();
     }
 }

@@ -379,19 +379,53 @@ async fn upgrade_tls(
 
 /// Установить SOCKS5 TCP-сессию (CONNECT) до `spec`: резолв → TCP-диал →
 /// [TLS] → хендшейк. Возвращает пост-хендшейк стрим (сырые байты цели).
+///
+/// AUD-T3A-04: фаза ПОСЛЕ диала (TLS-апгрейд + хендшейк) ограничена
+/// бюджетом [`HANDSHAKE_TIMEOUT`](crate::basic_dial::HANDSHAKE_TIMEOUT)
+/// — паритет эталонного контекста `DefaultTCPTimeout`
+/// (tunnel.go:581-584: диал ЦЕЛИКОМ с хендшейком в 5s); подключившийся,
+/// но не завершающий хендшейк прокси отказывает бюджетом, НЕ
+/// задерживая синхронный насос TUN.
 pub async fn connect_socks5(
     spec: &Socks5NodeSpec,
     tls: Option<Arc<ClientConfig>>,
     node_resolver: Option<&NodeResolver>,
 ) -> Result<Socks5Stream, ConnectError> {
+    connect_socks5_with_budget(
+        spec,
+        tls,
+        node_resolver,
+        crate::basic_dial::HANDSHAKE_TIMEOUT,
+    )
+    .await
+}
+
+/// [`connect_socks5`] с ИНЪЕКТИРУЕМЫМ бюджетом фазы после диала
+/// (тестируемая серцевина — домашний паттерн инъектируемого
+/// дедлайна, прецедент `LazyTfoStream::timeout`).
+async fn connect_socks5_with_budget(
+    spec: &Socks5NodeSpec,
+    tls: Option<Arc<ClientConfig>>,
+    node_resolver: Option<&NodeResolver>,
+    budget: std::time::Duration,
+) -> Result<Socks5Stream, ConnectError> {
     let target = socks5_target_address(&spec.target)?;
     let stream = dial_node_stream(spec, node_resolver).await?;
-    let mut stream = upgrade_tls(spec, stream, tls.as_ref()).await?;
     let user = spec.credentials()?;
-    aeris_socks5::handshake_connect(&mut stream, &target, user.as_ref())
-        .await
-        .map_err(ConnectError::Socks5)?;
-    Ok(stream)
+    // AUD-T3A-04: бюджет покрывает ВСЮ фазу после успешного TCP-
+    // диала (TLS-апгрейд + обмен SOCKS5).
+    let phase = tokio::time::timeout(budget, async {
+        let mut upgraded = upgrade_tls(spec, stream, tls.as_ref()).await?;
+        aeris_socks5::handshake_connect(&mut upgraded, &target, user.as_ref())
+            .await
+            .map_err(ConnectError::Socks5)?;
+        Ok(upgraded)
+    })
+    .await;
+    match phase {
+        Ok(inner) => inner,
+        Err(_elapsed) => Err(ConnectError::HandshakeTimeout),
+    }
 }
 
 /// Установить SOCKS5 UDP-ассоциацию (UDP ASSOCIATE) до `spec`: резолв →
@@ -399,10 +433,33 @@ pub async fn connect_socks5(
 ///
 /// Treбует флага `udp` узла (прецедент [`crate::trojan::connect_trojan_udp`]:
 /// UDP-ассоциации резолвятся только на нодах с UDP).
+///
+/// AUD-T3A-04: фаза ПОСЛЕ диала (TLS-апгрейд + ASSOCIATE-обмен)
+/// ограничена тем же бюджетом [`HANDSHAKE_TIMEOUT`](crate::basic_dial::HANDSHAKE_TIMEOUT)
+/// (эталон: UDP-путь — `DefaultUDPTimeout = DefaultTCPTimeout`,
+/// tunnel.go:473-475).
 pub async fn connect_socks5_udp(
     spec: &Socks5NodeSpec,
     tls: Option<Arc<ClientConfig>>,
     node_resolver: Option<&NodeResolver>,
+) -> Result<Socks5UdpSession, ConnectError> {
+    connect_socks5_udp_with_budget(
+        spec,
+        tls,
+        node_resolver,
+        crate::basic_dial::HANDSHAKE_TIMEOUT,
+    )
+    .await
+}
+
+/// [`connect_socks5_udp`] с ИНЪЕКТИРУЕМЫМ бюджетом фазы после диала
+/// (тестируемая серцевина — прецедент
+/// [`connect_socks5_with_budget`]).
+async fn connect_socks5_udp_with_budget(
+    spec: &Socks5NodeSpec,
+    tls: Option<Arc<ClientConfig>>,
+    node_resolver: Option<&NodeResolver>,
+    budget: std::time::Duration,
 ) -> Result<Socks5UdpSession, ConnectError> {
     if !spec.udp {
         return Err(ConnectError::Unsupported(
@@ -411,11 +468,22 @@ pub async fn connect_socks5_udp(
     }
     let target = socks5_target_address(&spec.target)?;
     let stream = dial_node_stream(spec, node_resolver).await?;
-    let mut stream = upgrade_tls(spec, stream, tls.as_ref()).await?;
     let user = spec.credentials()?;
-    let reply = aeris_socks5::handshake_udp_associate(&mut stream, user.as_ref())
-        .await
-        .map_err(ConnectError::Socks5)?;
+    // AUD-T3A-04: бюджет покрывает ВСЮ фазу после успешного TCP-
+    // диала (TLS-апгрейд + ASSOCIATE-обмен); стрим возвращается
+    // ИЗ фазы (владельцем сессии он становится после хендшейка).
+    let phase = tokio::time::timeout(budget, async {
+        let mut upgraded = upgrade_tls(spec, stream, tls.as_ref()).await?;
+        let reply = aeris_socks5::handshake_udp_associate(&mut upgraded, user.as_ref())
+            .await
+            .map_err(ConnectError::Socks5)?;
+        Ok((upgraded, reply))
+    })
+    .await;
+    let (stream, reply) = match phase {
+        Ok(inner) => inner?,
+        Err(_elapsed) => return Err(ConnectError::HandshakeTimeout),
+    };
 
     // Серверный IP для подмены unspecified-привязки (паритет mihomo
     // `resolveUDPAddr(ctx, "udp", ss.Addr(), C.IPv4Prefer)` — отдельный
@@ -692,5 +760,88 @@ mod tests {
         entry["skip-cert-verify"] = serde_json::json!(true);
         let spec = Socks5NodeSpec::from_proxy_json(&entry, target()).expect("spec");
         assert!(spec.tls_overrides_active());
+    }
+
+    /// AUD-T3A-04 регрессия: подключившийся, но НЕ завершающий
+    /// SOCKS5-хендшейк прокси отказывается бюджетом (паритет
+    /// `DefaultTCPTimeout` — tunnel.go:581-584). ДО фикса: после
+    /// успешного TCP-коннекта дедлайна на чтении ответа НЕТ —
+    /// синхронный насос TUN (`block_on`) задерживался мёртвым
+    /// прокси.
+    #[tokio::test]
+    async fn a_dead_proxy_refuses_the_socks5_handshake_by_budget() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        // Пир ПРИНИМАЕТ соединение, но ответа не даёт (держит его).
+        let holder = tokio::spawn(async move {
+            if let Ok((_stream, _peer)) = listener.accept().await {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+        });
+
+        let mut entry = base();
+        entry["server"] = serde_json::json!(addr.ip().to_string());
+        entry["port"] = serde_json::json!(addr.port());
+        let spec = Socks5NodeSpec::from_proxy_json(&entry, target()).expect("spec");
+
+        // Малый бюджет — важна ПОВЕРХНОСТЬ поведения, не величина
+        // продакшен-константы (5s — паритет эталона).
+        let start = std::time::Instant::now();
+        let result =
+            connect_socks5_with_budget(&spec, None, None, std::time::Duration::from_millis(150))
+                .await;
+        assert!(result.is_err(), "бюджет обязан отказать");
+        if let Err(err) = result {
+            assert!(matches!(err, ConnectError::HandshakeTimeout), "{err}");
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "отказ в пределах бюджета: {:?}",
+            start.elapsed()
+        );
+        holder.abort();
+    }
+
+    /// AUD-T3A-04 регрессия (UDP ASSOCIATE): мёртвый прокси
+    /// отказывается бюджетом и на ASSOCIATE-обмене (эталон:
+    /// `DefaultUDPTimeout = DefaultTCPTimeout`, tunnel.go:473-475).
+    #[tokio::test]
+    async fn a_dead_proxy_refuses_the_udp_associate_by_budget() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let holder = tokio::spawn(async move {
+            if let Ok((_stream, _peer)) = listener.accept().await {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+        });
+
+        let mut entry = base();
+        entry["server"] = serde_json::json!(addr.ip().to_string());
+        entry["port"] = serde_json::json!(addr.port());
+        entry["udp"] = serde_json::json!(true);
+        let spec = Socks5NodeSpec::from_proxy_json(&entry, target()).expect("spec");
+
+        let start = std::time::Instant::now();
+        let result = connect_socks5_udp_with_budget(
+            &spec,
+            None,
+            None,
+            std::time::Duration::from_millis(150),
+        )
+        .await;
+        assert!(result.is_err(), "бюджет обязан отказать");
+        if let Err(err) = result {
+            assert!(matches!(err, ConnectError::HandshakeTimeout), "{err}");
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "отказ в пределах бюджета: {:?}",
+            start.elapsed()
+        );
+        holder.abort();
     }
 }
