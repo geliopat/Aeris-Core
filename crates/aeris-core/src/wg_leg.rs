@@ -755,6 +755,14 @@ impl WgLegCore {
 /// принадлежит транспорту сессии несущего (`WgCarrierBridge`),
 /// `set_endpoint` которого типизированно отказывает — ре-резолв
 /// каскадной ноги невозможен (носитель владения).
+///
+/// D-73 срез 2б: поля `remote_dns`/`dns` УДАЛЕНЫ — ветка прямого
+/// remote-dns резолва пере-резолва (BootstrapResolver НАПРЯМУМ мимо
+/// туннеля) отвергнута (иная интерпретация паритета); порядок
+/// ветвей унифицирован: литерал → шов → система (образец —
+/// `resolve_peer_ip`, carrier_dialer). Гейт `remote-dns-resolve`
+/// консумируется DNS-привязкой WG-ноги (aeris-core `wg_dns_binding`,
+/// срез 2в) — на пере-резолв эндпоинта НЕ влияет.
 #[derive(Clone, Debug)]
 pub struct EndpointRefresh {
     /// Домен (или литерал) хоста эндпоинта WG-сервера.
@@ -763,12 +771,6 @@ pub struct EndpointRefresh {
     pub port: u16,
     /// Интервал пере-резолва (`refresh-server-ip-interval`, секунды).
     pub interval: Duration,
-    /// `remote-dns-resolve` (12-47A P7-A2): резолв через
-    /// [`EndpointRefresh::dns`]-цепочку вместо системного пути.
-    pub remote_dns: bool,
-    /// `dns`: listed-неймсерверы plain-DNS грамматик консумента
-    /// (aeris-connect спека); пустой список → системный путь.
-    pub dns: Vec<SocketAddr>,
 }
 
 /// Опции ноги (явные; конфиг-проводка полей ноды — 12-17-iv).
@@ -943,31 +945,21 @@ impl WgLegCore {
     }
 }
 
-/// Цель пере-резолва эндпоинта (12-47A P7-A3 + A2-грамматика):
-/// listed-цепочка неймсерверов (`remote-dns-resolve`), нодный резолвер
-/// (M-15б-2a — паритет `ProxyServerHostResolver` @ executor.go:290-294)
-/// либо системный std-путь с IPv4-приоритетом (нога IPv4 — прецедент
-/// `carrier_dialer::resolve_peer_ip`). Порядок ветвей: явная
-/// нод-специфичная `remote-dns`-конфигурация ПЕРВА (детерминизм ноги),
-/// затем литерал, затем шов, затем система. Блокирующий std IO —
-/// легален только на потоке-драйвере (выделенный std::thread).
+/// Цель пере-резолва эндпоинта (12-47A P7-A3; D-73 срез 2б —
+/// унифицированный порядок): литерал → нодный резолвер (M-15б-2a —
+/// паритет `ProxyServerHostResolver` @ executor.go:290-294) →
+/// системный std-путь с IPv4-приоритетом (нога IPv4 — прецедент
+/// `carrier_dialer::resolve_peer_ip`). Ветка прямого remote-dns
+/// резолва (BootstrapResolver НАПРЯМУМ мимо туннеля) УДАЛЕНА — иная
+/// интерпретация паритета отвергнута (D-73 п.1); гейт
+/// `remote-dns-resolve` консумируется DNS-привязкой WG-ноги
+/// (`wg_dns_binding`, срез 2в) — на пере-резолв эндпоинта НЕ влияет.
+/// Блокирующий std IO — легален только на потоке-драйвере
+/// (выделенный std::thread).
 fn resolve_refresh_target(
     plan: &EndpointRefresh,
     node_resolver: Option<&dyn NodeResolver>,
 ) -> io::Result<SocketAddr> {
-    if plan.remote_dns && !plan.dns.is_empty() {
-        // Бутстрап-консумент (aeris-dns): A-записи (IPv4) — граница
-        // ноги; v6-таргет отфильтруется системным путём ниже.
-        return aeris_dns::BootstrapResolver::new(plan.dns.clone())
-            .resolve(&plan.host, plan.port)
-            .map(|resolved| resolved.addr)
-            .map_err(|err| {
-                io::Error::new(
-                    io::ErrorKind::AddrNotAvailable,
-                    format!("wg leg: bootstrap refresh: {err}"),
-                )
-            });
-    }
     if let Ok(ip) = plan.host.parse::<IpAddr>() {
         // Литерал — short-circuit (прецедент bootstrap/resolve_peer_ip).
         return Ok(SocketAddr::new(ip, plan.port));
@@ -1569,8 +1561,6 @@ mod tests {
             host: "192.0.2.7".to_owned(),
             port: 51820,
             interval: Duration::from_secs(1800),
-            remote_dns: false,
-            dns: Vec::new(),
         });
         core.refresh_endpoint();
         assert_eq!(core.stats.endpoint_swaps, 1);
@@ -1855,9 +1845,11 @@ mod tests {
         assert_eq!(snap.stats.udp_opened, 1);
     }
 
-    /// M-15б-2a (срез 15): пере-резолв эндпоинта — порядок ветвей
-    /// `remote-dns` → литерал → НОДНЫЙ РЕЗОЛВЕР → система (паритет
-    /// `ProxyServerHostResolver` @ executor.go:290-294).
+    /// M-15б-2a (срез 15); D-73 срез 2б (унифицированный порядок):
+    /// пере-резолв эндпоинта — порядок ветвей литерал → НОДНЫЙ
+    /// РЕЗОЛВЕР → система (паритет `ProxyServerHostResolver` @
+    /// executor.go:290-294); ветка прямого remote-dns резолва
+    /// УДАЛЕНА (иная интерпретация отвергнута — D-73 п.1).
     #[test]
     fn refresh_target_node_resolver_seam_ordering() {
         /// Фейковый шов нодного резолвера (детерминизм без сети).
@@ -1873,8 +1865,6 @@ mod tests {
             host: "wg-endpoint.example".to_owned(),
             port: 51820,
             interval: Duration::from_secs(30),
-            remote_dns: false,
-            dns: Vec::new(),
         };
         let fake = FakeNodeResolver(SocketAddr::from(([203, 0, 113, 9], 51820)));
         // Шов поставлен → адрес ИЗ ШВА (системный путь НЕ консумируется).

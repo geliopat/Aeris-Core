@@ -668,6 +668,16 @@ pub struct PipelineStats {
     pub tcp_sessions_closed: u64,
     /// TCP dial failures (the payload drops).
     pub tcp_dial_errors: u64,
+    /// TCP-резолв WG-цели отказал при АКТИВНОЙ привязке WG-ноги
+    /// (D-73 срез 2в — паритет `DialContext` @ wireguard.go:817-841):
+    /// нога привязана (гейт ON + непустой `dns`), домен в metadata —
+    /// резолв нодным резолвером привязки ПЕРЕД диалом прокси-ноги;
+    /// провал — payload дропается fail-closed (тихого фолбэка на
+    /// адрес датаграммы НЕТ — дисциплина
+    /// [`WgTargetResolver`](crate::wg_dns_binding::WgTargetResolver),
+    /// зеркало счётчика DNS-1
+    /// [`PipelineStats::tcp_direct_dns_errors`]).
+    pub tcp_wg_dns_errors: u64,
     /// TCP proxy write failures (the session closes).
     pub tcp_write_errors: u64,
     /// TCP proxy read failures (the session closes).
@@ -737,6 +747,13 @@ pub struct PipelineStats {
     pub udp_sessions_closed: u64,
     /// UDP dial failures (the datagram drops).
     pub udp_dial_errors: u64,
+    /// UDP-резолв WG-цели отказал при АКТИВНОЙ привязке WG-ноги
+    /// (D-73 срез 2в — TCP-зеркало
+    /// [`PipelineStats::tcp_wg_dns_errors`]; паритет `ResolveUDP` @
+    /// wireguard.go:862-875): привязанная нога, домен в metadata —
+    /// резолв ПЕРЕД диалом; провал — даттограмма дропается
+    /// fail-closed (AGENTS §2 — no silent drops).
+    pub udp_wg_dns_errors: u64,
     /// UDP proxy send failures (the path closes).
     pub udp_send_errors: u64,
     /// UDP response read failures (the path closes).
@@ -956,6 +973,17 @@ pub struct Pipeline<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup = NoHostLo
     /// счётчиком ([`PipelineStats::tcp_direct_dns_errors`] /
     /// `udp_direct_dns_errors`).
     direct_resolver: Option<Arc<dyn crate::dns_pipeline::DirectTargetResolver>>,
+    /// Шов резолва WG-цели (D-73 срез 2в — паритет
+    /// `ResolveUDP`/`DialContext` @ wireguard.go:817-875): `None` —
+    /// шов не инъецирован, форма НЕ меняется (нога едет адресом
+    /// датаграммы — регрессионная дисциплина 12-14). `Some` — если
+    /// прокси-нога ПРИВЯЗАНА (WG-нога: гейт ON + непустой `dns`) и в
+    /// metadata есть домен, имя резолвится нодным резолвером привязки
+    /// ПЕРЕД диалом прокси-ноги (диал остаётся IP-based — D-65 п.5:
+    /// резолв-ПЕРЕД-диалом, НЕ re-dial); нога НЕ привязана — форма
+    /// НЕ меняется; провал резолва — fail-closed со счётчиком
+    /// ([`PipelineStats::tcp_wg_dns_errors`] / `udp_wg_dns_errors`).
+    wg_target_resolver: Option<Arc<dyn crate::wg_dns_binding::WgTargetResolver>>,
     /// Индекс UDP-способности имён (срез 12-45 P8 — паритет mihomo
     /// `tunnel.go:691-694`): UDP-поток, чья цель не способна нести
     /// UDP, ПРОПУСКАЕТ правило (разбор продолжается — НЕ отказ).
@@ -999,6 +1027,7 @@ impl<D: ProxyDialer, X: DirectDialer> Pipeline<D, X, NoHostLookup> {
             process_lookup: None,
             find_process: FindProcessMode::default(),
             direct_resolver: None,
+            wg_target_resolver: None,
             udp_support: UdpSupportIndex::new(),
         }
     }
@@ -1034,6 +1063,7 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
             find_process: self.find_process,
             dns_router_hook: self.dns_router_hook,
             direct_resolver: self.direct_resolver,
+            wg_target_resolver: self.wg_target_resolver,
             udp_support: self.udp_support,
         }
     }
@@ -1152,6 +1182,31 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
         self.direct_resolver = Some(resolver);
     }
 
+    /// Install the WG-target resolution seam (D-73 срез 2в — паритет
+    /// `ResolveUDP`/`DialContext` @ wireguard.go:817-875; слот через
+    /// `Arc` — дисциплина слота 12-14-ii, НЕ дженерик-расширение
+    /// `Pipeline<D,X,H>`). LIVE-проводка —
+    /// `WorkerSession::install_wg_target_resolver` (`tun_direction`,
+    /// после композиции); офлайн-тесты — напрямую.
+    #[must_use]
+    pub fn with_wg_target_resolver(
+        mut self,
+        resolver: Arc<dyn crate::wg_dns_binding::WgTargetResolver>,
+    ) -> Self {
+        self.wg_target_resolver = Some(resolver);
+        self
+    }
+
+    /// Set the WG-target resolution seam in place (прод-проводка —
+    /// мутабельная форма после композиции, прецедент
+    /// [`Pipeline::set_direct_resolver`]).
+    pub fn set_wg_target_resolver(
+        &mut self,
+        resolver: Arc<dyn crate::wg_dns_binding::WgTargetResolver>,
+    ) {
+        self.wg_target_resolver = Some(resolver);
+    }
+
     /// Адрес диала DIRECT-ноги (срез 12-43d DNS-1): шов АКТИВЕН и в
     /// metadata есть домен → имя резолвится швом (паритет
     /// `DirectHostResolver` — direct.go:70-71); иначе — адрес
@@ -1167,6 +1222,36 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
     fn direct_dst(&self, domain: Option<&str>, fallback: IpAddr) -> Option<IpAddr> {
         match (self.direct_resolver.as_ref(), domain) {
             (Some(resolver), Some(host)) => resolver.resolve_direct(host).ok(),
+            _ => Some(fallback),
+        }
+    }
+
+    /// Адрес диала прокси-ноги (D-73 срез 2в — паритет
+    /// `DialContext`/`ResolveUDP` @ wireguard.go:817-875): шов
+    /// АКТИВЕН и в metadata есть домен → имя резолвится нодным
+    /// резолвером ПРИВЯЗКИ WG-ноги ПЕРЕД диалом прокси-ноги; нога
+    /// НЕ привязана (гейт OFF / пустой `dns` / не-WG-нода) — адрес
+    /// датаграммы как прежде (нулевое изменение формы). `None` —
+    /// привязанная нога: резолв ОТКАЗАЛ (fail-closed на вызывающей
+    /// стороне: счётчик + дроп; тихого фолбэка на адрес датаграммы
+    /// при активном шве НЕТ — дисциплина [`WgTargetResolver`]).
+    ///
+    /// Документированная аппроксимация паритета: эталон
+    /// перерезолвляет при `!metadata.Resolved() || w.resolver !=
+    /// nil`; Aeris не моделирует «resolved»-флаг — при АКТИВНОЙ
+    /// привязке и домене перерезолв ВСЕГДА (зеркало дисциплины
+    /// DNS-1 [`direct_dst`]).
+    fn wg_proxy_dst(&self, proxy: &str, domain: Option<&str>, fallback: IpAddr) -> Option<IpAddr> {
+        match (self.wg_target_resolver.as_ref(), domain) {
+            (Some(resolver), Some(host)) => match resolver.resolve_wg_target(proxy, host) {
+                // Привязанная нога — адрес резолва привязки.
+                Ok(Some(ip)) => Some(ip),
+                // Прокси НЕ привязан — форма НЕ меняется.
+                Ok(None) => Some(fallback),
+                // Привязанная нога — резолв отказал (fail-closed).
+                Err(_) => None,
+            },
+            // Шва нет / домена нет — адрес датаграммы как прежде.
             _ => Some(fallback),
         }
     }
@@ -1695,7 +1780,10 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
                     }
                 }
                 RouteOutcome::Proxy(name) => {
-                    self.forward_tcp(&key, &payload, name, carry, now_ns, replies);
+                    // D-73 срез 2в: домен metadata — WG-привязка
+                    // резолвит ПЕРЕД диалом ноги при АКТИВНОЙ
+                    // привязке (паритет `DialContext`).
+                    self.forward_tcp(&key, &payload, name, carry, now_ns, replies, md.domain());
                 }
             }
         }
@@ -1723,6 +1811,14 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
     /// and evicts the cache entry; `Ok(0)` means nothing pending right
     /// now (the session stays cached — the poll phase drives idle
     /// responses).
+    ///
+    /// `too_many_arguments` — сигнатура памп-форварда выросла на один
+    /// аргумент (D-73 срез 2в: домен metadata — WG-привязка резолвит
+    /// ПЕРЕД диалом; зеркало DNS-1-профиля `forward_tcp_direct`);
+    /// прецедент дома — `worker_runtime.rs:86` (тот же профиль:
+    /// сессионная мебель + доменный шов, а не «интерфейс с раздутым
+    /// списком»).
+    #[allow(clippy::too_many_arguments)]
     fn forward_tcp<C: TcpCarry>(
         &mut self,
         key: &TcpSessionKey,
@@ -1731,10 +1827,27 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
         carry: &mut C,
         now_ns: u64,
         replies: &mut Vec<Vec<u8>>,
+        // D-73 срез 2в: домен из metadata (хост-фид/QUIC-сниффер) —
+        // при АКТИВНОЙ привязке WG-ноги резолвится ПЕРЕД диалом
+        // прокси-ноги (паритет `DialContext`); `None` — домена нет
+        // (форма прежняя).
+        domain: Option<&str>,
     ) {
         // Dial on cache miss.
         if !self.tcp_sessions.contains_key(key) {
-            let dst_ip = tcp_addr_to_ip(&key.dst);
+            // D-73 срез 2в: WG-привязка резолвит домен ПЕРЕД диалом
+            // (паритет `DialContext` @ wireguard.go:817-841); нога
+            // НЕ привязана — адрес датаграммы как прежде.
+            let dst_ip = match self.wg_proxy_dst(&proxy, domain, tcp_addr_to_ip(&key.dst)) {
+                Some(ip) => ip,
+                None => {
+                    // Fail-closed: привязанная WG-нога — резолв
+                    // отказал; payload дропается со счётчиком
+                    // (AGENTS §2 — no silent drops).
+                    self.stats.tcp_wg_dns_errors += 1;
+                    return;
+                }
+            };
             match self.dialer.dial_tcp(&proxy, dst_ip, key.dst_port) {
                 Ok(session) => {
                     self.tcp_sessions.insert(*key, session);
@@ -2167,7 +2280,10 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
                 }
             }
             RouteOutcome::Proxy(name) => {
-                self.forward_udp_proxy(&flow_key, &dg, name, replies);
+                // D-73 срез 2в: домен metadata — WG-привязка
+                // резолвит ПЕРЕД диалом ноги при АКТИВНОЙ привязке
+                // (паритет `ResolveUDP` @ wireguard.go:862-875).
+                self.forward_udp_proxy(&flow_key, &dg, name, replies, md.domain());
             }
         }
     }
@@ -2182,10 +2298,27 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
         dg: &UdpDatagram,
         proxy: String,
         replies: &mut Vec<Vec<u8>>,
+        // D-73 срез 2в: домен из metadata (хост-фид/QUIC-сниффер) —
+        // при АКТИВНОЙ привязке WG-ноги резолвится ПЕРЕД диалом
+        // прокси-ноги (паритет `ResolveUDP`); `None` — домена нет
+        // (форма прежняя).
+        domain: Option<&str>,
     ) {
         // Dial on cache miss.
         if !self.udp_sessions.contains_key(flow_key) {
-            let dst_ip = udp_addr_to_ip(&dg.dst);
+            // D-73 срез 2в: WG-привязка резолвит домен ПЕРЕД диалом
+            // (паритет `ResolveUDP` @ wireguard.go:862-875); нога
+            // НЕ привязана — адрес датаграммы как прежде.
+            let dst_ip = match self.wg_proxy_dst(&proxy, domain, udp_addr_to_ip(&dg.dst)) {
+                Some(ip) => ip,
+                None => {
+                    // Fail-closed: привязанная WG-нога — резолв
+                    // отказал; даттограмма дропается со счётчиком
+                    // (AGENTS §2 — no silent drops).
+                    self.stats.udp_wg_dns_errors += 1;
+                    return;
+                }
+            };
             match self.dialer.dial_udp(&proxy, dst_ip, dg.dst_port) {
                 Ok(session) => {
                     self.udp_sessions.insert(
@@ -4103,6 +4236,7 @@ mod tests {
             &mut harness.terminator,
             20,
             &mut replies,
+            None,
         );
         assert_eq!(pipeline.stats().tcp_sessions_opened, 1);
         assert_eq!(harness.state.borrow().tcp_writes, vec![b"second".to_vec()]);
@@ -4486,6 +4620,7 @@ mod tests {
             &mut harness.terminator,
             10,
             &mut replies,
+            None,
         );
         assert_eq!(pipeline.tcp_session_count(), 1);
         // Second forward: the cache hit reuses the session.
@@ -4496,6 +4631,7 @@ mod tests {
             &mut harness.terminator,
             10,
             &mut replies,
+            None,
         );
         // ONE dial, TWO writes (the cache discipline).
         assert_eq!(harness.state.borrow().tcp_dials.len(), 1);

@@ -252,8 +252,6 @@ impl WireGuardSession {
             &spec.config.server,
             spec.config.port,
             spec.dial.ip_version,
-            spec.remote_dns_resolve,
-            &spec.dns,
             node_resolver,
         )
         .await?;

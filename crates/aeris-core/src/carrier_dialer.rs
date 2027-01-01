@@ -44,12 +44,44 @@ use crate::tun_pipeline::{ProxyDialer, TcpProxySession, UdpProxySession};
 use crate::wg_leg::{WgLeg, WgLegError, WgTcpLeg, WgUdpLeg};
 use aeris_connect::wireguard::{WgTransport, WireGuardSession};
 use aeris_connect::{SmuxDialer, SmuxOptions, TargetSpec};
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::runtime::Handle;
+
+// ===================== D2: цикл-предохранитель бутстрапа =====================
+
+// D2 (D-73 срез 2в — ревью п.4(б)): имена WG-ног, ПОДКЛЮЧАЕМЫЕ
+// ПРЯМО СЕЙЧАС на ТЕКУЩЕМ потоке — набор посещений для
+// предохранителя рекурсивного бутстрап-цикла
+// (`CarrierDialer::ensure_leg`). Форма и граница — док модуля
+// `crate::wg_dns_binding` (раздел Edge-cases): глобальный реестр
+// имён ОТКЛОНЁН — он ложно отказал бы легитимной дупликации D3
+// (два экземпляра диалера подключают ОДНУ WG-ногу с РАЗНЫХ
+// потоков — существующее архитектурное свойство); цепочки,
+// прыгающие между потоками, гарантируются одноразовой
+// консюмпцией `pending` (второй вход = типизированный отказ
+// «unknown proxy», глубина ограничена числом WG-имён).
+thread_local! {
+    static LEG_VISITING: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+}
+
+/// RAII-pop (D2): снимает имя ноги из набора посещений потока при
+/// выходе из области попытки connect (успех ИЛИ провал — включая
+/// раскрутку на панике). Рамка отказа цикла набор НЕ трогает —
+/// имя принадлежит ВНЕШНЕЙ рамке цепочки.
+struct LegVisitGuard(String);
+
+impl Drop for LegVisitGuard {
+    fn drop(&mut self) {
+        LEG_VISITING.with(|cell| {
+            cell.borrow_mut().remove(&self.0);
+        });
+    }
+}
 
 // ===================== мост несущего (12-17-ii-b) =====================
 
@@ -371,8 +403,27 @@ impl CarrierDialer {
     /// connect — fail-closed io-ошибка (шаблон НЕ возвращается в
     /// pending: повторные попытки долбили бы DNS/handshake —
     /// контракт «fail-closed on any error»).
+    ///
+    /// D2 (D-73 срез 2в): предохранитель рекурсивного бутстрап-
+    /// цикла — набор посещаемых имён ТЕКУЩЕГО потока
+    /// ([`LEG_VISITING`], обёртка попытки connect, RAII-pop);
+    /// повторное имя в цепочке — честный отказ ДО вложенного
+    /// connect (рекурсия достижима только после среза 2а — до
+    /// него WG-имена не известны роутеру). Форма и граница — док
+    /// [`LEG_VISITING`].
     fn ensure_leg(&mut self, name: &str) -> io::Result<Arc<WgLeg>> {
         if let Some(template) = self.pending.remove(name) {
+            // D2-предохранитель: отказ следует дисциплине
+            // консюмпции (шаблон НЕ возвращается в pending —
+            // повторные попытки не долбят резолв/хендшейк).
+            let already_visiting =
+                LEG_VISITING.with(|cell| !cell.borrow_mut().insert(name.to_owned()));
+            if already_visiting {
+                return Err(io::Error::other(format!(
+                    "wg leg: recursive bootstrap cycle on '{name}' (the leg resolution depends on the leg itself)"
+                )));
+            }
+            let _visit = LegVisitGuard(name.to_owned());
             let opts = template.leg_options()?;
             let leg = match template.dialer_proxy.as_deref() {
                 // Прямая нога (прод-дефолт): резолв + сокет внутри
@@ -752,6 +803,42 @@ mod tests {
             None,
         );
         (dialer, rt)
+    }
+
+    /// D2 (D-73 срез 2в): цикл-предохранитель рекурсивного
+    /// бутстрапа — повторное имя WG-ноги НА ТЕКУЩЕМ потоке во
+    /// время подключения — честный отказ ДО вложенного connect
+    /// (сеть НЕ консумируется). Форма и граница — док
+    /// [`crate::wg_dns_binding`] (Edge-cases, D2).
+    #[test]
+    fn ensure_leg_fuses_recursive_bootstrap_cycle() {
+        let doc = document(serde_json::json!([wg_entry("wg-cycle", "127.0.0.1")]));
+        let comp = compose_nodes(&doc).expect("композиция");
+        let (mut dialer, _rt) = test_dialer(comp.wg_nodes().clone());
+        // Прим: имя уже «посещается» этим потоком (эмуляция
+        // ВНЕШНЕЙ рамки цепочки — вложенный вход в `ensure_leg`).
+        LEG_VISITING.with(|cell| {
+            cell.borrow_mut().insert("wg-cycle".to_owned());
+        });
+        // `match` вместо `expect_err`: сессия диала НЕ `Debug`.
+        let err = match dialer.dial_tcp(
+            "wg-cycle",
+            IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34)),
+            443,
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("цикл-предохранитель: ожидался честный отказ"),
+        };
+        assert!(
+            err.to_string().contains("recursive bootstrap cycle"),
+            "отказ формы цикла: {err}"
+        );
+        // RAII-дисциплина: рамка ОТКАЗА набор НЕ снимает — имя
+        // принадлежит внешней рамке (её pop — на выходе из её
+        // области connect).
+        LEG_VISITING.with(|cell| {
+            assert!(cell.borrow().contains("wg-cycle"));
+        });
     }
 
     #[test]

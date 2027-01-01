@@ -307,12 +307,15 @@ impl WgNodeTemplate {
                 .refresh_server_ip_interval
                 .filter(|secs| *secs > 0)
         {
+            // D-73 срез 2б: поля `remote_dns`/`dns` УДАЛЕНЫ — ветка
+            // прямого remote-dns резолва пере-резолва отвергнута
+            // (иная интерпретация паритета); гейт `remote-dns-resolve`
+            // консумируется DNS-привязкой WG-ноги (`wg_dns_binding`,
+            // срез 2в) — на план пере-резолва эндпоинта НЕ влияет.
             opts.endpoint_refresh = Some(crate::wg_leg::EndpointRefresh {
                 host: self.spec.config.server.clone(),
                 port: self.spec.config.port,
                 interval: std::time::Duration::from_secs(secs),
-                remote_dns: self.spec.remote_dns_resolve,
-                dns: self.spec.dns.clone(),
             });
         }
         Ok(opts)
@@ -2028,12 +2031,17 @@ mod tests {
         );
     }
 
-    /// 12-47A P7-A3: `refresh-server-ip-interval` — план пере-резолва
-    /// в опциях ноги (прямая нога); каскад (`dialer-proxy`) — `None`
-    /// (граница владения эндпоинта — докем `EndpointRefresh`).
+    /// 12-47A P7-A3; D-73 срез 2б: `refresh-server-ip-interval` — план
+    /// пере-резолва в опциях ноги (прямая нога); каскад
+    /// (`dialer-proxy`) — `None` (граница владения эндпоинта — докем
+    /// `EndpointRefresh`). Гейт `remote-dns-resolve` + `dns` на план
+    /// НЕ влияют (поля `remote_dns`/`dns` удалены — ветка прямого
+    /// remote-dns резолва отвергнута; консумент гейта — DNS-привязка
+    /// `wg_dns_binding`, срез 2в).
     #[test]
     fn wg_leg_options_carry_endpoint_refresh() {
-        // Прямая нога: план ставится (интервал + A2-материал).
+        // Прямая нога: план ставится (интервал + A2-материал); гейт ON
+        // в записи — план ОТ ТОГО ЖЕ (гейт на план не влияет).
         let mut entry = wg_entry("wg-r", false);
         entry["refresh-server-ip-interval"] = serde_json::json!(1800);
         entry["remote-dns-resolve"] = serde_json::json!(true);
@@ -2046,8 +2054,6 @@ mod tests {
         assert_eq!(plan.host, "wg.example");
         assert_eq!(plan.port, 51820);
         assert_eq!(plan.interval, std::time::Duration::from_secs(1800));
-        assert!(plan.remote_dns);
-        assert_eq!(plan.dns.len(), 1);
         // Каскад: эндпоинт принадлежит несущему — плана НЕТ.
         let mut cascaded = wg_entry("wg-c", false);
         cascaded["refresh-server-ip-interval"] = serde_json::json!(1800);

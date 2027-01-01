@@ -197,6 +197,22 @@ impl<D: ProxyDialer, X: DirectDialer> WorkerSession<D, X> {
         self.pipeline.set_direct_resolver(resolver);
     }
 
+    /// Install the WG-target resolution seam (D-73 срез 2в — паритет
+    /// `ResolveUDP`/`DialContext` @ wireguard.go:817-875: прод-
+    /// проводка `tun_direction` ставит шов ПОСЛЕ композиции, до
+    /// запуска драйвера — прецедент
+    /// [`WorkerSession::install_direct_resolver`]; делегат
+    /// [`Pipeline::set_wg_target_resolver`]). Пустая форма привязки
+    /// (нет WG-ног с гейтом ON) — шов НЕ ставится (паритет эталона:
+    /// блок `RemoteDnsResolve && len(Dns) > 0` не исполняется →
+    /// `DefaultResolver`; форма прежняя).
+    pub fn install_wg_target_resolver(
+        &mut self,
+        resolver: Arc<dyn crate::wg_dns_binding::WgTargetResolver>,
+    ) {
+        self.pipeline.set_wg_target_resolver(resolver);
+    }
+
     /// Install the DNS endpoint-router swap hook (срез 12-38b, D13 —
     /// прод-проводка `tun_direction` после композиции, прецедент
     /// [`WorkerSession::install_sniffer`]; делегат

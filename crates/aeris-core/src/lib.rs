@@ -430,6 +430,11 @@ pub mod udp_support;
 // 12-17-i: WG-нога нетстака (поток → RIPS → IPv4 → WireGuardSession;
 // аудит mihomo af0c8cd6 — журнал этапа 12, PROJECT-запись WG/AWG).
 pub mod wg_leg;
+// D-73 срез 2в (п.4(б)): DNS-привязка WG-ног — неймсерверы ноды
+// `dns` консумируются ЧЕРЕЗ WG-туннель (паритет mihomo
+// `ProxyAdapter = outbound` @ wireguard.go:481-493); шов
+// потребления WG-цели — симметрия DNS-1 `direct_dst`.
+pub mod wg_dns_binding;
 // 11-1c (P3-E): the production VPN session assembly — the config →
 // RoutePlan → interface/WFP plan surfaces behind the injected host
 // probes (the pure assembly stays platform-neutral, D-54; the

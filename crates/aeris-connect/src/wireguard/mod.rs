@@ -92,20 +92,23 @@ pub struct WireGuardNodeSpec {
     /// эталоне НЕТ, `parser.go:19-23`). Консумпция — UDP-гейт TUN-
     /// слоя (`aeris-core::udp_support`, шов `tun_direction`).
     pub udp: bool,
-    /// `remote-dns-resolve` (12-47A P7-A2 — паритет `wireguard.go:90`):
-    /// резолв эндпоинта WG через listed-неймсерверы ([`Self::dns`])
-    /// вместо системного пути; weak-bool. ДИВЕРГЕНЦИЯ (задокументирована):
-    /// эталон ходит неймсерверами ЧЕРЕЗ сам WG-туннель
-    /// (ProxyAdapter=outbound, `wireguard.go:481-493`); Aeris — прямой
-    /// запрос (бутстрап-парадокс: туннель не существует до резолва
-    /// эндпоинта).
+    /// `remote-dns-resolve` (12-47A P7-A2 — паритет `wireguard.go:90`;
+    /// D-73 срез 2в): гейт DNS-привязки WG-ноги — неймсерверы
+    /// [`Self::dns`] консумируются резолвер-привязкой ноги
+    /// (aeris-core `wg_dns_binding`): запросы К неймсерверам диалятся
+    /// ЧЕРЕЗ WG-туннель (паритет `ProxyAdapter = outbound`,
+    /// `wireguard.go:481-493`); weak-bool. ДИВЕРГЕНЦИЯ П7-A2 ЗАКРЫТА
+    /// (D-73 п.1): ранняя ветка прямого резолва эндпоинта через
+    /// listed-неймсерверы удалена (иная интерпретация отвергнута) —
+    /// эндпоинт резолвится швом/системой ([`resolve_endpoint`]).
     pub remote_dns_resolve: bool,
-    /// `dns` (12-47A P7-A2 — паритет `wireguard.go:91`): список
-    /// неймсерверов для `remote-dns-resolve`. Грамматика консумента —
-    /// только plain-DNS формы (`IP` → :53, `IP:port`); прочие формы
+    /// `dns` (12-47A P7-A2 — паритет `wireguard.go:91`; D-73 срез 2в):
+    /// список неймсерверов DNS-привязки WG-ноги. Грамматика консумента
+    /// — только plain-DNS формы (`IP` → :53, `IP:port`); прочие формы
     /// эталона (домены, DoH/DoT/DoQ URL — `ParseNameServer`) —
-    /// типизированный отказ (граница задокументирована: бутстрап-
-    /// консумент Aeris — plain DNS 53).
+    /// типизированный отказ (граница задокументирована: транспорт
+    /// привязки — plain DNS 53; IPv6-адрес в списке при IPv4-грани
+    /// ноги — честный отказ транспорта, НЕ тихий фолбэк).
     pub dns: Vec<SocketAddr>,
     /// `refresh-server-ip-interval` (12-47A P7-A3 — паритет
     /// `wireguard.go:93`): секунды пере-резолва эндпоинта WG-сервера;
@@ -995,8 +998,6 @@ impl WireGuardNodeSpec {
             &self.config.server,
             self.config.port,
             self.dial.ip_version,
-            self.remote_dns_resolve,
-            &self.dns,
             // M-15б-2б: интероп-стенд (one-shot `handshake`) —
             // системный путь (шов не ставится; прод-WG — `connect`).
             None,
@@ -1131,38 +1132,26 @@ impl WireGuardNodeSpec {
 /// [`crate::basic_dial::IpVersion::select`]; empty after the family filter
 /// — честный отказ формы `ErrorNoIpAddress`).
 ///
-/// 12-47A P7-A2: при `remote-dns-resolve` + непустом `dns` — резолв
-/// через listed-неймсерверы ([`aeris_dns::BootstrapResolver`], паритет
-/// `wireguard.go:481-493`). ДИВЕРГЕНЦИЯ (задокументирована): эталон
-/// ходит неймсерверами ЧЕРЕЗ сам WG-туннель (ProxyAdapter=outbound);
-/// Aeris — прямой запрос к listed-серверам (бутстрап-парадокс: туннель
-/// не существует до резолва эндпоинта). Ответ бутстрапа — A-записи
-/// (IPv4); v6-преференция фильтруется честно (`select` → пусто →
-/// `NotFound`).
+/// D-73 срез 2б (п.4(б)): ветка прямого remote-dns резолва
+/// (`BootstrapResolver` — НАПРЯМУМ мимо туннеля) УДАЛЕНА — иная
+/// интерпретация паритета отвергнута решением владельца (D-73 п.1).
+/// Эталон (`wireguard.go:481-493`): неймсерверы ноды `dns` ходят
+/// ЧЕРЕЗ WG-туннель (ProxyAdapter=outbound) — консумент переехал в
+/// DNS-привязку WG-ноги (aeris-core `wg_dns_binding`, D-73 срез 2в);
+/// ЭНДПОИНТ резолвится швом/системой (паритет `ProxyServerHostResolver`
+/// ↔ `node_resolver`). Порядок ветвей унифицирован: **литерал → шов
+/// (нодный резолвер) → система** (образец — `resolve_peer_ip`,
+/// carrier_dialer — уже паритетный, БЕЗ remote-dns ветки). Гейт
+/// `remote-dns-resolve` на эндпоинт НЕ влияет (типизация СПЕКА — в
+/// силе, D-73 «Не затрагивается»).
 async fn resolve_endpoint(
     host: &str,
     port: u16,
     prefer: crate::basic_dial::IpVersion,
-    remote_dns: bool,
-    dns: &[SocketAddr],
     node_resolver: Option<&crate::NodeResolver>,
 ) -> Result<Vec<SocketAddr>, WireGuardConnectError> {
     let addrs: Vec<SocketAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
         vec![SocketAddr::new(ip, port)]
-    } else if remote_dns && !dns.is_empty() {
-        // BootstrapResolver — синхронный std IO (bounded: 8 s на
-        // транспорт, `aeris-dns` transports.rs); блокирующий вызов —
-        // через spawn_blocking (легальная дом-граница: вызывающий
-        // контекст — async, прецедент ECH-резолва A4.4).
-        let servers = dns.to_vec();
-        let host = host.to_owned();
-        let resolved = tokio::task::spawn_blocking(move || {
-            aeris_dns::BootstrapResolver::new(servers).resolve(&host, port)
-        })
-        .await
-        .map_err(|_| WireGuardConnectError::Resolve(std::io::ErrorKind::Other))?
-        .map_err(|_| WireGuardConnectError::Resolve(std::io::ErrorKind::NotFound))?;
-        vec![resolved.addr]
     } else if let Some(resolver) = node_resolver {
         // M-15б-2б: шов нодного резолвера (паритет
         // `ProxyServerHostResolver` @ executor.go:290-294) —
@@ -1226,8 +1215,11 @@ mod tests {
     #[tokio::test]
     async fn resolve_endpoint_seam_answers_and_literal_short_circuits() {
         // M-15б-2б (паритет `ProxyServerHostResolver` @
-        // executor.go:290-294): порядок ветвей — литерал →
-        // remote-dns → шов → система.
+        // executor.go:290-294); D-73 срез 2б: порядок ветвей
+        // унифицирован — литерал → шов → система (ветка прямого
+        // remote-dns резолва УДАЛЕНА — иная интерпретация
+        // отвергнута; консумент гейта переехал в DNS-привязку
+        // WG-ноги, aeris-core `wg_dns_binding`).
         let calls: std::sync::Arc<std::sync::Mutex<Vec<(String, u16)>>> =
             std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let recorder = std::sync::Arc::clone(&calls);
@@ -1246,8 +1238,6 @@ mod tests {
             "203.0.113.9",
             51820,
             crate::basic_dial::IpVersion::DualStack,
-            false,
-            &[],
             Some(&seam),
         )
         .await
@@ -1265,8 +1255,6 @@ mod tests {
             "aeris-wg-seam.invalid",
             51820,
             crate::basic_dial::IpVersion::DualStack,
-            false,
-            &[],
             Some(&seam),
         )
         .await
@@ -1285,30 +1273,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_endpoint_remote_dns_without_list_falls_to_seam() {
-        // `remote-dns-resolve: true` но ПУСТОЙ `dns` — ветка
-        // remote-dns НЕ активна (условие `remote_dns &&
-        // !dns.is_empty()` — ветка ПЕРЕД швом): резолвит шов.
+    async fn resolve_endpoint_gate_does_not_affect_endpoint() {
+        // D-73 срез 2б (ревью D4 — окно мёртвой ветви закрыто
+        // 2б+2в вместе): гейт `remote-dns-resolve` + непустой `dns`
+        // НЕ влияют на резолв ЭНДПОИНТА — эндпоинт всё равно швом
+        // (порядок литерал → шов → система; прямой remote-dns
+        // ветки БОЛЬШЕ НЕТ). Гейт консумируется DNS-привязкой ноги
+        // (aeris-core `wg_dns_binding`) — проверка на уровне сессии:
+        // спека с гейтом ON резолвит эндпоинт ШВОМ (неймсерверы
+        // в резолве эндпоинта НЕ консумируются).
+        let spec = WireGuardNodeSpec::from_proxy_json(&wg_json(serde_json::json!({
+            "server": "aeris-wg-gate.invalid",
+            "remote-dns-resolve": true,
+            "dns": ["9.9.9.9"],
+        })))
+        .expect("спека WG с гейтом");
+        assert!(spec.remote_dns_resolve);
+        assert_eq!(spec.dns.len(), 1);
         let seam: crate::NodeResolver = std::sync::Arc::new(|_host: &str, port: u16| {
             Ok(vec![SocketAddr::from((
                 std::net::Ipv4Addr::LOCALHOST,
                 port,
             ))])
         });
-        let addrs = resolve_endpoint(
-            "aeris-wg-remotedns-empty.invalid",
-            51820,
-            crate::basic_dial::IpVersion::DualStack,
-            true,
-            &[],
-            Some(&seam),
-        )
-        .await
-        .expect("шов при пустом remote-dns-списке");
-        assert_eq!(
-            addrs,
-            vec![SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 51820))]
-        );
+        let session = WireGuardSession::connect(&spec, Some(&seam))
+            .await
+            .expect("гейт не влияет: эндпоинт резолвится швом");
+        drop(session);
     }
 
     #[tokio::test]
@@ -1320,8 +1311,6 @@ mod tests {
             "aeris-wg-seam-empty.invalid",
             51820,
             crate::basic_dial::IpVersion::DualStack,
-            false,
-            &[],
             Some(&empty),
         )
         .await
@@ -1340,8 +1329,6 @@ mod tests {
             "aeris-wg-seam-family.invalid",
             51820,
             crate::basic_dial::IpVersion::V4Only,
-            false,
-            &[],
             Some(&mixed),
         )
         .await

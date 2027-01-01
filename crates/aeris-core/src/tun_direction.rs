@@ -634,6 +634,12 @@ fn run_session(
     let router_clone: Arc<crate::dns_endpoint_router::DnsEndpointRouter> = Arc::clone(&dns_router);
     let router_seam: Arc<dyn aeris_dns::EndpointRouter> = router_clone;
     injections.endpoint_router = Some(router_seam);
+    // D-73 срез 2в (п.4(б)): ресурсы DNS-привязки WG-ног — те же
+    // инъекции, что у роутера (прецедент (3a): bootstrap Clone,
+    // tls Arc-клон). `injections` консумируется `assemble_dns`
+    // (шаг (3)) — клон живёт до секции швов (сборка привязки).
+    let wg_bind_bootstrap = injections.bootstrap.clone();
+    let wg_bind_tls = Arc::clone(&injections.tls);
     // (3a2) DIRECT-target резолвер (срез 12-43d DNS-1 — паритет
     // `DirectHostResolver` @ executor.go:296-300): выделенный
     // `direct-nameserver`, ПУСТОЙ — `nameserver`. Гейт паритета:
@@ -948,6 +954,19 @@ fn run_session(
             node_resolver.clone(),
         ),
     );
+    // D-73 срез 2в (п.4(б)): ресурсы СОБСТВЕННОГО диалера
+    // привязки WG-ног (ревью D3 — мутабельный диалер пайплайна и
+    // роутера НЕ шарится): КЛОНЫ до консюма роутерной секцией
+    // (та же дисциплина клона, что у главного диалера выше);
+    // сборка привязки — перед композицией (5a0a), инсталляция —
+    // в секции швов (5a0c2).
+    let bind_nodes = nodes.clone();
+    let bind_transport = transport.clone();
+    let bind_tls = Arc::clone(&tls);
+    let bind_vless_seam = vless_seam.clone();
+    let bind_pools = Arc::clone(&pools);
+    let bind_vless_carriers = vless_carriers.clone();
+    let bind_node_resolver = node_resolver.clone();
     // (4a) СОБСТВЕННЫЙ диалер роутера (срез 12-38b — владение:
     // мутабельный диалер пайплайна НЕ шарится; роутер диалится из
     // pump-потока DNS-запросов). M-16а: та же роутерная форма
@@ -1126,7 +1145,11 @@ fn run_session(
     // AnyTLS-носитель; M-16д: + Hysteria2-носитель; M-16е: +
     // TUIC-носитель; паритет-фоллоу-аут 1а: + SOCKS5-носитель;
     // паритет-фоллоу-аут 1б: + HTTP-носитель (та же диспетч-форма
-    // роутера).
+    // роутера). D-73 срез 2а (п.4(б)): + WG-имена — WG-ноги в
+    // диал-поверхности обоих диалеров (главный + роутерный);
+    // именованная WG-цель DNS-эндпоинта обязана быть известна
+    // (дисциплина всех семейств — латентная несогласованность
+    // закрыта: WG-нога диалится → обязана быть известна).
     let mut known_nodes: std::collections::HashSet<String> =
         composition.nodes().keys().cloned().collect();
     known_nodes.extend(ss_nodes.keys().cloned());
@@ -1137,7 +1160,33 @@ fn run_session(
     known_nodes.extend(tuic_nodes.keys().cloned());
     known_nodes.extend(socks5_nodes.keys().cloned());
     known_nodes.extend(http_nodes.keys().cloned());
+    known_nodes.extend(wg_nodes.keys().cloned());
     dns_router.arm(router_dialer, known_nodes);
+
+    // (5a0a) D-73 срез 2в (п.4(б)) — DNS-привязка WG-ног: сборка
+    // слоя привязки ПЕРЕД композицией (поверхность — клон
+    // chain/groups, дисциплина шага (5a0): снимок ДО консюма
+    // композицией); инсталляция шва — после композиции (5a0c2).
+    // Гейт — ПЕРОННЫЙ (`remote-dns-resolve` + непустой `dns`):
+    // паритет эталона wireguard.go:481-493 (глобальный
+    // `dns.enable` гейт НЕ имеет — резолвер адаптера строится из
+    // нодных опций). Пустая форма — шов НЕ ставится (5a0c2).
+    let wg_binding = crate::wg_dns_binding::WgDnsBinding::build(
+        &wg_nodes,
+        bind_nodes,
+        bind_vless_carriers,
+        bind_node_resolver,
+        runtime.handle().clone(),
+        bind_transport,
+        bind_tls,
+        bind_vless_seam,
+        bind_pools,
+        wg_bind_bootstrap,
+        wg_bind_tls,
+        routing.chain.clone(),
+        routing.groups.clone(),
+    );
+
     let mut session = WorkerSession::compose(
         &dns,
         routing.chain,
@@ -1172,6 +1221,16 @@ fn run_session(
     // executor.go:240-246).
     if let Some(resolver) = direct_resolver {
         session.install_direct_resolver(Arc::new(resolver));
+    }
+
+    // (5a0c2) D-73 срез 2в (п.4(б)) — шов WG-цели: ставится
+    // ПОСЛЕ композиции, до запуска драйвера (прецедент шва
+    // (5a0c)); ПУСТАЯ форма привязки (нет WG-ног с гейтом ON) —
+    // шва НЕТ (паритет эталона: блок `RemoteDnsResolve &&
+    // len(Dns) > 0` не исполняется → `DefaultResolver`; форма
+    // прежняя — регрессионная дисциплина 12-14).
+    if !wg_binding.is_empty() {
+        session.install_wg_target_resolver(Arc::new(wg_binding));
     }
 
     // (5a) The sniffer seam (стадия 4, срез 12-16-iii): секция
