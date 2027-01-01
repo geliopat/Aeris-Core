@@ -594,7 +594,8 @@ loopback-адресами)/UDP/ICMP (ICMPTimeout); LinkEndpointFilter
 | CIDR-префиксы v4/v6 + LPM-таблица (метрики, изоляция семейств) | `route` | C.3 ✅ |
 | TCP: SACK + RACK-стиль recovery-exit + HoL, буферы 1..20 КиБ | `sack`/`xmit`/`rcv`/`state`/`engine` | C.4 ✅ |
 | Congestion control: CUBIC (дефолт, модификатор HyStart++) + BBR v1 + BBR v3; reno исключён из выбираемого набора (конфиг-маппинг `reno`→cubic + диагностика) | `congestion/{cubic,hystart,bbr,bbr3,rate}` | C.4 ✅ |
-| UDP | `udp` | C.4a ✅ |
+| UDP грамматика (заголовок/чексуммы/валидность `udp_valid`) | `udp` | C.4a ✅ |
+| UDP транспорт: флоу-машина датаграмм (единый путь System/Rips/Mixed — D-71) | `udp_transport` | п.1(б): срез 0 ✅ (контракт), реализация — в работе |
 | ICMPv4/ICMPv6 + ND (NS/NA/RS/RA + опции) | `icmp4`/`icmp6`/`ndp`/`ndp_options` | C.4a ✅ |
 | forwarder-семантика/loopback/broadcast/spoofing/promisc/дефолтные маршруты | обвязка эндпоинтов | C.7 |
 | IGMP/MLD/ARP/NDP-on-link/DHCPv6-RA | — | N/A: link-уровень, вне raw-IP TUN-пути (обоснованная граница, не пробел) |
