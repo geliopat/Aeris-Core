@@ -53,7 +53,10 @@
 //!   соединения; механика эталона: запись = персистентный
 //!   транспорт); сессии БЕЗ `reuse-settings` — дисциплина 3/4а
 //!   (свежий туннель на операцию — строгий паритет);
-//!   `h-keep-alive-period` дормантен; при отсутствии вложенного
+//!   `h-keep-alive-period` ПРОВОЖЁН (паритет-фоллоу-аут 5а —
+//!   [`crate::xhttp_pool`]: PING-луп долгоживущих h2-ног сессии +
+//!   записей пула; дефолт 45s без блока — [`crate::xhttp_pool::keepalive_period`]);
+//!   при отсутствии вложенного
 //!   `reuse-settings` download-сторона едет на upload-аренде
 //!   (`onlyRoundTripper`-семантика @ `client.go:336`).
 //! - Download-стриминг (`download-settings`) — ВОТКНУТ (паритет-
@@ -471,7 +474,7 @@ impl PacketUpAccumulator {
 /// держит исполнителя).
 enum LegBackend {
     Rustls(Arc<HttpClient>),
-    Reality(aeris_reality::RealityConfig),
+    Reality(aeris_reality::RealityConfig, Option<Duration>),
     RealityPooled(Arc<RealityLeg>),
 }
 
@@ -511,11 +514,13 @@ impl LegBackend {
                 .execute_stream_one_chromium(prepared, target, body_rx, deadline)
                 .await
                 .map_err(ConnectError::XHttp),
-            Self::Reality(config) => {
+            Self::Reality(config, keepalive) => {
                 let request = build_h2_request(prepared, target).map_err(ConnectError::XHttp)?;
                 let tunnel =
                     Self::reality_leg(target, config, std::time::Instant::now() + deadline).await?;
-                h2_open_with_profile(tunnel, request, Some(body_rx), deadline, None)
+                // PING-луп долгоживущего стрим-он-соединения (5а —
+                // h-keep-alive-period): луп привязан к downlink-у.
+                h2_open_with_profile(tunnel, request, Some(body_rx), deadline, None, *keepalive)
                     .await
                     .map_err(ConnectError::XHttp)
             }
@@ -548,12 +553,14 @@ impl LegBackend {
                 .execute_downlink_open(prepared, target, deadline)
                 .await
                 .map_err(ConnectError::XHttp),
-            Self::Reality(config) => {
+            Self::Reality(config, keepalive) => {
                 let request = build_h2_request(prepared, target).map_err(ConnectError::XHttp)?;
                 let tunnel =
                     Self::reality_leg(target, config, std::time::Instant::now() + deadline).await?;
+                // PING-луп долгоживущего GET-даунлинка (5а —
+                // h-keep-alive-period): луп привязан к downlink-у.
                 let (status, downlink, _no_uplink) =
-                    h2_open_with_profile(tunnel, request, None, deadline, None)
+                    h2_open_with_profile(tunnel, request, None, deadline, None, *keepalive)
                         .await
                         .map_err(ConnectError::XHttp)?;
                 Ok((status, downlink))
@@ -599,7 +606,7 @@ impl LegBackend {
                     .map_err(ConnectError::XHttp)?;
                 Ok(session.into_parts())
             }
-            Self::Reality(_) | Self::RealityPooled(_) => {
+            Self::Reality(..) | Self::RealityPooled(_) => {
                 // Reality (4а): обе ноги — РАЗДЕЛЬНЫЕ рекорд-туннели
                 // (паритет эталона: два независимых DialContext;
                 // дисциплина — та же, что у download-разделения:
@@ -629,20 +636,25 @@ impl LegBackend {
             Self::Rustls(client) => client
                 .spawn_uplink_fire_and_forget(prepared, target, body_rx)
                 .map_err(ConnectError::XHttp),
-            Self::Reality(config) => {
+            Self::Reality(config, keepalive) => {
                 let up_req = build_h2_request(prepared, target).map_err(ConnectError::XHttp)?;
                 let config = config.clone();
                 let target = target.clone();
+                // PING-период (5а) — значением (задача `move`).
+                let keepalive = *keepalive;
                 // Дисциплина fire-and-forget — паритет
                 // `spawn_uplink_fire_and_forget` @ `client.rs:311-331`
                 // (задача глотает ошибки; хендшейк-дедлайн — бюджет
-                // установки сессии).
+                // установки сессии). PING-луп UPlink-соединения (5а —
+                // h-keep-alive-period): RAII-гард внутри future гасит
+                // его выходом/абортом задачи.
                 let handle = tokio::spawn(async move {
                     let deadline = std::time::Instant::now() + SESSION_OPEN_DEADLINE;
                     if let Ok(tunnel) = Self::reality_leg(&target, &config, deadline).await {
-                        let _ =
-                            h2_uplink_fire_and_forget_with_profile(tunnel, up_req, body_rx, None)
-                                .await;
+                        let _ = h2_uplink_fire_and_forget_with_profile(
+                            tunnel, up_req, body_rx, None, keepalive,
+                        )
+                        .await;
                     }
                 });
                 Ok(UplinkGuard::new(handle))
@@ -684,7 +696,10 @@ impl LegBackend {
                     .map_err(ConnectError::XHttp)?;
                 Ok(())
             }
-            Self::Reality(config) => {
+            // Короткоживущий буферизованный обмен (5а — решение
+            // владельца, узел 3: время жизни < периода — PING-луп
+            // не заводится).
+            Self::Reality(config, _) => {
                 let request = build_h2_request(prepared, target).map_err(ConnectError::XHttp)?;
                 let body = prepared_body(prepared).map_err(ConnectError::XHttp)?;
                 let tunnel =
@@ -979,6 +994,10 @@ pub async fn connect_xhttp_session(
     // 4б: reality-нога пула — источник разделения download-стороны
     // без вложенного блока (`onlyRoundTripper`-семантика).
     let mut upload_leg: Option<Arc<RealityLeg>> = None;
+    // PING-период основной стороны (5а — h-keep-alive-period): из
+    // блока ноды (дефолт 45s без блока — эталонный H2-транспорт
+    // пингует ВСЕГДА, решение владельца 01.01, узел 4).
+    let upload_keepalive = crate::xhttp_pool::keepalive_period(spec.xhttp_reuse.as_deref());
     let backend = match reality_config.as_ref() {
         Some(config) => {
             if let Some(p) = pool.as_ref() {
@@ -1003,7 +1022,7 @@ pub async fn connect_xhttp_session(
                 pool_guard = Some(guard);
                 LegBackend::RealityPooled(leg)
             } else {
-                LegBackend::Reality(config.clone())
+                LegBackend::Reality(config.clone(), upload_keepalive)
             }
         }
         None => match pool.as_ref() {
@@ -1052,6 +1071,12 @@ pub async fn connect_xhttp_session(
     let download = match ds {
         None => None,
         Some(ds) => {
+            // PING-период download-стороны (5а — h-keep-alive-period):
+            // вложенный `reuse-settings` ПЕРЕКРЫВАЕТ родительский
+            // (паритет `downloadHKeepAlivePeriod` @ `vless.go:816/:827-836`).
+            let download_keepalive = crate::xhttp_pool::keepalive_period(
+                ds.reuse.as_deref().or(spec.xhttp_reuse.as_deref()),
+            );
             // Адрес: дефолты от родителя (паритет `lo.FromPtrOr`
             // `vless.go:732-733`); резолв — ТОТ ЖЕ шов (download-
             // таргет — адрес сервера).
@@ -1157,7 +1182,9 @@ pub async fn connect_xhttp_session(
                             (None, Some(leg), Some(_)) => {
                                 LegBackend::RealityPooled(Arc::clone(leg))
                             }
-                            (None, None, Some(config)) => LegBackend::Reality(config.clone()),
+                            (None, None, Some(config)) => {
+                                LegBackend::Reality(config.clone(), download_keepalive)
+                            }
                             _ => {
                                 return Err(ConnectError::InvalidField(
                                     "xhttp pool upload leg (pool built from the same node spec)",
@@ -1167,7 +1194,7 @@ pub async fn connect_xhttp_session(
                     }
                 },
                 None => match reality_config.as_ref() {
-                    Some(config) => LegBackend::Reality(config.clone()),
+                    Some(config) => LegBackend::Reality(config.clone(), download_keepalive),
                     None => {
                         let download_tls = crate::xhttp_download_tls_config(spec, ds).await?;
                         let download_config = crate::xhttp_download_http_config(spec, ds);

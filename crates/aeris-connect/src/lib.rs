@@ -196,9 +196,11 @@ pub use xhttp_download::XHttpDownloadBlock;
 /// (`transport/xhttp/reuse.go`). Владение — вызывающая сторона (TUN-
 /// мост держит пер-нодовый пул); сессия берёт аренду на время жизни.
 /// Reality-нога (4б): [`RealityLeg`] — персистентный рекорд-туннель +
-/// h2-мультиплексия. Границы (честные — док модуля):
-/// `h-keep-alive-period` дормантен; edge-разрешение вложенного
-/// блока; не-TUN пути вызова — `None`.
+/// h2-мультиплексия; PING-луп долгоживущих h2-ног (паритет-фоллоу-
+/// аут 5а — [`xhttp_pool`]). Границы
+/// (честные — док модуля): edge-разрешение вложенного блока; не-TUN
+/// пути вызова — `None` (кандидат среза 5б); rustls-нога — REPORT
+/// (PING-поверхности нет).
 pub mod xhttp_pool;
 pub use xhttp_pool::{PoolGuard, PoolMaker, PooledLeg, RealityLeg, XhttpPool, XmuxSettings};
 
@@ -2911,6 +2913,9 @@ pub(crate) fn xhttp_upload_http_config(spec: &NodeSpec) -> aeris_xhttp_transport
         server_name: spec.server_name.clone(),
         timeout_secs: Some(30),
         fingerprint: spec.fingerprint.clone(),
+        // PING-луп долгоживущих chromium-ног (5а — h-keep-alive-period):
+        // период резолвится из блока ноды (дефолт 45s без блока).
+        h2_keep_alive: crate::xhttp_pool::keepalive_period(spec.xhttp_reuse.as_deref()),
     }
 }
 
@@ -2959,6 +2964,13 @@ pub(crate) fn xhttp_download_http_config(
             .client_fingerprint
             .clone()
             .or_else(|| spec.fingerprint.clone()),
+        // PING-луп долгоживущих chromium-ног download-стороны (5а —
+        // h-keep-alive-period): вложенный `reuse-settings` ПЕРЕКРЫВАЕТ
+        // родительский (паритет `downloadHKeepAlivePeriod` @
+        // `vless.go:816/:827-836`).
+        h2_keep_alive: crate::xhttp_pool::keepalive_period(
+            ds.reuse.as_deref().or(spec.xhttp_reuse.as_deref()),
+        ),
     }
 }
 
@@ -3013,9 +3025,13 @@ pub async fn xhttp_pool_for_node(
             spec.server_name.as_deref(),
             spec.fingerprint.as_deref(),
         );
+        // PING-луп персистентной сессии (5а — h-keep-alive-period):
+        // период резолвится ОДИН раз на ноду (блок ноды задан — пул
+        // строится только из него).
+        let upload_keepalive = crate::xhttp_pool::keepalive_period(Some(reuse));
         Arc::new(move || {
             Ok(PooledLeg::Reality(Arc::new(
-                crate::xhttp_pool::RealityLeg::new(reality_config.clone()),
+                crate::xhttp_pool::RealityLeg::new(reality_config.clone(), upload_keepalive),
             )))
         })
     } else {
@@ -3055,9 +3071,16 @@ pub async fn xhttp_pool_for_node(
                     spec.server_name.as_deref(),
                     spec.fingerprint.as_deref(),
                 );
+                // PING-луп (5а): период вложенного блока download-
+                // стороны (перекрывает родительский — паритет
+                // `downloadHKeepAlivePeriod` @ `vless.go:835`).
+                let download_keepalive = crate::xhttp_pool::keepalive_period(Some(d_reuse));
                 Arc::new(move || {
                     Ok(PooledLeg::Reality(Arc::new(
-                        crate::xhttp_pool::RealityLeg::new(reality_config.clone()),
+                        crate::xhttp_pool::RealityLeg::new(
+                            reality_config.clone(),
+                            download_keepalive,
+                        ),
                     )))
                 })
             } else {
@@ -3699,6 +3722,8 @@ pub async fn connect_xhttp(
         // Phase B: per-browser fingerprint drives the h2 SETTINGS set + the
         // rustls ClientHello order inside HttpClient::new.
         fingerprint: spec.fingerprint.clone(),
+        // Тестовый контур packet-up: PING-луп не запрошен (5а).
+        h2_keep_alive: None,
     };
 
     // 4. GET downlink runs CONCURRENTLY with the POST loop (try_join). The

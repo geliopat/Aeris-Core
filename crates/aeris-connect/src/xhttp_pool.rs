@@ -54,12 +54,18 @@
 //!
 //! ## Границы (задокументированы честно)
 //!
-//! - `h-keep-alive-period` — РАЗОБРАН И ВАЛИДИРОВАН, но ДОРМАНТЕН
-//!   в рантайме: семантика эталона (Xray `splithttp/dialer.go:183-207`
-//!   — h2 `ReadIdleTimeout`/PING-период) не имеет экспорта в нашем
-//!   h2-стекe (hyper-клиент + кастомный h2-драйвер без PING-idle);
-//!   кандидат отдельного среза с проверкой поверхности (молчаливая
-//!   инертность недопустима — фиксация здесь).
+//! - `h-keep-alive-period` — ПРОВОЖЁН (паритет-фоллоу-аут 5а —
+//!   решение владельца 01.01, узлы 3/4 — строгий паритет): PING-луп
+//!   долгоживущих h2-соединений (персистентные сессии записи пула +
+//!   stream-one/fingerprint-ноги сессии; короткий период — первый
+//!   PING через полный период). Семантика периода — паритет эталона
+//!   (`client.go:197-201`): `<0` — выкл, `0` — дефолт 45s
+//!   (`ChromeH2KeepAlivePeriod`), `>0` — значение; сессии БЕЗ
+//!   `reuse-settings` — дефолт 45s (эталонный H2-транспорт пингует
+//!   ВСЕГДА — [`keepalive_period`]). Граница REPORT: rustls-нога
+//!   (hyper-util legacy `Client`) PING-поверхности не имеет — замена
+//!   hyper вне скоупа (док `HttpClientConfig::h2_keep_alive`);
+//!   H3 (`quinn` без `keep_alive_interval`) — P-queue п.4.
 //! - Edge-разрешение эталона: корневой блок ПРИСУТСТВУЕТ, download-
 //!   блок есть, вложенного `reuse-settings` НЕТ — эталон
 //!   (@ `client.go:288-292`) подставляет `NewReuseManager(nil, …)` →
@@ -117,9 +123,44 @@ pub struct XmuxSettings {
     pub h_max_request_times: Range,
     /// `h-max-reusable-secs` — TTL записи (секунды).
     pub h_max_reusable_secs: Range,
-    /// `h-keep-alive-period` — h2 keep-alive период (секунды;
-    /// ДОРМАНТЕН в 4а — док модуля).
+    /// `h-keep-alive-period` — h2 keep-alive PING-период соединения
+    /// (секунды; паритет-фоллоу-аут 5а — [`keepalive_period`]:
+    /// `<0` — выкл, `0` — дефолт 45s, `>0` — значение).
     pub h_keep_alive_period: i64,
+}
+
+/// Дефолтный период H2 PING-keep-alive (эталон
+/// `ChromeH2KeepAlivePeriod` @ `client.go:32-33` — «consistent with
+/// chrome»).
+pub(crate) const H2_KEEP_ALIVE_DEFAULT_SECS: i64 = 45;
+
+/// Резолв периода PING-keep-alive соединения (эталон:
+/// `client.go:197-201` + `vless.go:633-645`; решение владельца
+/// 01.01, узлы 3/4 — строгий паритет):
+/// - `v < 0` → `None` (выкл — эталон клампит к 0);
+/// - `v == 0` → дефолт 45s (эталонный H2-транспорт пингует ВСЕГДА);
+/// - `v > 0` → значение в секундах.
+pub(crate) fn keepalive_period_secs(v: i64) -> Option<Duration> {
+    if v < 0 {
+        None
+    } else if v == 0 {
+        Some(Duration::from_secs(H2_KEEP_ALIVE_DEFAULT_SECS as u64))
+    } else {
+        Some(Duration::from_secs(v as u64))
+    }
+}
+
+/// Период PING-для ног ноды (паритет-фоллоу-аут 5а): нет
+/// `reuse-settings` → дефолт 45s (эталонный H2-транспорт пингует
+/// ВСЕГДА — решение владельца 01.01, узел 4); иначе — из блока
+/// настроек ([`keepalive_period_secs`]). Download-сторона:
+/// `ds.reuse` перекрывает родительский блок (паритет
+/// `downloadHKeepAlivePeriod` @ `vless.go:816/:827-836`).
+pub(crate) fn keepalive_period(reuse: Option<&XmuxSettings>) -> Option<Duration> {
+    match reuse {
+        Some(s) => keepalive_period_secs(s.h_keep_alive_period),
+        None => keepalive_period_secs(0),
+    }
 }
 
 /// Ключи блока (зеркало `aeris-config` `check_xmux`:
@@ -221,6 +262,11 @@ pub(crate) fn parse_xmux_block(
 pub struct RealityLeg {
     /// Материалы рекорда (захвачены фабрикой ОДИН раз на ноду).
     config: aeris_reality::RealityConfig,
+    /// Период PING-лупа keep-alive персистентной сессии
+    /// (паритет-фоллоу-аут 5а — `h-keep-alive-period`; захвачен
+    /// фабрикой ОДИН раз на ноду — [`keepalive_period`]; `None` —
+    /// без PING).
+    keepalive: Option<Duration>,
     /// Установленная сессия (`None` — не установлена / мертва и
     /// ждёт переустановки).
     session: Mutex<Option<Arc<H2PersistentSession>>>,
@@ -236,9 +282,13 @@ pub struct RealityLeg {
 
 impl RealityLeg {
     /// Новый исполнитель (материалы — ОДИН раз на ноду).
-    pub fn new(config: aeris_reality::RealityConfig) -> Self {
+    ///
+    /// `keepalive` — период PING-лупа персистентной сессии (5а —
+    /// `h-keep-alive-period`; резолв — [`keepalive_period`]).
+    pub fn new(config: aeris_reality::RealityConfig, keepalive: Option<Duration>) -> Self {
         Self {
             config,
+            keepalive,
             session: Mutex::new(None),
             install_lock: tokio::sync::Mutex::new(()),
             install_target: Mutex::new(None),
@@ -280,10 +330,11 @@ impl RealityLeg {
             stored.get_or_insert_with(|| target.clone()).clone()
         };
         // Установка — ВНЕ лока пула (сетевой I/O): TCP + рекорд-
-        // хендшейк + h2-хендшейк.
+        // хендшейк + h2-хендшейк. PING-луп сессии (5а —
+        // h-keep-alive-period): период захвачен исполнителем.
         let tunnel = dial_reality_tunnel(&install_target, &self.config, handshake_deadline).await?;
         let session = Arc::new(
-            H2PersistentSession::open(tunnel, None)
+            H2PersistentSession::open(tunnel, None, self.keepalive)
                 .await
                 .map_err(ConnectError::XHttp)?,
         );
@@ -744,6 +795,8 @@ mod tests {
 
     /// Фабрика-заглушка (реальность: исполнитель с материалами —
     /// таргет устанавливается консументом при первой аренде).
+    /// PING-период (5а) — `None`: тесты пула проверяют бюджет-
+    /// семантику, установка сессии (сеть) не выполняется.
     fn reality_maker() -> PoolMaker {
         Arc::new(|| {
             Ok(PooledLeg::Reality(Arc::new(RealityLeg::new(
@@ -755,6 +808,7 @@ mod tests {
                     max_time_diff_secs: 60,
                     cipher_suite: None,
                 },
+                None,
             ))))
         })
     }
@@ -825,6 +879,91 @@ mod tests {
             .expect("some");
         assert_eq!(parsed.max_concurrency, fixed(0, 0));
         assert_eq!(parsed.h_keep_alive_period, 0);
+    }
+
+    // ---- 5а: PING-период (резолв `keepalive_period`) ----
+
+    #[test]
+    fn keepalive_period_secs_semantics() {
+        // Эталон `client.go:197-201`: `<0` → выкл (клампит к 0);
+        // `0` → дефолт 45s (`ChromeH2KeepAlivePeriod`); `>0` → значение.
+        assert_eq!(keepalive_period_secs(-1), None, "отрицательное = выкл");
+        assert_eq!(
+            keepalive_period_secs(i64::MIN),
+            None,
+            "крайнее отрицательное = выкл"
+        );
+        assert_eq!(
+            keepalive_period_secs(0),
+            Some(Duration::from_secs(45)),
+            "0 = дефолт 45s (эталонный транспорт пингует всегда)"
+        );
+        assert_eq!(
+            keepalive_period_secs(30),
+            Some(Duration::from_secs(30)),
+            ">0 = значение в секундах"
+        );
+    }
+
+    #[test]
+    fn keepalive_period_no_reuse_block_is_default() {
+        // Решение владельца 01.01 (узел 4): сессии БЕЗ `reuse-settings`
+        // — дефолт 45s (эталонный H2-транспорт пингует ВСЕГДА —
+        // `client.go:197-198` + `vless.go:633-645`: без блока период
+        // остаётся 0 → дефолт в `NewTransport`).
+        assert_eq!(
+            keepalive_period(None),
+            Some(Duration::from_secs(45)),
+            "без блока = дефолт 45s"
+        );
+        // Блок задан — период из него (нулевая форма блока = дефолт).
+        assert_eq!(
+            keepalive_period(Some(&settings())),
+            Some(Duration::from_secs(45)),
+            "блок с 0 = дефолт 45s"
+        );
+        let mut s = settings();
+        s.h_keep_alive_period = -5;
+        assert_eq!(keepalive_period(Some(&s)), None, "блок с <0 = выкл");
+        s.h_keep_alive_period = 12;
+        assert_eq!(
+            keepalive_period(Some(&s)),
+            Some(Duration::from_secs(12)),
+            "блок со значением"
+        );
+    }
+
+    #[test]
+    fn reality_leg_stores_keepalive_period() {
+        // 5а: исполнитель захватывает период ОДИН раз на ноду
+        // (фабрика) — `session()` передаёт его в
+        // `H2PersistentSession::open` (проводка — код-ревью;
+        // семантика резолва — `keepalive_period_secs_semantics`;
+        // энд-ту-энд — интероп `xhttp_reality_pool_interop` (H-1)).
+        let leg = RealityLeg::new(
+            aeris_reality::RealityConfig {
+                public_key: [0u8; 32],
+                short_id: [0u8; 8],
+                server_name: "a.test".to_owned(),
+                fingerprint: None,
+                max_time_diff_secs: 60,
+                cipher_suite: None,
+            },
+            Some(Duration::from_secs(30)),
+        );
+        assert_eq!(leg.keepalive, Some(Duration::from_secs(30)));
+        let leg_off = RealityLeg::new(
+            aeris_reality::RealityConfig {
+                public_key: [0u8; 32],
+                short_id: [0u8; 8],
+                server_name: "a.test".to_owned(),
+                fingerprint: None,
+                max_time_diff_secs: 60,
+                cipher_suite: None,
+            },
+            None,
+        );
+        assert_eq!(leg_off.keepalive, None, "выключенный период");
     }
 
     #[test]

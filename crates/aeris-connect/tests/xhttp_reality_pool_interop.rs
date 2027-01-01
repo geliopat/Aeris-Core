@@ -15,7 +15,10 @@
 //! 2. КОНКУРЕНТНЫЕ сессии через ОДИН пул — ОДИН TCP accept (гонка
 //!    ленивой установки: установочный мутекс записи — один туннель);
 //! 3. TTL (`h-max-reusable-secs`) закрывает запись — следующая сессия
-//!    ставит НОВЫЙ туннель (accept +1).
+//!    ставит НОВЫЙ туннель (accept +1);
+//! 4. H-1 (5а — `h-keep-alive-period`): PING-луп короткого периода
+//!    (1s) против реального Xray — туннель НЕ разрушается PING-ами
+//!    (обмен после PING-циклов — тот же туннель, accept +0).
 //!
 //! Env-gated on `AERIS_XRAY_BIN` (deterministic skip in CI without Go).
 //! Semantics: clean room (D-26) from Xray `splithttp/hub.go` + `reality`
@@ -655,6 +658,75 @@ async fn xhttp_reality_pool_ttl_expires_entry() {
         accepts.load(Ordering::SeqCst),
         2,
         "TTL закрыл запись — новая сессия поставила НОВЫЙ туннель"
+    );
+
+    for handle in handles {
+        handle.abort();
+    }
+}
+
+/// H-1 верификация (паритет-фоллоу-аут 5а — `h-keep-alive-period`;
+/// решение владельца 01.01, узлы 3/4): ПУЛИРУЕМАЯ reality-нога с
+/// КОРОТКИМ периодом PING (1s) против реального Xray — обмены ЖИВЫ,
+/// туннель НЕ разрушается PING-ами.
+///
+/// Гипотеза H-1 (семантика эталонного `SendPingTimeout` — периодический
+/// keep-alive PING через период — исходник форка локально недоступен):
+/// - МЕХАНИЗМ (интервал срабатывает) — прямое доказательство юнит-
+///   тест `h2_persistent::tests::keepalive_ping_loop_alive` (счётчик
+///   успешных PING-циклов; PING-crossing-wire: PONG получен);
+/// - TERПИМОСТЬ СЕРВЕРА (здесь): сессия записи живёт через 3 PING-
+///   цикла (период 1s), консумент после этого переиспользует ТОТ ЖЕ
+///   туннель — ОДИН TCP accept. Если бы PING-и убивали соединение,
+///   следующий консумент переустановил бы туннель (accept 2 — провал
+///   ассерта) либо обмен упал бы.
+#[tokio::test]
+async fn xhttp_reality_pool_keepalive_ping_short_period() {
+    let Ok(bin) = std::env::var("AERIS_XRAY_BIN") else {
+        eprintln!("SKIPPED: AERIS_XRAY_BIN not set; run tools/run-xray-interop.ps1");
+        return;
+    };
+    let bin = PathBuf::from(bin);
+
+    let (relay_port, echo_port, accepts, handles, _server, pub_b64) =
+        fixture(&bin, "stream-one").await;
+    let tls = inert_tls();
+
+    // Период PING — 1s (значение из блока: `>0` → значение в секундах).
+    let spec = reality_pool_spec(
+        relay_port,
+        echo_port,
+        &pub_b64,
+        "",
+        serde_json::json!({ "h-keep-alive-period": 1 }),
+    );
+    let pool = xhttp_pool_for_node(&spec, &tls)
+        .await
+        .expect("pool for node")
+        .expect("reuse-settings активны");
+
+    // Пред-проверка: сессия работает при активном PING-лупе записи
+    // (установка при конструировании — 4б; луп уже тикает).
+    let session =
+        connect_session(&spec, &tls, Some(Arc::clone(&pool)), b"keepalive pre-check").await;
+    // Дроп консумента НЕ гасит луп: запись пула держит сессию
+    // (`RealityLeg.session`) — PING-и продолжаются во сне.
+    drop(session);
+    // 3 PING-цикла (период 1s; первый — через полный период).
+    tokio::time::sleep(Duration::from_millis(3300)).await;
+
+    // Обмен ПОСЛЕ PING-циклов — тот же туннель (ОДИН accept).
+    connect_session(
+        &spec,
+        &tls,
+        Some(Arc::clone(&pool)),
+        b"keepalive after pings",
+    )
+    .await;
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "PING-и короткого периода не убивают соединение (ОДИН туннель)"
     );
 
     for handle in handles {

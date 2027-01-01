@@ -29,7 +29,14 @@
 //!   `SendRequest: Clone` — хендлы на одно соединение);
 //! - дроп-дисциплина (h2 `share.rs:24-26`): дроп `SendStream` без
 //!   EOS = RST_STREAM СТРИМА — соединение живёт; смерть
-//!   соединения — только драйв-задачей.
+//!   соединения — только драйв-задачей;
+//! - keep-alive PING-луп (паритет-фоллоу-аут 5а —
+//!   `h-keep-alive-period`; решение владельца 01.01, узлы 3/4 —
+//!   строгий паритет): `open` с `Some(period)` — ОТДЕЛЬНАЯ задача
+//!   владеет хендлом `PingPong` соединения (PING каждый период,
+//!   первый — через полный период; PONG ожидается — семантика форка
+//!   `proto/ping_pong.rs`); дроп сессии абортит луп; смерть
+//!   соединения гасит его естественно (`UserPingsRx` → `CLOSED`).
 //!
 //! ## Отличия от per-exchange драйверов ([`crate::h2_chromium`])
 //!
@@ -40,6 +47,10 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+// Счётчик PING-наблюдаемости (5а) — только тест-сборка (прод-сборка
+// счётчика не имеет: `#[cfg(test)]`-поле сессии).
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -66,6 +77,15 @@ pub struct H2PersistentSession {
     /// Драйв-задача соединения (владеет `Connection` + дуплексом);
     /// `None` после дропа (аборт).
     driver: Option<tokio::task::JoinHandle<()>>,
+    /// PING-луп keep-alive (паритет-фоллоу-аут 5а —
+    /// `h-keep-alive-period`): `None` — не запрошен (короткоживущие
+    /// соединения / без периода). Abort-ится дропом сессии.
+    ping: Option<tokio::task::JoinHandle<()>>,
+    /// Счётчик успешных PING-циклов (прямая наблюдаемость интервала —
+    /// тесты 5а; публичной поверхности нет; ПРОД-сборка счётчика не
+    /// имеет — `#[cfg(test)]`).
+    #[cfg(test)]
+    ping_ticks: Arc<AtomicUsize>,
 }
 
 impl H2PersistentSession {
@@ -73,21 +93,46 @@ impl H2PersistentSession {
     /// соединения. Профиль SETTINGS — [`h2_builder_for_profile`]
     /// (тот же источник, что у per-exchange драйверов).
     ///
+    /// `keepalive` — период PING-лупа keep-alive (паритет-фоллоу-аут
+    /// 5а — `h-keep-alive-period`; решение владельца 01.01: узлы 3/4):
+    /// `Some(period)` — PING каждый период (первый — через полный
+    /// период); `None` — без PING (короткоживущие соединения;
+    /// семантика эталона: дефолт 45s вычисляется ПРОВОДКОЙ —
+    /// `aeris-connect`).
+    ///
     /// # Errors
     /// [`Error::Transport`] — отказ хендшейка (ALPN/фреймы).
     pub async fn open<S>(
         stream: S,
         profile: Option<&aeris_tls::fingerprints::BrowserProfile>,
+        keepalive: Option<Duration>,
     ) -> Result<Self, Error>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let (send_request, connection) = h2_builder_for_profile(profile)
+        let (send_request, mut connection) = h2_builder_for_profile(profile)
             .handshake(stream)
             .await
             .map_err(|_| Error::Transport)?;
         let dead = Arc::new(AtomicBool::new(false));
         let dead_flag = Arc::clone(&dead);
+        // Keep-alive PING-луп (5а): хендл PING-пары берётся ДО передачи
+        // соединения в драйв-задачу (`ping_pong` — ОДИН раз на
+        // соединение; [`crate::h2_chromium::spawn_keepalive_ping`]).
+        #[cfg(test)]
+        let ping_ticks = Arc::new(AtomicUsize::new(0));
+        let ping = match keepalive {
+            Some(period) => connection.ping_pong().map(|pp| {
+                // Счётчик — только тест-сборка (прямая наблюдаемость
+                // интервала 5а); прод-сборка — без счётчика.
+                #[cfg(test)]
+                let ticks = Some(Arc::clone(&ping_ticks));
+                #[cfg(not(test))]
+                let ticks = None;
+                crate::h2_chromium::spawn_keepalive_ping(pp, period, ticks)
+            }),
+            None => None,
+        };
         // `Connection` — фьюча, завершающаяся на shutdown: после
         // завершения соединение мертво (флаг виден всем хендлам).
         let driver = tokio::spawn(async move {
@@ -98,7 +143,17 @@ impl H2PersistentSession {
             send_request,
             dead,
             driver: Some(driver),
+            ping,
+            #[cfg(test)]
+            ping_ticks,
         })
+    }
+
+    /// Счётчик успешных PING-циклов (тестовая наблюдаемость интервала
+    /// 5а — прямое доказательство срабатывания PING-лупа).
+    #[cfg(test)]
+    pub(crate) fn keepalive_ticks(&self) -> usize {
+        self.ping_ticks.load(Ordering::SeqCst)
     }
 
     /// Сессия мертва (драйв-задача завершилась: GOAWAY / EOF /
@@ -277,8 +332,12 @@ impl Drop for H2PersistentSession {
     fn drop(&mut self) {
         // Дроп сессии разрушает соединение: аборт драйв-задачи
         // (владеет `Connection` + дуплексом — для рекорд-туннеля его
-        // пумп-задачи завершаются вместе с туннелем).
+        // пумп-задачи завершаются вместе с туннелем) + PING-лупа
+        // (5а — обе задачи сессии умирают с сессией).
         self.dead.store(true, Ordering::Release);
+        if let Some(ping) = self.ping.take() {
+            ping.abort();
+        }
         if let Some(driver) = self.driver.take() {
             driver.abort();
         }
@@ -337,7 +396,7 @@ mod tests {
             Arc::clone(&streams),
         ));
 
-        let session = H2PersistentSession::open(client_io, None)
+        let session = H2PersistentSession::open(client_io, None, None)
             .await
             .expect("session open");
         for i in 0..2u8 {
@@ -379,7 +438,7 @@ mod tests {
             Arc::clone(&streams),
         ));
 
-        let session = H2PersistentSession::open(client_io, None)
+        let session = H2PersistentSession::open(client_io, None, None)
             .await
             .expect("session open");
         // Первый обмен: ответ получен, downlink дропается НЕ дочитанным
@@ -426,7 +485,7 @@ mod tests {
                 .expect("server handshake");
             drop(connection);
         });
-        let session = H2PersistentSession::open(client_io, None)
+        let session = H2PersistentSession::open(client_io, None, None)
             .await
             .expect("session open");
         // Драйв-задача завершается на EOF — флаг смерти.
@@ -467,7 +526,7 @@ mod tests {
             Arc::clone(&streams),
         ));
 
-        let session = H2PersistentSession::open(client_io, None)
+        let session = H2PersistentSession::open(client_io, None, None)
             .await
             .expect("session open");
         for i in 0..2u8 {
@@ -491,6 +550,165 @@ mod tests {
         assert_eq!(conns.load(Ordering::SeqCst), 1);
         assert_eq!(streams.load(Ordering::SeqCst), 2);
         drop(session);
+        let _ = server.await;
+    }
+
+    // ===================== keep-alive PING-луп (5а) =====================
+
+    /// PING-луп жив: обмены между PING-циклами успешны, соединение —
+    /// ОДИН хендшейк, интервал СРАБАТЫВАЕТ (прямое доказательство —
+    /// счётчик успешных PING-циклов; сервер-фикстура автоматически
+    /// PONG-ит — форк h2: `recv_ping` → `MustAck` → `send_pending_pong`).
+    #[tokio::test]
+    async fn keepalive_ping_loop_alive() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let conns = Arc::new(AtomicUsize::new(0));
+        let streams = Arc::new(AtomicUsize::new(0));
+        let server = tokio::spawn(spawn_mock_server(
+            server_io,
+            Bytes::from_static(b"pong-body"),
+            Arc::clone(&conns),
+            Arc::clone(&streams),
+        ));
+
+        let session = H2PersistentSession::open(client_io, None, Some(Duration::from_millis(30)))
+            .await
+            .expect("session open");
+        // 3 обмена растянуты на ~5 PING-периодов: обмены ЖИВЫ между
+        // PING-циклами (соединение не ломается лупом).
+        for i in 0..3u8 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let request = hyper::http::Request::builder()
+                .method("GET")
+                .uri(format!("https://a./ka{i}"))
+                .body(())
+                .expect("request");
+            let (status, _downlink, _guard) = session
+                .open_stream(request, None, Duration::from_secs(5))
+                .await
+                .expect("exchange between pings");
+            assert_eq!(status, 200);
+        }
+        assert!(!session.is_dead(), "сессия жива между PING-ами");
+        assert_eq!(
+            conns.load(Ordering::SeqCst),
+            1,
+            "PING не создаёт соединений"
+        );
+        assert_eq!(streams.load(Ordering::SeqCst), 3, "PING не создаёт стримов");
+        // Интервал срабатывает: за ~150ms при периоде 30ms — >= 2
+        // успешных PING-циклов (запас на планировщик).
+        assert!(
+            session.keepalive_ticks() >= 2,
+            "PING-интервал срабатывает: ticks={}",
+            session.keepalive_ticks()
+        );
+        drop(session);
+        let _ = server.await;
+    }
+
+    /// Смерть соединения гасит PING-луп: драйв-задача завершилась
+    /// (`is_dead`) — PING-задача освобождается (не висит вечно).
+    #[tokio::test]
+    async fn keepalive_ping_stops_on_connection_death() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        // Сервер: хендшейк + немедленное закрытие (EOF для клиента).
+        let server = tokio::spawn(async move {
+            let connection = h2::server::handshake(server_io)
+                .await
+                .expect("server handshake");
+            drop(connection);
+        });
+        let mut session =
+            H2PersistentSession::open(client_io, None, Some(Duration::from_millis(30)))
+                .await
+                .expect("session open");
+        // Смерть соединения детектирована.
+        for _ in 0..100 {
+            if session.is_dead() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(session.is_dead());
+        // PING-задача освободилась ЕСТЕСТВЕННО (дроп сессии ещё не
+        // был): `UserPingsRx` мёртвого соединения ставит `CLOSED` +
+        // будит `pong_task` — join с запасом на период.
+        let ping = session.ping.take().expect("ping task");
+        tokio::time::timeout(Duration::from_millis(500), ping)
+            .await
+            .expect("PING-луп гаснет при смерти соединения")
+            .expect("PING-задача завершилась без паники");
+        drop(session);
+        let _ = server.await;
+    }
+
+    /// `None` — PING-луп не создаётся (короткоживущие соединения):
+    /// обмены работают (регрессия дисциплины 4б).
+    #[tokio::test]
+    async fn keepalive_none_no_ping_task() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let conns = Arc::new(AtomicUsize::new(0));
+        let streams = Arc::new(AtomicUsize::new(0));
+        let server = tokio::spawn(spawn_mock_server(
+            server_io,
+            Bytes::from_static(b"x"),
+            Arc::clone(&conns),
+            Arc::clone(&streams),
+        ));
+        let session = H2PersistentSession::open(client_io, None, None)
+            .await
+            .expect("session open");
+        assert!(session.ping.is_none(), "PING-луп не создан");
+        let request = hyper::http::Request::builder()
+            .method("GET")
+            .uri("https://a./no-ka")
+            .body(())
+            .expect("request");
+        let (status, _downlink, _guard) = session
+            .open_stream(request, None, Duration::from_secs(5))
+            .await
+            .expect("exchange");
+        assert_eq!(status, 200);
+        drop(session);
+        let _ = server.await;
+    }
+
+    /// Дроп сессии абортит PING-луп (дисциплина: обе задачи сессии
+    /// умирают с сессией): счётчик не растёт после дропа.
+    #[tokio::test]
+    async fn drop_aborts_ping_task() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let conns = Arc::new(AtomicUsize::new(0));
+        let streams = Arc::new(AtomicUsize::new(0));
+        let server = tokio::spawn(spawn_mock_server(
+            server_io,
+            Bytes::from_static(b"y"),
+            Arc::clone(&conns),
+            Arc::clone(&streams),
+        ));
+        let session = H2PersistentSession::open(client_io, None, Some(Duration::from_millis(30)))
+            .await
+            .expect("session open");
+        // Ждём первый успешный PING-цикл.
+        for _ in 0..100 {
+            if session.keepalive_ticks() >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(session.keepalive_ticks() >= 1, "PING-луп тикает");
+        // Снимок счётчика ДО дропа; после дропа луп абортит — счётчик
+        // не растёт.
+        let before = session.keepalive_ticks();
+        let ticks = Arc::clone(&session.ping_ticks);
+        drop(session);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            ticks.load(Ordering::SeqCst),
+            before,
+            "PING-луп абортится дропом сессии"
+        );
         let _ = server.await;
     }
 }

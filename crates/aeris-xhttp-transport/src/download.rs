@@ -62,6 +62,11 @@ impl DownloadOrchestrator {
                 // Phase B interim: download settings carry no fingerprint
                 // name yet; the Chromium h2 SETTINGS set applies.
                 fingerprint: None,
+                // PING-keep-alive (5а): поверхность ДОРМАНТНА (не
+                // консумируется рабочим путём — download-сторона
+                // сессии проводиться через aeris-connect
+                // `xhttp_download_http_config`).
+                h2_keep_alive: None,
             };
             let client = HttpClient::new(ds_config)?;
             let xmux = XmuxManager::new(ds.xmux_config.clone())?;

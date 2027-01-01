@@ -40,6 +40,8 @@
 //! post). Fail-closed: if ALPN does not land on h2 or any frame errors, no
 //! silent fallback to a non-emulated stack (D-35: emulation is mandatory).
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use aeris_xhttp::{Error, PreparedRequest};
@@ -360,19 +362,117 @@ where
 /// [`h2::RecvStream`] so callers read frames without owning the connection.
 pub struct H2Downlink {
     recv: h2::RecvStream,
+    /// PING-луп соединения keep-alive (паритет-фоллоу-аут 5а —
+    /// `h-keep-alive-period`): `None` — луп не запрошен (или
+    /// персистентная сессия, где луп владеет
+    /// [`crate::H2PersistentSession`]). Дроп downlink-а абортит луп:
+    /// соединение CONNECTION-уровня живёт до дропа вызывающей
+    /// стороной, а эталон пингует ЖИВЫЕ соединения транспорта — без
+    /// привязки луп пинговал бы ЗАБРОШЕННОЕ соединение (пинги
+    /// продлевали бы его жизнь вместо серверного idle-таймаута).
+    ping: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl H2Downlink {
     /// Crate-internal constructor (паритет-фоллоу-аут 4б —
-    /// [`crate::h2_persistent`]: стримы персистентной сессии).
+    /// [`crate::h2_persistent`]: стримы персистентной сессии;
+    /// PING-луп там владеет сессия — [`H2Downlink::ping`] `None`).
     pub(crate) fn from_recv(recv: h2::RecvStream) -> Self {
-        Self { recv }
+        Self { recv, ping: None }
     }
 
     /// Borrow the underlying receive stream (frame-by-frame reads).
     pub fn recv_mut(&mut self) -> &mut h2::RecvStream {
         &mut self.recv
     }
+}
+
+impl Drop for H2Downlink {
+    fn drop(&mut self) {
+        if let Some(ping) = self.ping.take() {
+            ping.abort();
+        }
+    }
+}
+
+/// RAII-гард PING-задачи (5а): гасит луп при РАННЕМ выходе (ошибка
+/// хендшейка стрима / дедлайн / статус — до возврата downlink-а,
+/// который владеет хендлом); на успехе хендл «разоружается»
+/// ([`PingOnDrop::disarm`]) и живёт в [`H2Downlink`]-е. Для
+/// fire-and-forget аплинка: аборт внешней задачи роняет future —
+/// дроп гарда абортит луп (дисциплина `UplinkGuard`).
+struct PingOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl PingOnDrop {
+    fn disarm(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        self.0.take()
+    }
+}
+
+impl Drop for PingOnDrop {
+    fn drop(&mut self) {
+        if let Some(ping) = self.0.take() {
+            ping.abort();
+        }
+    }
+}
+
+/// Завести PING-луп соединения (5а): хендл [`h2::PingPong`] берётся
+/// из `Connection` ДО передачи соединения в драйв-задачу
+/// (`ping_pong` — ОДИН раз на соединение); `None` (период не
+/// запрошен либо хендл уже изъят) — лупа нет.
+fn keepalive_ping<T>(
+    connection: &mut h2::client::Connection<T>,
+    keepalive: Option<Duration>,
+) -> Option<tokio::task::JoinHandle<()>>
+where
+    T: AsyncRead + AsyncWrite + Unpin,
+{
+    let period = keepalive?;
+    connection
+        .ping_pong()
+        .map(|pp| spawn_keepalive_ping(pp, period, None))
+}
+
+/// PING-луп keep-alive (паритет-фоллоу-аут 5а — `h-keep-alive-period`;
+/// решение владельца 01.01: узлы 3/4 — строгий паритет): ОТДЕЛЬНАЯ
+/// задача владеет хендлом [`h2::PingPong`] соединения (хендл берётся
+/// из `Connection` ДО передачи соединения в драйв-задачу; `ping_pong`
+/// — ОДИН раз на соединение): PING каждый `period` + ожидание PONG.
+///
+/// Семантика форка h2 (`proto/ping_pong.rs`): `send_ping` →
+/// `PENDING_PING`; состояние возвращается в `EMPTY` только после
+/// `poll_pong` — fire-and-forget БЕЗ потребления PONG дал бы единственный
+/// PING за жизнь соединения, поэтому луп ждёт PONG (ОДИН незавершённый
+/// PING). Ошибка (`CLOSED`/broken pipe — соединение мертво) — выход.
+/// Смерть соединения гасит луп автоматически: дроп `UserPingsRx`
+/// (внутренность `Connection`) ставит `CLOSED` + будит `pong_task`;
+/// владелец хендла может абортить задачу раньше (дисциплина
+/// `H2PersistentSession::Drop`).
+///
+/// `ticks` — счётчик успешных PING-циклов (прямая наблюдаемость
+/// интервала в тестах; `None` — без счётчика).
+pub(crate) fn spawn_keepalive_ping(
+    mut ping_pong: h2::PingPong,
+    period: Duration,
+    ticks: Option<Arc<AtomicUsize>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(period);
+        // Первый PING — через полный период (не сразу): семантика
+        // периода (эталон: `SendPingTimeout` @ `client.go:227`).
+        ticker.reset();
+        loop {
+            ticker.tick().await;
+            if ping_pong.ping(h2::Ping::opaque()).await.is_ok() {
+                if let Some(counter) = &ticks {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+            } else {
+                break;
+            }
+        }
+    })
 }
 
 /// Open a Chromium-fingerprinted h2 stream on an established TLS connection:
@@ -392,25 +492,41 @@ pub async fn chromium_h2_open<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    h2_open_with_profile(stream, request, body_rx, deadline, None).await
+    // PING-луп не запрошен (legacy-форма без периода — семантика 5а
+    // выносится вызывающей стороной через
+    // [`h2_open_with_profile`]).
+    h2_open_with_profile(stream, request, body_rx, deadline, None, None).await
 }
 
 /// Profile-aware variant of [`chromium_h2_open`] (see
 /// [`h2_exchange_with_profile`]).
+///
+/// `keepalive` — период PING-лупа keep-alive соединения (паритет-
+/// фоллоу-аут 5а — `h-keep-alive-period`; решение владельца 01.01:
+/// узлы 3/4 — строгий паритет): `Some(period)` — PING каждый период
+/// (первый — через полный период); `None` — без PING. Луп привязан
+/// к [`H2Downlink`]: дроп downlink-а абортит его (эталон пингует
+/// ЖИВЫЕ соединения транспорта); ранние ошибки (до возврата
+/// downlink-а) гасят луп RAII-гардом.
 pub async fn h2_open_with_profile<S>(
     stream: S,
     request: hyper::http::Request<()>,
     body_rx: Option<tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>>,
     deadline: Duration,
     profile: Option<&aeris_tls::fingerprints::BrowserProfile>,
+    keepalive: Option<Duration>,
 ) -> Result<(u16, H2Downlink, Option<tokio::task::JoinHandle<()>>), Error>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut send_request, connection) = h2_builder_for_profile(profile)
+    let (mut send_request, mut connection) = h2_builder_for_profile(profile)
         .handshake(stream)
         .await
         .map_err(|_| Error::Transport)?;
+    // PING-луп (5а): хендл PING-пары — ДО передачи соединения в
+    // драйв-задачу; RAII-гард гасит луп на ранних ошибках (успех —
+    // хендл «разоружается» в H2Downlink).
+    let mut ping_guard = PingOnDrop(keepalive_ping(&mut connection, keepalive));
     tokio::spawn(async move {
         let _ = connection.await;
     });
@@ -449,6 +565,7 @@ where
         status,
         H2Downlink {
             recv: response.into_body(),
+            ping: ping_guard.disarm(),
         },
         uplink_guard,
     ))
@@ -469,24 +586,34 @@ pub async fn chromium_h2_uplink_fire_and_forget<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    h2_uplink_fire_and_forget_with_profile(stream, request, body_rx, None).await
+    h2_uplink_fire_and_forget_with_profile(stream, request, body_rx, None, None).await
 }
 
 /// Profile-aware variant of [`chromium_h2_uplink_fire_and_forget`] (see
 /// [`h2_exchange_with_profile`]).
+///
+/// `keepalive` — период PING-лупа keep-alive UPlink-соединения
+/// (паритет-фоллоу-аут 5а — `h-keep-alive-period`; узлы 3/4 —
+/// строгий паритет: долгоживущее соединение пингуется, пока живёт
+/// аплинк). RAII-гард внутри future: нормальный выход / ошибка /
+/// аборт внешней задачи (дроп `UplinkGuard`) — луп гаснет.
 pub async fn h2_uplink_fire_and_forget_with_profile<S>(
     stream: S,
     request: hyper::http::Request<()>,
     mut body_rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
     profile: Option<&aeris_tls::fingerprints::BrowserProfile>,
+    keepalive: Option<Duration>,
 ) -> Result<(), Error>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut send_request, connection) = h2_builder_for_profile(profile)
+    let (mut send_request, mut connection) = h2_builder_for_profile(profile)
         .handshake(stream)
         .await
         .map_err(|_| Error::Transport)?;
+    // PING-луп (5а): гард живёт В future функции — дроп (выход/ошибка/
+    // аборт внешней задачи) абортит луп.
+    let _ping_guard = PingOnDrop(keepalive_ping(&mut connection, keepalive));
     tokio::spawn(async move {
         let _ = connection.await;
     });

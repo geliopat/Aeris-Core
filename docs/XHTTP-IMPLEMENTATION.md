@@ -73,7 +73,7 @@ Wire-peer Aeris — сервер Xray, поэтому при расхожден�
   логика `xmux.rs`/`download.rs`; PR #33 — wiring исполнения через
   `DownloadOrchestrator::execute_uplink`/`execute_downlink` с acquire/release
   permit). Блоки конфигурации валидируются `aeris-config`. Статус прод-
-  проводки (обновлено — паритет-фоллоу-ауты 4а+4б, 01.01):
+  проводки (обновлено — паритет-фоллоу-ауты 4а+4б+5а, 01.01):
   - **XMUX `reuse-settings`** — ПРОВОДКА 4а+4б (решение владельца
     01.01: «A — полный паритет»; владение — «владелец-вызывающий»;
     4б — узлы 1/2 — (а)+(а)):
@@ -104,12 +104,31 @@ Wire-peer Aeris — сервер Xray, поэтому при расхожден�
     Сессии БЕЗ `reuse-settings` — дисциплина 3/4а (свежий туннель на
     операцию — строгий паритет: mihomo без блока создаёт НОВЫЙ транспорт
     на каждый `Dial*` @ `client.go:334-341`).
-    Границы (честные — док `xhttp_pool`): `h-keep-alive-period` разобран,
-    в рантайме дормантен (семантика Xray `splithttp/dialer.go:183-207`
-    не имеет экспорта в hyper-поверхности); не-TUN пути вызова
-    (`smux`-фабрика, фетч, диагностика) — `None`. Примитив
-    `aeris-xhttp-transport::xmux::XmuxManager` (иной шов — Xray-сторона)
-    НЕ консумируется и НЕ меняется.
+    `h-keep-alive-period` — ПРОВОДКА 5а (решение владельца 01.01:
+    узлы 3/4 — строгий паритет): PING-луп долгоживущих h2-соединений —
+    персистентные сессии записей пула (`H2PersistentSession::open` с
+    периодом) + stream-one/fingerprint-ноги сессии
+    (`h2_open_with_profile`/`h2_uplink_fire_and_forget_with_profile` —
+    луп привязан к downlink-у/guard-у: дроп гасит луп — брошенное
+    соединение не пингуется вечно). Семантика периода — паритет
+    `client.go:197-201`: `<0` — выкл, `0` — дефолт 45s
+    (`ChromeH2KeepAlivePeriod`), `>0` — значение; сессии БЕЗ блока —
+    дефолт 45s (эталонный H2-транспорт пингует ВСЕГДА); download-
+    сторона: вложенный `reuse-settings` перекрывает родительский
+    (паритет `downloadHKeepAlivePeriod` @ `vless.go:816/:827-836`).
+    Короткоживущие per-exchange соединения — PING не заводятся
+    (время жизни < периода). Interop-верификация H-1 (Xray @ `cb0b20e`):
+    короткий период (1s) против реального сервера — туннель НЕ
+    разрушается PING-ами (обмен после PING-циклов — тот же туннель;
+    `xhttp_reality_pool_keepalive_ping_short_period`).
+    Границы (честные — док `xhttp_pool`): rustls-нога (hyper-util
+    legacy `Client`) PING-поверхности не имеет — REPORT (замена hyper
+    вне скоупа); H3 (`quinn` без `keep_alive_interval`) — P-queue п.4;
+    не-TUN пути вызова пула (`smux`-фабрика, фетч, диагностика) —
+    кандидат среза 5б (решение владельца 01.01: узлы 5/6 — полный
+    паритет, ОДИН пул на ноду-идентичность для всех потребителей).
+    Примитив `aeris-xhttp-transport::xmux::XmuxManager` (иной шов —
+    Xray-сторона) НЕ консумируется и НЕ меняется.
   - **`download-settings`** — ВОТКНУТ в прод-путь сессии
     (`aeris-connect::xhttp_download` + `connect_xhttp_session`):
     нисходящий GET сессии уходит на download-адрес (свой таргет/

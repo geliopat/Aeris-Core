@@ -35,6 +35,15 @@ pub struct HttpClientConfig {
     /// h2 SETTINGS set on the Chromium h2 paths. `None` keeps the Chromium
     /// set (interim policy).
     pub fingerprint: Option<String>,
+    /// Период H2 PING-keep-alive долгоживущих chromium-ног
+    /// (паритет-фоллоу-аут 5а — `h-keep-alive-period`; решение
+    /// владельца 01.01: узлы 3/4 — строгий паритет): `Some(period)` —
+    /// PING каждый период (стрим-он/даунлинк/аплинк-ноги); `None` —
+    /// без PING. Семантика периода (дефолт 45s при `0`, выкл при
+    /// `<0`) — на ПРОВОДКЕ (aeris-connect); транспортный слой
+    /// получает готовый [`Duration`]. Legacy hyper-путь (rustls-нога)
+    /// PING-поверхности не имеет — REPORT-граница (док модуля).
+    pub h2_keep_alive: Option<Duration>,
 }
 
 impl Default for HttpClientConfig {
@@ -44,6 +53,7 @@ impl Default for HttpClientConfig {
             server_name: None,
             timeout_secs: Some(30),
             fingerprint: None,
+            h2_keep_alive: None,
         }
     }
 }
@@ -267,6 +277,8 @@ impl HttpClient {
             Some(body_rx),
             deadline,
             profile,
+            // PING-луп долгоживущей стрим-он-ноги (5а — h-keep-alive-period).
+            self.config.h2_keep_alive,
         )
         .await
     }
@@ -288,9 +300,16 @@ impl HttpClient {
         let profile = self.resolved_profile();
         let get_req = build_h2_request(downlink_prepared, target)?;
         let get_stream = self.connect_tls(target).await?;
-        let (_, downlink, _no_uplink) =
-            crate::h2_chromium::h2_open_with_profile(get_stream, get_req, None, deadline, profile)
-                .await?;
+        let (_, downlink, _no_uplink) = crate::h2_chromium::h2_open_with_profile(
+            get_stream,
+            get_req,
+            None,
+            deadline,
+            profile,
+            // PING-луп долгоживущего GET-даунлинка (5а).
+            self.config.h2_keep_alive,
+        )
+        .await?;
 
         // 2. Uplink POST fire-and-forget on a fresh connection.
         let guard = self.spawn_uplink_fire_and_forget(uplink_prepared, target, body_rx)?;
@@ -319,10 +338,13 @@ impl HttpClient {
         let tls = self.tls.clone();
         let sni = self.config.server_name.clone();
         let target_owned = target.clone();
+        // PING-луп долгоживущего UPlink-соединения (5а —
+        // h-keep-alive-period): период захвачен в задачу.
+        let keepalive = self.config.h2_keep_alive;
         let handle = tokio::spawn(async move {
             if let Ok(stream) = connect_tls(&tls, sni.as_deref(), &target_owned).await {
                 let _ = crate::h2_chromium::h2_uplink_fire_and_forget_with_profile(
-                    stream, up_req, body_rx, profile,
+                    stream, up_req, body_rx, profile, keepalive,
                 )
                 .await;
             }
@@ -345,9 +367,16 @@ impl HttpClient {
         let profile = self.resolved_profile();
         let request = build_h2_request(prepared, target)?;
         let tls_stream = self.connect_tls(target).await?;
-        let (status, downlink, _no_uplink) =
-            crate::h2_chromium::h2_open_with_profile(tls_stream, request, None, deadline, profile)
-                .await?;
+        let (status, downlink, _no_uplink) = crate::h2_chromium::h2_open_with_profile(
+            tls_stream,
+            request,
+            None,
+            deadline,
+            profile,
+            // PING-луп долгоживущего GET-даунлинка (5а).
+            self.config.h2_keep_alive,
+        )
+        .await?;
         Ok((status, downlink))
     }
 
