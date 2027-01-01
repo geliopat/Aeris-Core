@@ -7,6 +7,10 @@
 //! IPv6, Linux-parity limits), and prefix routing (longest-prefix
 //! match). The transport layer (TCP CUBIC/BBR3, UDP, ICMP) joins in
 //! C.4; device integration and MTU application join in C.7.
+//! D-71 (01.01, п.1(б) срез 1): the UDP TRANSPORT (the per-flow
+//! datagram machine, единый путь System/Rips/Mixed) joins here as
+//! [`udp_transport`] — migrated 1:1 from `aeris_tun::udp_flow`
+//! (C.7c), no semantic change.
 //!
 //! Reference basis (clean-room semantics research, pinned revisions -
 //! semantics/RFC behaviour only, no code copied from Apache-2.0
@@ -69,6 +73,7 @@ pub mod state;
 pub mod tcp;
 pub mod timer;
 pub mod udp;
+pub mod udp_transport;
 pub mod xmit;
 
 pub use error::RipsError;

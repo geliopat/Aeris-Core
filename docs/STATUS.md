@@ -7096,3 +7096,40 @@ S1…S6`), ревью оркестратора, матрица
   deny/MSRV — после срезов 1-3 (код не менялся).
 - **Scope (честно):** код НЕ написан — срез 0 фиксирует контракт;
   реализация — следующие срезы по плану.
+
+## 01.01.2027 — п.1(б) срез 1: UDP-транспорт RIPS — домен `udp_transport` (D-71)
+
+- **Основание:** план п.1(б) (D-71, решения владельца 01.01): срез 1 —
+  чистый модуль `aeris-rips::udp_transport` + юнит-тесты D-54.
+- **Реализовано:**
+  - `aeris-rips/src/udp_transport.rs` (новый): домен мигрирован 1:1
+    из `aeris_tun::udp_flow` (C.7c) БЕЗ изменения семантики —
+    full-cone ключ (src addr:port ONLY), кап 1024/флоу + NIC-кап
+    1024, ленивая аллокация, порядок проверок enqueue (closed →
+    overflow → NIC → allocation), drain-first closeAll (registry +
+    пер-флоу), idle-sweep с честной арифметикой removal,
+    `WithUpdateAgeOnGet` (активность — только enqueue/dequeue),
+    часы инъекцией (D-54); дисциплина `engine.rs`: структурные
+    датаграммы (грамматика/чексуммы/IP-обвязка — забота вызывающей
+    стороны), forbid(unsafe), без логирования, типизированные исходы.
+  - +3 новых теста миграции (D-54-глубина):
+    `v6_flows_coexist_with_v4_under_the_same_caps`,
+    `drain_completeness_every_flow_empties_then_eof` (инвариант
+    residual-прохода лупа: ноль stranded датаграмм, порядок HashMap
+    не влияет), `payload_bytes_survive_verbatim` (60 КБ + zero-run
+    байт-точно).
+  - `aeris-tun/src/udp_flow.rs` → переходный shim `pub use
+    aeris_rips::udp_transport::…` (исторические пути
+    `crate::udp_flow::*` сохранены; дублирования кода нет; shim
+    удаляется в срезе 2).
+  - `aeris-rips/src/lib.rs`: `pub mod udp_transport` + отметка D-71
+    в шапке.
+- **Тесты:** 13 доменных тестов перенесены в rips + 3 новых;
+  полный прогон — 0 failed.
+- **Гейты 6/6:** fmt --check / clippy --workspace --all-targets
+  --locked -D warnings / test --workspace --locked (0 failed) /
+  check_docs / deny (advisories/bans/licenses/sources ok) /
+  MSRV 1.89.0 check.
+- **Scope (честно):** диспатч-шов `on_udp` + `UdpTerminator` +
+  миграция плоскостей — срезы 2/3; модуль пока консумируется
+  существующим путём через shim (поведение рантайма не изменилось).
