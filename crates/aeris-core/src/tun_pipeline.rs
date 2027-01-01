@@ -5454,6 +5454,31 @@ mod tests {
         }
     }
 
+    /// WG-резолвер-фикстура шва потребления (D-73 срез 2в): скрипт
+    /// ответа формы `WgTargetResolver` (три значения шва — Some/None/
+    /// Err; известность WG-цели фиксируется прод-проводкой — здесь
+    /// форма шва пайплайна).
+    struct FakeWgResolver {
+        /// Привязанная нога (нода вне карты — форма прежняя).
+        bound: &'static str,
+        /// Some(ip) — привязка+резольвлено; None — не привязан;
+        /// Err — привязан+провал.
+        answer: Result<Option<IpAddr>, ()>,
+    }
+
+    impl crate::wg_dns_binding::WgTargetResolver for FakeWgResolver {
+        fn resolve_wg_target(&self, proxy: &str, _host: &str) -> io::Result<Option<IpAddr>> {
+            if proxy != self.bound {
+                // Непривязанная нога — форма НЕ меняется.
+                return Ok(None);
+            }
+            match &self.answer {
+                Ok(value) => Ok(*value),
+                Err(_) => Err(io::Error::other("binding resolution failed (test)")),
+            }
+        }
+    }
+
     #[test]
     fn pump_tcp_fake_ip_feed_reaches_the_chain() {
         // The fake-IP destination recovers its name through the
@@ -5932,6 +5957,228 @@ mod tests {
                 "testproxy".to_owned(),
                 IpAddr::V4(Ipv4Addr::from(REMOTE)),
                 53
+            )]
+        );
+    }
+
+    // ===== D-73 срез 2в — шов WG-привязки (корпус потребления) =====
+
+    #[test]
+    fn pump_tcp_wg_binding_resolves_before_the_leg() {
+        // Привязанная WG-нога + домен в metadata → диал ПО RESOLVED-
+        // адрессу привязки (паритет `DialContext` @ wireguard.go:
+        // 817-841; диал остаётся IP-based — D-65 п.5: резолв-ПЕРЕД-
+        // диалом, НЕ re-dial).
+        let mut harness = Harness::new("testproxy");
+        harness.chain = chain_with_domain("testproxy");
+        feed_handshake_and_data_to(&mut harness.terminator, FAKE_DST, 443, b"hello");
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
+        )
+        .with_host_lookup(FakeHostLookup {
+            ip: IpAddr::V4(Ipv4Addr::from(FAKE_DST)),
+            host: "www.example.org".to_owned(),
+        })
+        .with_wg_target_resolver(Arc::new(FakeWgResolver {
+            bound: "testproxy",
+            answer: Ok(Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)))),
+        }));
+        let mut replies = Vec::new();
+        pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.tcp_sessions_opened, 1);
+        assert_eq!(stats.tcp_wg_dns_errors, 0);
+        // Диал НЕСЁТ resolved-адрес привязки (НЕ адрес датаграммы).
+        assert_eq!(
+            harness.state.borrow().tcp_dials.clone(),
+            vec![(
+                "testproxy".to_owned(),
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)),
+                443
+            )]
+        );
+    }
+
+    #[test]
+    fn pump_udp_wg_binding_resolves_before_the_leg() {
+        // UDP-зеркало привязки (`ResolveUDP` @ wireguard.go:862-875):
+        // привязанная нога + домен → диал ПО RESOLVED-адрессу.
+        let mut harness = Harness::new("testproxy");
+        harness.chain = chain_with_domain("testproxy");
+        harness.state.borrow_mut().udp_scripts.push_back(UdpScript {
+            responses: vec![b"answer".to_vec()],
+            ..Default::default()
+        });
+        assert_eq!(
+            harness
+                .registry
+                .enqueue(test_datagram_to(FAKE_DST, 443, b"query"), 0),
+            EnqueueOutcome::Queued
+        );
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
+        )
+        .with_host_lookup(FakeHostLookup {
+            ip: IpAddr::V4(Ipv4Addr::from(FAKE_DST)),
+            host: "www.example.org".to_owned(),
+        })
+        .with_wg_target_resolver(Arc::new(FakeWgResolver {
+            bound: "testproxy",
+            answer: Ok(Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)))),
+        }));
+        let mut replies = Vec::new();
+        pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.udp_sessions_opened, 1);
+        assert_eq!(stats.udp_wg_dns_errors, 0);
+        assert_eq!(
+            harness.state.borrow().udp_dials.clone(),
+            vec![(
+                "testproxy".to_owned(),
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)),
+                443
+            )]
+        );
+    }
+
+    #[test]
+    fn wg_binding_unbound_leg_keeps_the_packet_shape() {
+        // Непривязанная нога (гейт OFF / не-WG-нода) — форма НЕ
+        // меняется: диал по адрессу датаграммы (нулевое изменение
+        // формы — дисциплина трёхзначного шва).
+        let mut harness = Harness::new("testproxy");
+        harness.chain = chain_with_domain("testproxy");
+        feed_handshake_and_data_to(&mut harness.terminator, FAKE_DST, 443, b"hello");
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
+        )
+        .with_host_lookup(FakeHostLookup {
+            ip: IpAddr::V4(Ipv4Addr::from(FAKE_DST)),
+            host: "www.example.org".to_owned(),
+        })
+        .with_wg_target_resolver(Arc::new(FakeWgResolver {
+            bound: "some-other-leg",
+            answer: Ok(Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)))),
+        }));
+        let mut replies = Vec::new();
+        pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.tcp_sessions_opened, 1);
+        assert_eq!(stats.tcp_wg_dns_errors, 0);
+        // Адрес датаграммы — как прежде (привязка НЕ консумирована).
+        assert_eq!(
+            harness.state.borrow().tcp_dials.clone(),
+            vec![(
+                "testproxy".to_owned(),
+                IpAddr::V4(Ipv4Addr::from(FAKE_DST)),
+                443
+            )]
+        );
+    }
+
+    #[test]
+    fn wg_binding_resolution_failure_fails_closed_tcp() {
+        // Привязанная нога + резолв ОТКАЗАЛ → fail-closed: payload
+        // дропается со счётчиком; диала НЕТ (тихого фолбэка на адрес
+        // датаграммы нет при активном шве — дисциплина `direct_dst`).
+        let mut harness = Harness::new("testproxy");
+        harness.chain = chain_with_domain("testproxy");
+        feed_handshake_and_data_to(&mut harness.terminator, FAKE_DST, 443, b"hello");
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
+        )
+        .with_host_lookup(FakeHostLookup {
+            ip: IpAddr::V4(Ipv4Addr::from(FAKE_DST)),
+            host: "www.example.org".to_owned(),
+        })
+        .with_wg_target_resolver(Arc::new(FakeWgResolver {
+            bound: "testproxy",
+            answer: Err(()),
+        }));
+        let mut replies = Vec::new();
+        pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.tcp_wg_dns_errors, 1);
+        assert_eq!(stats.tcp_sessions_opened, 0);
+        assert!(harness.state.borrow().tcp_dials.is_empty());
+    }
+
+    #[test]
+    fn wg_binding_resolution_failure_fails_closed_udp() {
+        // UDP-зеркало провала привязки: даттограмма дропается со
+        // счётчиком; диала НЕТ.
+        let mut harness = Harness::new("testproxy");
+        harness.chain = chain_with_domain("testproxy");
+        assert_eq!(
+            harness
+                .registry
+                .enqueue(test_datagram_to(FAKE_DST, 443, b"query"), 0),
+            EnqueueOutcome::Queued
+        );
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
+        )
+        .with_host_lookup(FakeHostLookup {
+            ip: IpAddr::V4(Ipv4Addr::from(FAKE_DST)),
+            host: "www.example.org".to_owned(),
+        })
+        .with_wg_target_resolver(Arc::new(FakeWgResolver {
+            bound: "testproxy",
+            answer: Err(()),
+        }));
+        let mut replies = Vec::new();
+        pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.udp_wg_dns_errors, 1);
+        assert_eq!(stats.udp_sessions_opened, 0);
+        assert!(harness.state.borrow().udp_dials.is_empty());
+    }
+
+    #[test]
+    fn wg_binding_without_domain_keeps_the_packet_shape() {
+        // Шов АКТИВЕН, но домена в metadata НЕТ (нет хост-фида/
+        // сниффера) — форма НЕ меняется: диал по адрессу датаграммы
+        // (зеркало дисциплины DNS-1 — домен в шве НЕ консумируется).
+        let mut harness = Harness::new("testproxy");
+        feed_handshake_and_data_to(&mut harness.terminator, REMOTE, 80, b"hello");
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
+        )
+        .with_wg_target_resolver(Arc::new(FakeWgResolver {
+            bound: "testproxy",
+            answer: Ok(Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)))),
+        }));
+        let mut replies = Vec::new();
+        pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.tcp_sessions_opened, 1);
+        assert_eq!(stats.tcp_wg_dns_errors, 0);
+        // REMOTE в метаданных есть (пакетный адрес) — но домена НЕТ:
+        // шов НЕ консумируется, диал по адрессу датаграммы.
+        assert_eq!(
+            harness.state.borrow().tcp_dials.clone(),
+            vec![(
+                "testproxy".to_owned(),
+                IpAddr::V4(Ipv4Addr::from(REMOTE)),
+                80
             )]
         );
     }

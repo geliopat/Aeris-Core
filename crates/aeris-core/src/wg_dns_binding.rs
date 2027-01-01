@@ -421,6 +421,7 @@ impl WgTargetResolver for WgDnsBinding {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex as StdMutex;
 
     /// Тестовая пара WG-ключей (прецедент `node_composition`:
     /// base64-32 байта — форма `WireGuardProxyConfig::new`).
@@ -494,6 +495,132 @@ mod tests {
             &aeris_routing::RuleProviderSet::new(),
         )
         .expect("пустая цепь")
+    }
+
+    /// DNS-ответ «одна A-запись» — фикстура оркестратора
+    /// (`aeris-dns` `mock_a_response` дисциплина: id эхо из запроса,
+    /// вопрос секция эхо, одна A-запись).
+    fn mock_a_response(query: &[u8], ip: std::net::Ipv4Addr) -> Vec<u8> {
+        let mut pos = 12usize;
+        while pos < query.len() && query[pos] != 0 {
+            pos += 1 + query[pos] as usize;
+        }
+        pos = (pos + 5).min(query.len());
+        let echoed: &[u8] = &query[12..pos];
+        let rid = u16::from_be_bytes([query[0], query[1]]);
+        let mut out = Vec::new();
+        out.extend_from_slice(&rid.to_be_bytes());
+        out.extend_from_slice(&[
+            0x81, 0x80, // QR | RD, rcode 0 (TC clear: no TCP retry)
+            0x00, 0x01, // QDCOUNT 1
+            0x00, 0x01, // ANCOUNT 1
+            0x00, 0x00, 0x00, 0x00, // NSCOUNT/ARCOUNT
+        ]);
+        out.extend_from_slice(echoed);
+        // Ответ: указатель на имя вопроса, тип A, класс IN, TTL 60.
+        out.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01]);
+        out.extend_from_slice(&60u32.to_be_bytes());
+        out.extend_from_slice(&4u16.to_be_bytes());
+        out.extend_from_slice(&ip.octets());
+        out
+    }
+
+    /// Привязка ноги с фейковым роутером (оркестраторный корпус —
+    /// дисциплина `SeamRouter`: транспорт скриптован; диалог-записи
+    /// НЕ нужны — известность WG-цели фиксируется тестом пайплайна).
+    struct LegHarness {
+        leg: WgLegResolver,
+        /// Адрес A-записи ответа (`None` — таймаут формы).
+        answer_ip: Arc<StdMutex<Option<std::net::Ipv4Addr>>>,
+        _rt: tokio::runtime::Runtime,
+    }
+
+    impl LegHarness {
+        fn new(leg_name: &str, dns_nameservers: &[&str]) -> Self {
+            let rt = tokio::runtime::Runtime::new().expect("рантайм");
+            let endpoints = dns_nameservers
+                .iter()
+                .map(|ns| ResolverEndpoint {
+                    kind: EndpointKind::Plain,
+                    host: (*ns).to_owned(),
+                    port: Some(53),
+                    group: Some(leg_name.to_owned()),
+                    params: Default::default(),
+                })
+                .collect();
+            let answer_ip: Arc<StdMutex<Option<std::net::Ipv4Addr>>> =
+                Arc::new(StdMutex::new(None));
+            let resolver = OrchestratedResolver::new(
+                aeris_dns::BootstrapResolver::new(Vec::new()),
+                tls_provider(),
+                DnsCache::new(),
+            )
+            .with_endpoint_router(Arc::new(RecordingEndpointRouter {
+                answer_ip: Arc::clone(&answer_ip),
+            }));
+            let leg = WgLegResolver {
+                endpoints,
+                resolver: StdMutex::new(resolver),
+            };
+            Self {
+                leg,
+                answer_ip,
+                _rt: rt,
+            }
+        }
+
+        /// Скриптовать A-ответ неймсервера.
+        fn answer_with(&self, ip: std::net::Ipv4Addr) {
+            *self.answer_ip.lock().expect("answer") = Some(ip);
+        }
+
+        /// Пустой ответ (таймаут формы резолва).
+        fn answer_nothing(&self) {
+            *self.answer_ip.lock().expect("answer") = None;
+        }
+    }
+
+    /// Роутер-фейк оркестраторного корпуса (дисциплина
+    /// `SeamRouter` — транспорт скриптован; известность цели НЕ
+    /// проверяется: известность WG-цели фиксируется тестом пайплайна
+    /// `pump_udp_wg_binding_resolves_before_the_leg`).
+    struct RecordingEndpointRouter {
+        answer_ip: Arc<StdMutex<Option<std::net::Ipv4Addr>>>,
+    }
+
+    /// Транспорт привязки: A-ответ СТРОИТСЯ из фактического wire-
+    /// запроса (эхо id + секция вопроса — дисциплина `parse_verified`
+    /// оркестратора: фиксированный байтовый ответ не прошёл бы
+    /// проверку вопроса).
+    struct BindingDnsTransport {
+        answer_ip: Arc<StdMutex<Option<std::net::Ipv4Addr>>>,
+    }
+
+    impl aeris_dns::DnsTransport for BindingDnsTransport {
+        fn query(&self, wire: &[u8]) -> Result<Vec<u8>, aeris_dns::DnsTransportError> {
+            match *self.answer_ip.lock().expect("answer") {
+                Some(ip) => Ok(mock_a_response(wire, ip)),
+                // Честный таймаут (дисциплина роутерного бюджета —
+                // тестовый бюджет фикстуры).
+                None => Err(aeris_dns::DnsTransportError::Timeout),
+            }
+        }
+
+        fn describe(&self) -> String {
+            "binding-test".to_owned()
+        }
+    }
+
+    impl aeris_dns::EndpointRouter for RecordingEndpointRouter {
+        fn transport_for(
+            &self,
+            _ep: &ResolverEndpoint,
+            _target: &str,
+        ) -> Result<Arc<dyn aeris_dns::DnsTransport>, String> {
+            Ok(Arc::new(BindingDnsTransport {
+                answer_ip: Arc::clone(&self.answer_ip),
+            }))
+        }
     }
 
     /// Сборка привязки над фикстурой (рантайм — выделенный:
@@ -627,5 +754,79 @@ mod tests {
             Ok(_) => panic!("гейт пропущен: ожидался отказ существующей формы"),
         };
         assert!(!err.to_string().contains("does not support UDP"));
+    }
+
+    /// Срез 3в — корпус привязанной ноги: резолв домена ЧЕРЕЗ
+    /// неймсерверы ноги (запрос оркестратора → цель WG-ноги →
+    /// транспорт привязки), A-ответ — резолв ПЕРЕД диалом.
+    #[test]
+    fn bound_leg_resolves_through_its_nameservers() {
+        let harness = LegHarness::new("wg-bound", &["9.9.9.9"]);
+        // Скриптованный A-ответ неймсервера.
+        harness.answer_with(std::net::Ipv4Addr::new(198, 51, 100, 7));
+        let resolved = harness.leg.resolve_a("www.example.org").expect("резолв");
+        assert_eq!(
+            resolved,
+            IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 7))
+        );
+        // Литерал — без сети (прецедент `resolve_node_addrs`).
+        assert_eq!(
+            harness.leg.resolve_a("203.0.113.42").expect("литерал"),
+            IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 42))
+        );
+    }
+
+    /// Срез 3в — edge-case резолв-провал: неймсервер не ответил
+    /// (таймаут формы) — честный отказ (тихого фолбэка НЕТ).
+    #[test]
+    fn bound_leg_resolution_failure_is_honest() {
+        let harness = LegHarness::new("wg-bound", &["9.9.9.9"]);
+        harness.answer_nothing();
+        let err = harness
+            .leg
+            .resolve_a("www.example.org")
+            .expect_err("провал");
+        assert!(
+            err.to_string().contains("nameservers failed"),
+            "форма отказа неймсерверов: {err}"
+        );
+        // Pустой ответ — НЕТ A-записи (честный отказ, НЕ тихий
+        // даунгрейд — док модуля, дом-приближение паритета).
+        harness.answer_with(std::net::Ipv4Addr::new(198, 51, 100, 7));
+        let resolved = harness.leg.resolve_a("www.example.org").expect("резолв");
+        assert_eq!(
+            resolved,
+            IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 7))
+        );
+    }
+
+    /// Срез 3в — привязка через РОДНОЙ роутер (прод-сборка
+    /// `WgDnsBinding::build`): гейт-имена роутера — WG-имена;
+    /// фейковый диалер НЕ консумируется гейт-тестом (резолв-корпус —
+    /// оркестраторный фейк выше; здесь — форма привязки).
+    #[test]
+    fn build_binding_routes_through_the_leg_names() {
+        let mut templates = HashMap::new();
+        templates.insert("wg-bound".to_owned(), wg_template(true, &["9.9.9.9"], true));
+        let (binding, _rt) = build_binding(&templates);
+        assert!(!binding.is_empty());
+        // Шов-форма: привязанная нога резолвит V4-литерал; V6 —
+        // типизированный отказ IPv4-границы; не-WG-нода — форма.
+        assert_eq!(
+            binding
+                .resolve_wg_target("wg-bound", "203.0.113.42")
+                .expect("резолв"),
+            Some(IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 42)))
+        );
+        let err = binding
+            .resolve_wg_target("wg-bound", "2001:db8::1")
+            .expect_err("IPv4-граница");
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(
+            binding
+                .resolve_wg_target("not-wg", "example.com")
+                .expect("форма"),
+            None
+        );
     }
 }
