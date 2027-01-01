@@ -523,6 +523,14 @@ pub struct RawDnsConfig {
     pub default_nameserver: Vec<String>,
     /// `direct-nameserver` entries.
     pub direct_nameserver: Vec<String>,
+    /// `direct-nameserver-follow-policy` gate (паритет
+    /// `RawDNS.DirectNameServerFollowPolicy` config.go:250): true →
+    /// direct-резолвер FOLLOW-ит nameserver-policy (домен под правило
+    /// резолвится эндпоинтами правила); default false — «не следует»
+    /// (config.yaml:345), действует ТОЛЬКО при непустом
+    /// `direct-nameserver` (resolver.go:624-634 — DirectResolver
+    /// существует лишь при непустом DirectServer).
+    pub direct_nameserver_follow_policy: bool,
     /// `hosts` table — [`HostValue`] values (срез 12-32: multi-IP +
     /// domain→domain; the reference `RawConfig.Hosts` keeps the raw
     /// shapes and `parseHosts` produces the typed values).
@@ -573,6 +581,7 @@ impl Default for RawDnsConfig {
             fallback: Vec::new(),
             default_nameserver: Vec::new(),
             direct_nameserver: Vec::new(),
+            direct_nameserver_follow_policy: false,
             hosts: HashMap::new(),
             policy_pairs: Vec::new(),
             proxy_server_nameserver: Vec::new(),
@@ -712,11 +721,33 @@ impl DnsPolicy {
                 HostValue::Domain(target) => ResolutionPlan::HostsDomain(target.clone()),
             };
         }
-        // Kind-aware match (M-15а, срез 14 — паритет трие-форм @
-        // component/trie/domain.go:139-172). Longest domain wins; при
-        // равенстве длины побеждает первое правило (порядок документа —
-        // D11). previously EVERY form matched «вершина + поддомены»
-        // (дивергенции (а)/(б)); теперь форма решает.
+        // Kind-aware match — общий матчер ([`Self::match_policy_rule`]):
+        // direct-резолвер follow-policy (паритет resolver.go:631-633)
+        // использует ТОТ ЖЕ трие-поиск (M-15а, срез 14 — паритет
+        // трие-форм @ component/trie/domain.go:139-172).
+        let best = self.match_policy_rule(&name);
+        let endpoints = match best {
+            Some(rule) => rule.endpoints.clone(),
+            None => self.nameserver.clone(),
+        };
+        if endpoints.is_empty() {
+            ResolutionPlan::Chain(Vec::new(), self.fallback.clone(), true)
+        } else {
+            ResolutionPlan::Chain(
+                endpoints,
+                self.fallback.clone(),
+                self.fallback_filter_gated(),
+            )
+        }
+    }
+
+    /// Kind-aware трие-поиск правила для имени (M-15а, срез 14 —
+    /// паритет трие-форм @ component/trie/domain.go:139-172).
+    /// Longest domain wins; при равенстве длины побеждает первое
+    /// правило (порядок документа — D11). Раньше EVERY форма
+    /// матчила «вершина + поддомены» (дивергенции (а)/(б)); теперь
+    /// форма решает.
+    fn match_policy_rule(&self, name: &str) -> Option<&PolicyRule> {
         let mut best: Option<&PolicyRule> = None;
         for rule in &self.policy_rules {
             let suffix = format!(".{}", rule.domain);
@@ -747,19 +778,18 @@ impl DnsPolicy {
                 }
             }
         }
-        let endpoints = match best {
-            Some(rule) => rule.endpoints.clone(),
-            None => self.nameserver.clone(),
-        };
-        if endpoints.is_empty() {
-            ResolutionPlan::Chain(Vec::new(), self.fallback.clone(), true)
-        } else {
-            ResolutionPlan::Chain(
-                endpoints,
-                self.fallback.clone(),
-                self.fallback_filter_gated(),
-            )
-        }
+        best
+    }
+
+    /// Эндпоинты правила nameserver-policy для имени БЕЗ hosts/fallback
+    /// слоёв (паритет `DirectResolver.policy = r.policy` @
+    /// dns/resolver.go:631-633 — direct-резолвер follow-policy
+    /// использует ТОТ ЖЕ трие-поиск, но вне hosts/fallback-контекста
+    /// [`Self::chain_for`]). `None` — промах (вызывающая сторона
+    /// ведёт свою дефолтную цепь).
+    pub fn rule_endpoints_for(&self, name: &str) -> Option<Vec<ResolverEndpoint>> {
+        self.match_policy_rule(&name.to_lowercase())
+            .map(|rule| rule.endpoints.clone())
     }
 
     /// Whether fallback is allowed at all (filter semantics stub: with an

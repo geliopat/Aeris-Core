@@ -394,10 +394,15 @@ impl RelayResolver for PolicyRelayResolver {
 /// (executor.go:296-300: невалидный (пустой) direct-резолвер →
 /// основной).
 ///
-/// Задокументированная асимметрия: `dns.direct-nameserver-follow-policy`
-/// НЕ консумируется (REPORTED-ключ) — выделенная цепочка всегда ездит
-/// БЕЗ policy-слоя (эталон при `true` применяет nameserver-policy к
-/// direct-резолверу).
+/// `dns.direct-nameserver-follow-policy` — КОНСУМИРУЕТСЯ (паритет
+/// `dns/resolver.go:624-634`): при `true` + непустом
+/// `direct-nameserver` direct-резолвер FOLLOW-ит nameserver-policy
+/// (домен под правило резолвится эндпоинтами правила — ТОТ ЖЕ
+/// трие-поиск, что и [`DnsPolicy::chain_for`]); промах правила →
+/// выделенная цепь; fallback-слоя НЕТ (у DirectResolver эталона его
+/// нет). `false` (дефолт — «не следует», config.yaml:345) или пустой
+/// `direct-nameserver` (DirectResolver эталона не существует) →
+/// выделенная/основная цепь БЕЗ policy-слоя — прежнее поведение.
 pub struct PolicyDirectResolver {
     /// Резолвер под замком (требование `Sync` шва; живой объём
     /// однопоточен — замок инструмент заимствования, прецедент
@@ -406,6 +411,15 @@ pub struct PolicyDirectResolver {
     /// Выбранная цепочка эндпоинтов (решение — на ФАБРИКЕ, на резолв
     /// не пересчитывается).
     endpoints: Vec<ResolverEndpoint>,
+    /// Политика для follow-policy-трие-поиска (follow-policy —
+    /// [`Self::direct_plan_for`]).
+    policy: DnsPolicy,
+    /// `direct-nameserver-follow-policy` (парсинг — `dns_config`).
+    follow_policy: bool,
+    /// `direct-nameserver` НЕпуст (условие действия follow-policy —
+    /// эталонный DirectResolver существует лишь при непустом
+    /// `DirectServer`, resolver.go:624).
+    dedicated: bool,
 }
 
 /// Выбор DIRECT-цепочки (чистая функция — паритет
@@ -421,8 +435,10 @@ fn chosen_direct_endpoints(policy: &DnsPolicy) -> Vec<ResolverEndpoint> {
 
 /// Фабрика прод-адаптера (территория фабрики — прецедент
 /// [`build_relay_resolver`]): конвейер тот же, что у [`build_resolver`];
-/// политика берётся ТОЛЬКО для выбора цепочки (дальше резолв ездит
-/// БЕЗ policy-слоя — граница [`PolicyDirectResolver`]).
+/// политика едет в резолвер TWO ways — выбор цепочки
+/// ([`chosen_direct_endpoints`]) + follow-policy-трие
+/// ([`PolicyDirectResolver::direct_plan_for`], паритет
+/// resolver.go:631-633).
 ///
 /// # Errors
 /// [`ResolverBuildError`] — отказ политика/сборки (тот же класс, что у
@@ -435,6 +451,9 @@ pub fn build_direct_resolver(
     Ok(PolicyDirectResolver {
         resolver: Mutex::new(resolver),
         endpoints: chosen_direct_endpoints(&policy),
+        dedicated: !policy.direct_nameserver.is_empty(),
+        follow_policy: raw.direct_nameserver_follow_policy,
+        policy,
     })
 }
 
@@ -444,6 +463,27 @@ impl PolicyDirectResolver {
     #[must_use]
     pub fn endpoints(&self) -> &[ResolverEndpoint] {
         &self.endpoints
+    }
+
+    /// План для одного имени (чистая функция — БЕЗ сетевых эффектов).
+    /// follow-policy (паритет `DirectResolver.policy = r.policy` @
+    /// resolver.go:631-633): `true` + выделенная цепь → трие-поиск
+    /// NAMESERVER-POLICY ([`DnsPolicy::rule_endpoints_for`] — ТОТ ЖЕ
+    /// матчер, что и [`DnsPolicy::chain_for`]); промах → выделенная
+    /// цепь. fallback-слоя НЕТ (у эталонного DirectResolver его нет —
+    /// resolver.go:624-634). `false`/не-выделенная цепь → выбранная
+    /// цепь (прежняя форма; эталонный дефолт «не следует» —
+    /// config.yaml:345).
+    #[must_use]
+    pub fn direct_plan_for(&self, name: &str) -> ResolutionPlan {
+        let endpoints = if self.follow_policy && self.dedicated {
+            self.policy
+                .rule_endpoints_for(name)
+                .unwrap_or_else(|| self.endpoints.clone())
+        } else {
+            self.endpoints.clone()
+        };
+        ResolutionPlan::Chain(endpoints, Vec::new(), false)
     }
 }
 
@@ -457,7 +497,7 @@ impl crate::dns_pipeline::DirectTargetResolver for PolicyDirectResolver {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(ip);
         }
-        let plan = ResolutionPlan::Chain(self.endpoints.clone(), Vec::new(), false);
+        let plan = self.direct_plan_for(host);
         // A — прежде (предпочитаемое семейство датаграммы TUN); при
         // NODATA — AAAA (документированная аппроксимация: эталон
         // резолвит ПРЕДПОЧТЕННОЕ семейство соединения).
@@ -967,6 +1007,82 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(chosen_direct_endpoints(&policy), dedicated);
+    }
+
+    // ===== (01.01 паритет-раунд, указание владельца) консумпция
+    // ===== `direct-nameserver-follow-policy` (паритет
+    // ===== resolver.go:624-634)
+
+    /// Raw-фикстура: главная + выделенная цепи + одно правило
+    /// nameserver-policy (`+.` — вершина+поддомены, формы среза 14).
+    fn follow_policy_raw(follow: bool) -> RawDnsConfig {
+        RawDnsConfig {
+            nameserver: vec!["223.5.5.5".to_owned()],
+            direct_nameserver: vec!["119.29.29.29".to_owned()],
+            policy_pairs: vec![("+.svc.example".to_owned(), vec!["1.1.1.1".to_owned()])],
+            direct_nameserver_follow_policy: follow,
+            ..Default::default()
+        }
+    }
+
+    /// Хосты цепи плана (fallback-слой у direct-резолвера ОТСУТСТВУЕТ —
+    /// паритет resolver.go:624-634).
+    fn chain_hosts(plan: ResolutionPlan) -> Vec<String> {
+        match plan {
+            ResolutionPlan::Chain(eps, fb, _) => {
+                assert!(fb.is_empty(), "у direct-резолвера нет fallback-слоя");
+                eps.iter().map(|e| e.host.clone()).collect()
+            }
+            other => panic!("expected a chain: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn follow_policy_true_match_uses_the_rule_endpoints() {
+        // Матч правила → эндпоинты правила (ТОТ ЖЕ трие-поиск, что у
+        // `chain_for` — `DnsPolicy::rule_endpoints_for`).
+        let resolver =
+            build_direct_resolver(&follow_policy_raw(true), injections()).expect("builds");
+        assert_eq!(
+            chain_hosts(resolver.direct_plan_for("a.svc.example")),
+            vec!["1.1.1.1".to_owned()]
+        );
+    }
+
+    #[test]
+    fn follow_policy_true_miss_uses_the_dedicated_chain() {
+        // Промах правила → выделенная цепь.
+        let resolver =
+            build_direct_resolver(&follow_policy_raw(true), injections()).expect("builds");
+        assert_eq!(
+            chain_hosts(resolver.direct_plan_for("other.example")),
+            vec!["119.29.29.29".to_owned()]
+        );
+    }
+
+    #[test]
+    fn follow_policy_false_keeps_the_dedicated_chain() {
+        // Дефолт «не следует» (config.yaml:345) — прежняя форма.
+        let resolver =
+            build_direct_resolver(&follow_policy_raw(false), injections()).expect("builds");
+        assert_eq!(
+            chain_hosts(resolver.direct_plan_for("a.svc.example")),
+            vec!["119.29.29.29".to_owned()]
+        );
+    }
+
+    #[test]
+    fn follow_policy_without_dedicated_chain_keeps_the_main_chain() {
+        // Эталонный DirectResolver существует ЛИШЬ при непустом
+        // DirectServer (resolver.go:624): пустой `direct-nameserver` →
+        // основная цепь, follow-policy НЕ действует.
+        let mut raw = follow_policy_raw(true);
+        raw.direct_nameserver = Vec::new();
+        let resolver = build_direct_resolver(&raw, injections()).expect("builds");
+        assert_eq!(
+            chain_hosts(resolver.direct_plan_for("a.svc.example")),
+            vec!["223.5.5.5".to_owned()]
+        );
     }
 
     // ===== (M-15б-2a, срез 15) выбор НОДНОЙ цепи =====

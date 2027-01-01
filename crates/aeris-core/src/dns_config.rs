@@ -50,8 +50,7 @@
 //! - Known reference keys WITHOUT a RawDnsConfig slot (prefer-h3,
 //!   ipv6, ipv6-timeout, fallback-lazy-query, listen,
 //!   listen-routing-mark, fake-ip-range6, fake-ip-filter-mode,
-//!   fake-ip-disable-mapping, cache-algorithm, cache-max-size,
-//!   direct-nameserver-follow-policy) ride
+//!   fake-ip-disable-mapping, cache-algorithm, cache-max-size) ride
 //!   [`DnsWarning::KeyDeferred`] (the 11-1a deferral discipline: the
 //!   key identity is schema vocabulary — never the value); a later
 //!   runtime slice consumes them. TYPE-CHECK (D12, D-66 п.5, срез
@@ -68,7 +67,11 @@
 //!   применение на слое загрузки: слоты [`RawDnsConfig`], маппер
 //!   (общая грамматика с nameserver-policy), кросс-гейт :1460-1462;
 //!   рантайм-консумпция нодного резолвера — M-15б-2а (сайты
-//!   aeris-core) / M-15б-2б (aeris-connect). Unknown keys
+//!   aeris-core) / M-15б-2б (aeris-connect). ALSO
+//!   `direct-nameserver-follow-policy` — консумпция закрыта
+//!   (`dns_runtime::build_direct_resolver`: true + непустой
+//!   `direct-nameserver` → direct-резолвер FOLLOW-ит nameserver-policy,
+//!   паритет resolver.go:631-633). Unknown keys
 //!   are ignored (the house schema pattern — the aeris-reload R28
 //!   vector; Mihomo yaml parity).
 //! - The reference `fallback-filter.geosite` is deprecated upstream
@@ -224,10 +227,6 @@ pub enum DnsWarning {
 const DEFERRED_KEYS: &[(&str, &str)] = &[
     ("cache-algorithm", "dns.cache-algorithm"),
     ("cache-max-size", "dns.cache-max-size"),
-    (
-        "direct-nameserver-follow-policy",
-        "dns.direct-nameserver-follow-policy",
-    ),
     ("fake-ip-disable-mapping", "dns.fake-ip-disable-mapping"),
     ("fake-ip-filter-mode", "dns.fake-ip-filter-mode"),
     ("fake-ip-range6", "dns.fake-ip-range6"),
@@ -396,6 +395,17 @@ pub fn map_dns_config_with_policy_order(
         raw.use_system_hosts,
     )?;
     raw.dnssec = want_bool(dns, "dnssec", "dns.dnssec", raw.dnssec)?;
+    // direct-nameserver-follow-policy (паритет config.go:250 +
+    // resolver.go:631-633): true → direct-резолвер FOLLOW-ит
+    // nameserver-policy; default false («не следует» — config.yaml:345),
+    // действует ТОЛЬКО при непустом direct-nameserver (решение —
+    // `dns_runtime::build_direct_resolver`).
+    raw.direct_nameserver_follow_policy = want_bool(
+        dns,
+        "direct-nameserver-follow-policy",
+        "dns.direct-nameserver-follow-policy",
+        raw.direct_nameserver_follow_policy,
+    )?;
 
     // The respect-rules cross-gate (:1423-1425 — D9/D-66 п.2, срез
     // 12-38b): respect-rules ON + proxy-server-nameserver ПУСТОЙ →
@@ -1192,6 +1202,7 @@ dns:
   use-hosts: false
   use-system-hosts: false
   dnssec: true
+  direct-nameserver-follow-policy: true
   fake-ip-range: 198.18.0.0/16
   fake-ip-filter:
     - filtered.example
@@ -1219,6 +1230,39 @@ hosts:
     fn json_map(text: &str) -> Map<String, Value> {
         let value: Value = serde_json::from_str(text).expect("the json fixture parses");
         value.as_object().cloned().expect("an object")
+    }
+
+    // ===== (01.01 паритет-раунд) direct-nameserver-follow-policy =====
+
+    #[test]
+    fn follow_policy_parses_bool_defaults_false_and_refuses_junk() {
+        let lan = fixture_lan_addresses();
+        let base = "dns:\n  enable: true\n  nameserver:\n    - 223.5.5.5\n  direct-nameserver:\n    - 119.29.29.29\n";
+        // ABSENT → false (эталонный дефолт «не следует», config.yaml:345).
+        let mapping = map_fixture(base, &lan).expect("maps");
+        assert!(!mapping.raw.direct_nameserver_follow_policy);
+        // true → true.
+        let mapping = map_fixture(
+            &format!("{base}  direct-nameserver-follow-policy: true\n"),
+            &lan,
+        )
+        .expect("maps");
+        assert!(mapping.raw.direct_nameserver_follow_policy);
+        // null → NOT SET (D-66 п.1) → дефолт.
+        let mapping = map_fixture(
+            &format!("{base}  direct-nameserver-follow-policy: null\n"),
+            &lan,
+        )
+        .expect("maps");
+        assert!(!mapping.raw.direct_nameserver_follow_policy);
+        // мусор → отказ (тайп-чейн гейта + маппера).
+        assert!(
+            map_fixture(
+                &format!("{base}  direct-nameserver-follow-policy: 'yes'\n"),
+                &lan
+            )
+            .is_err()
+        );
     }
 
     // ===== (1) the full fixture maps every covered field =====
@@ -1253,6 +1297,9 @@ hosts:
         assert!(!raw.use_hosts);
         assert!(!raw.use_system_hosts);
         assert!(raw.dnssec);
+        // 01.01 паритет-раунд: follow-policy БОЛЬШЕ не отложен —
+        // слот едет в RawDnsConfig (консумпция — dns_runtime).
+        assert!(raw.direct_nameserver_follow_policy);
         // fallback-filter
         assert!(raw.fallback_filter.geoip_enabled);
         assert_eq!(raw.fallback_filter.geoip_code.as_deref(), Some("CN"));

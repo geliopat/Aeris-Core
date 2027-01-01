@@ -309,10 +309,12 @@ impl DnsHostLookup for NoHostLookup {
 /// остаётся IP-ONLY (дизайн ноги НЕ меняется — решение владельца
 /// 31.12: резолвит DNS-слой/шов, не нога).
 ///
-/// Граница (задокументированная асимметрия): `dns.direct-nameserver-
-/// follow-policy` в Aeris НЕ консумируется (REPORTED-ключ) —
-/// выделенный резолвер всегда ездит БЕЗ policy-слоя (эталон при
-/// `true` применяет nameserver-policy к direct-резолверу).
+/// `dns.direct-nameserver-follow-policy` — КОНСУМИРУЕТСЯ
+/// ([`PolicyDirectResolver`](crate::dns_runtime::PolicyDirectResolver)
+/// · `direct_plan_for`): при `true` + непустом `direct-nameserver`
+/// выделенный резолвер FOLLOW-ит nameserver-policy (паритет
+/// resolver.go:631-633); дефолт `false` — «не следует»
+/// (config.yaml:345).
 pub trait DirectTargetResolver: Send + Sync {
     /// Разрешить `host` в один адрес. Ошибка — fail-closed: вызывающая
     /// сторона дропает со счётчиком ([`PipelineStats`]-домен —
