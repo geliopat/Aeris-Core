@@ -53,6 +53,7 @@
 //! - `block_on` внутри диалера легален: DNS-запросы исполняются в
 //!   PUMP-потоке (выделенный std::thread — решение 7 дом-границ).
 
+use std::cell::Cell;
 use std::collections::{HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::IpAddr;
@@ -277,6 +278,61 @@ impl<S: PollSession> Write for StreamAdapter<S> {
 }
 
 // ---------------------------------------------------------------------------
+// AUD-T2-03 — предохранитель ре-входа роутерного диала (цикл bootstrap)
+// ---------------------------------------------------------------------------
+
+// Thread-флаг «ТЕКУЩИЙ поток исполняет прокси-диал роутера»
+// (AUD-T2-03). Мьютекс несущего удерживается на ВЕСЬ диал —
+// включая резолв имени ноды внутри node-connect (шов
+// `NodeResolver`); если вложенный путь резолва достигнет роутера
+// СНОВА на том же потоке, он ждёт ТОТ ЖЕ мьютекс — ДЕДЛОК
+// (нарушена эталонная дисциплина bootstrap: CONFIGURATION §5
+// «bootstrap не должен зациклиться», ARCHITECTURE §3 «избегать
+// циклов DNS↔proxy bootstrap»). Прецедент формы —
+// `carrier_dialer::LEG_VISITING`: честный отказ, скрытых
+// фолбэков НЕТ (failover эндпоинтов оркестратора — легитимный
+// путь вызывающей стороны, не фолбэк роутера).
+thread_local! {
+    /// Текущий поток исполняет прокси-диал роутера (`RoutedDialGuard`).
+    static ROUTED_DIAL_ACTIVE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// RAII-рамка: флаг ставится на входе, снимается на выходе (успех
+/// ИЛИ провал — включая раскрутку на панике). Второй вход того же
+/// потока — честный отказ (рамка отказа флаг НЕ трогает —
+/// дисциплина `LEG_VISITING`). Прямая ветвь роутера рамкой НЕ
+/// покрыта: системный сокет не резолвит имён — вложенного пути к
+/// роутеру у неё нет.
+#[derive(Debug)]
+struct RoutedDialGuard;
+
+impl RoutedDialGuard {
+    fn enter() -> io::Result<Self> {
+        let entered = ROUTED_DIAL_ACTIVE.with(|cell| {
+            if cell.get() {
+                false
+            } else {
+                cell.set(true);
+                true
+            }
+        });
+        if entered {
+            Ok(Self)
+        } else {
+            Err(io::Error::other(
+                "routed dns dial re-entry: the nested resolution depends on the router itself on the same thread (bootstrap cycle guard — AUD-T2-03)",
+            ))
+        }
+    }
+}
+
+impl Drop for RoutedDialGuard {
+    fn drop(&mut self) {
+        ROUTED_DIAL_ACTIVE.with(|cell| cell.set(false));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // прод-диалер (собственный экземпляр — владение роутера)
 // ---------------------------------------------------------------------------
 
@@ -318,6 +374,10 @@ where
         let deadline = Instant::now() + budget;
         match proxy {
             Some(name) => {
+                // AUD-T2-03: предохранитель ре-входа — ДО мьютекса
+                // несущего (вложенный диал того же потока — честный
+                // отказ, а не дедлок на том же мьютексе).
+                let _guard = RoutedDialGuard::enter()?;
                 let mut carrier = self
                     .carrier
                     .lock()
@@ -347,6 +407,9 @@ where
     ) -> io::Result<Box<dyn RoutedDatagram>> {
         match proxy {
             Some(name) => {
+                // AUD-T2-03: дисциплина `dial_stream` (предохранитель
+                // ре-входа — ДО мьютекса несущего).
+                let _guard = RoutedDialGuard::enter()?;
                 let mut carrier = self
                     .carrier
                     .lock()
@@ -902,6 +965,143 @@ mod tests {
                 response: self.datagram_response.lock().expect("resp").clone(),
                 log: Arc::new(Mutex::new(Vec::new())),
             }))
+        }
+    }
+
+    // ===== AUD-T2-03 — предохранитель ре-входа (цикл bootstrap) =====
+
+    /// Инертная сессия (форма для Bound-проверки `RoutedDialer`-импла —
+    /// тесты ре-входа не консумируют сессию: диал отказывает РАНО).
+    struct InertSession;
+
+    impl PollSession for InertSession {
+        fn write_payload(&mut self, _buf: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+        fn read_pending(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    impl PollDatagram for InertSession {
+        fn send_payload(&mut self, _buf: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+        fn recv_pending(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    // Associated-типы `ProxyDialer` (`Tcp`/`Udp`) обязаны
+    // реализовывать `TcpProxySession`/`UdpProxySession` — инертная
+    // сессия дублирует те же пустые формы.
+    impl crate::tun_pipeline::TcpProxySession for InertSession {
+        fn write_payload(&mut self, _buf: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+        fn read_response(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    impl crate::tun_pipeline::UdpProxySession for InertSession {
+        fn send_payload(&mut self, _buf: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+        fn recv_response(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    /// Несущий-фейк: `reenter` — диал пытается войти в рамку роутера
+    /// СНОВА на том же потоке (эмуляция вложенного пути резолва:
+    /// `dial_tcp` → шов `NodeResolver` имени ноды → оркестратор →
+    /// `DnsEndpointRouter` → ТОТ ЖЕ `CarrierRoutedDialer`).
+    struct ReentrantCarrier {
+        reenter: bool,
+    }
+
+    impl ProxyDialer for ReentrantCarrier {
+        type Tcp = InertSession;
+        type Udp = InertSession;
+
+        fn dial_tcp(
+            &mut self,
+            _proxy: &str,
+            _target: &ProxyDialTarget,
+            _dst_port: u16,
+        ) -> io::Result<Self::Tcp> {
+            if self.reenter {
+                // Вложенный вход — ЧЕСТНЫЙ отказ (не дедлок на том же
+                // мьютексе несущего): дисциплина [`RoutedDialGuard`].
+                let _nested = RoutedDialGuard::enter()?;
+            }
+            Ok(InertSession)
+        }
+
+        fn dial_udp(
+            &mut self,
+            _proxy: &str,
+            _target: &ProxyDialTarget,
+            _dst_port: u16,
+        ) -> io::Result<Self::Udp> {
+            if self.reenter {
+                let _nested = RoutedDialGuard::enter()?;
+            }
+            Ok(InertSession)
+        }
+    }
+
+    #[test]
+    fn routed_dial_guard_rejects_same_thread_reentry() {
+        // Примитив: второй вход того же потока — честный отказ; рамка
+        // отказа флаг НЕ трогает (дисциплина `LEG_VISITING`) — после
+        // снятия внешней рамки вход снова легитимен.
+        let outer = RoutedDialGuard::enter().expect("первый вход легитимен");
+        let err = RoutedDialGuard::enter().expect_err("ре-вход должен быть отклонён");
+        assert!(
+            err.to_string().contains("bootstrap cycle guard"),
+            "форма отказа цикла: {err}"
+        );
+        drop(outer);
+        let _again = RoutedDialGuard::enter().expect("вход после снятия рамки");
+    }
+
+    #[test]
+    fn carrier_routed_proxy_dial_reentry_refuses_honestly() {
+        // Трассировка, редуцированная до рамки: ВНЕШНИЙ `dial_stream`
+        // ставит рамку; вложенный путь (диал имени ноды) пытается войти
+        // СНОВА — ЧЕСТНЫЙ отказ вместо дедлока на том же мьютексе.
+        let router = CarrierRoutedDialer::new(ReentrantCarrier { reenter: true });
+        let dst = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1));
+        let err = match router.dial_stream(Some("p"), dst, 443, Duration::from_secs(1)) {
+            Err(err) => err,
+            Ok(_) => panic!("ре-вход должен отклоняться честно (не дедлок)"),
+        };
+        assert!(
+            err.to_string().contains("bootstrap cycle guard"),
+            "форма отказа цикла (TCP): {err}"
+        );
+        let err = match router.dial_datagram(Some("p"), dst, 53) {
+            Err(err) => err,
+            Ok(_) => panic!("ре-вход должен отклоняться честно (не дедлок)"),
+        };
+        assert!(
+            err.to_string().contains("bootstrap cycle guard"),
+            "форма отказа цикла (UDP): {err}"
+        );
+    }
+
+    #[test]
+    fn carrier_routed_guard_releases_between_dials() {
+        // Последовательные диалы одного потока: RAII-рамка снимается на
+        // выходе — второй диал легитимен (ложных срабатываний НЕТ).
+        let router = CarrierRoutedDialer::new(ReentrantCarrier { reenter: false });
+        let dst = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1));
+        for _ in 0..2 {
+            router
+                .dial_stream(Some("p"), dst, 443, Duration::from_secs(1))
+                .expect("диал после снятия прежней рамки");
         }
     }
 
