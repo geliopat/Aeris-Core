@@ -161,8 +161,13 @@ impl<S> WsStream<S> {
 
 impl<S: AsyncWrite + Unpin> WsStream<S> {
     /// Выталкивать `ctrl_buf`, затем `frame_buf` в `inner`. `Ok(())` — всё
-    /// выталкиено; `Pending` — `inner` блокируется (остаток сохранён).
-    fn flush_writes(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+    /// выталкиено; `Pending` — `inner` блокируется (остаток сохранён);
+    /// `Err` — ошибка записи стрима (AUD-T3B-01: ошибка БОЛЬШЕ НЕ
+    /// ГАСИТСЯ — паритет mihomo `WriteMessage` @
+    /// transport/vmess/websocket.go:106-113: ошибка записи
+    /// возвращает вызывающему; ранняя версия «чистила буфер и
+    /// рапортовала успех» = тихая потеря данных приложения).
+    fn flush_writes(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         loop {
             if self.ctrl_pos < self.ctrl_buf.len() {
                 let slice = &self.ctrl_buf[self.ctrl_pos..];
@@ -174,12 +179,15 @@ impl<S: AsyncWrite + Unpin> WsStream<S> {
                             self.ctrl_pos = 0;
                         }
                     }
-                    Poll::Ready(Ok(_)) => return Poll::Pending, // n == 0
-                    Poll::Ready(Err(_)) => {
-                        // Ошибка стрима — гасим (close/shutdown best-effort);
-                        // очистка, чтобы не зациклиться.
+                    Poll::Ready(Ok(_)) => {
+                        return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
+                    } // n == 0
+                    Poll::Ready(Err(e)) => {
+                        // AUD-T3B-01: ошибка честная (очистка —
+                        // только от зацикливания, НЕ от молчания).
                         self.ctrl_buf.clear();
                         self.ctrl_pos = 0;
+                        return Poll::Ready(Err(e));
                     }
                     Poll::Pending => return Poll::Pending,
                 }
@@ -193,20 +201,24 @@ impl<S: AsyncWrite + Unpin> WsStream<S> {
                         if self.frame_pos >= self.frame_buf.len() {
                             self.frame_buf.clear();
                             self.frame_pos = 0;
-                            return Poll::Ready(());
+                            return Poll::Ready(Ok(()));
                         }
                     }
-                    Poll::Ready(Ok(_)) => return Poll::Pending,
-                    Poll::Ready(Err(_)) => {
+                    Poll::Ready(Ok(_)) => {
+                        return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
+                    }
+                    Poll::Ready(Err(e)) => {
+                        // AUD-T3B-01: ошибка записи — вызывающему;
+                        // буфер очищен только от зацикливания.
                         self.frame_buf.clear();
                         self.frame_pos = 0;
-                        return Poll::Ready(());
+                        return Poll::Ready(Err(e));
                     }
                     Poll::Pending => return Poll::Pending,
                 }
                 continue;
             }
-            return Poll::Ready(());
+            return Poll::Ready(Ok(()));
         }
     }
 }
@@ -298,7 +310,10 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
             this.frame_pos = 0;
         }
         match this.flush_writes(cx) {
-            Poll::Ready(()) => Poll::Ready(Ok(buf.len())),
+            // AUD-T3B-01: ошибка записи — вызывающему (паритет
+            // `WriteMessage`): данные НЕ считаются отправленными.
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(buf.len())),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
             Poll::Pending => Poll::Pending,
         }
     }
@@ -306,7 +321,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         match this.flush_writes(cx) {
-            Poll::Ready(()) => Poll::Ready(Ok(())),
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
             Poll::Pending => Poll::Pending,
         }
     }
@@ -474,5 +490,31 @@ mod tests {
         assert_eq!(&buf[..n], b"2345");
         let n = raw.read(&mut buf).await.expect("read eof");
         assert_eq!(n, 0);
+    }
+
+    /// AUD-T3B-01 регрессия: запись бинарного кадра в ЗАКРЫТЫЙ пир
+    /// обязана вернуть ошибку вызывающему (паритет mihomo
+    /// `WriteMessage` @ transport/vmess/websocket.go:106-113).
+    /// Прежняя версия «чистила буфер и рапортовала `Ok(3)`» =
+    /// ТИХАЯ потеря данных приложения (офлайн-модель аудита:
+    /// `duplex`, второй конец закрыт после 101).
+    #[tokio::test]
+    async fn write_to_closed_peer_reports_the_error() {
+        let (writer, reader) = tokio::io::duplex(64);
+        drop(reader); // пир-конец закрыт → запись стрима отказывает.
+        let mut stream = WsStream::new(writer, Vec::new());
+        let err = stream
+            .write(b"abc")
+            .await
+            .expect_err("запись в закрытый пир обязана отказать");
+        // Вторая запись тоже отказывает честно (буфер очищен только
+        // от зацикливания — состояние не «залипает» и не паникует).
+        let err2 = stream
+            .write(b"def")
+            .await
+            .expect_err("повторная запись тоже отказывает");
+        let _ = (err, err2); // обе ошибки честные (не молчание).
+        // Flush без остатка — честный успех (нечего выталкивать).
+        stream.flush().await.expect("пустой flush — успех");
     }
 }
