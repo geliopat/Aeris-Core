@@ -328,9 +328,10 @@ pub enum NodeNetwork {
     /// VLESS over TCP (+ optional REALITY / Vision).
     #[default]
     Tcp,
-    /// VLESS over XHTTP (splithttp); with `reality-opts` present the
-    /// stream-one mode over the REALITY record layer is the connect path
-    /// (`connect_xhttp_reality`).
+    /// VLESS over XHTTP (splithttp); с `reality-opts` рекорд-слой
+    /// оборачивает КАЖДУЮ ногу персистентной сессии
+    /// (`connect_xhttp_session`: паритет-фоллоу-аут 3);
+    /// single-exchange форма — `connect_xhttp_reality`.
     XHttp,
     /// VLESS/VMess/Trojan over WebSocket (RFC 6455) or HTTPUpgrade
     /// (`ws-opts.v2ray-http-upgrade`) over TCP+TLS (P2 срез H).
@@ -3139,16 +3140,16 @@ async fn dial_node_stream(
         h2,
     } = vless_dial_plan(spec, tls)?;
     // XHTTP-3: диспетч XHTTP — ЗДЕСЬ (полная спека ноды): сессия
-    // XHTTP владеет собственным TCP+TLS+h2 (`HttpClient`), общий
-    // TCP-цикл [`dial_transport`] к ней неприменим (паритет mihomo
-    // `Client.Dial`: сессия 1:1 на туннель, VLESS-слой садится
-    // СВЕРХУ дуплекс-сессии). Граница композиции: shadow-tls V2 —
-    // фрейминг-поверхность `dial_transport` (не rustls-конфиг) —
-    // честный отказ; V1/ECH/trust — конфиг-уровень (rustls-
-    // семантика): композиция через план (`tls_cfg`). REALITY —
-    // граница XHTTP-2 (`connect_xhttp_session`: рекорд-памп —
-    // фоллоу-аут; single-exchange форма доказана
-    // `connect_xhttp_reality`).
+    // XHTTP владеет собственным TCP+TLS+h2 (`HttpClient`) ИЛИ
+    // рекорд-пампом REALITY-ног (`connect_xhttp_session`:
+    // паритет-фоллоу-аут 3; single-exchange форма —
+    // `connect_xhttp_reality*`), общий TCP-цикл [`dial_transport`]
+    // к ней неприменим (паритет mihomo `Client.Dial`: сессия 1:1 на
+    // туннель, VLESS-слой садится СВЕРХУ дуплекс-сессии). Граница
+    // композиции: shadow-tls V2 — фрейминг-поверхность
+    // `dial_transport` (не rustls-конфиг) — честный отказ;
+    // V1/ECH/trust — конфиг-уровень (rustls-семантика): композиция
+    // через план (`tls_cfg`).
     if spec.network == NodeNetwork::XHttp {
         if spec
             .shadow_tls
@@ -4843,9 +4844,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn xhttp_reality_refuses_before_network() {
-        // REALITY + персистентная сессия — граница XHTTP-2 (рекорд-
-        // памп — фоллоу-аут) ДО резолва (хост — несуществующий).
+    async fn xhttp_reality_dispatch_reaches_session_path() {
+        // REALITY + персистентная сессия — рекорд-памп ног
+        // (`connect_xhttp_session`: паритет-фоллоу-аут 3; граница
+        // XHTTP-2 снята): диспетч доходит до сессии, та — до резолва
+        // (хост несуществующий → честный Resolve, не Unsupported).
         let (transport, tls) = inert_transport_and_tls();
         let mut spec = xhttp_dispatch_spec("aeris-xhttp3-reality.invalid");
         spec.reality = Some(RealityOpts {
@@ -4853,10 +4856,10 @@ mod tests {
             short_id: [0u8; 8],
         });
         let err = match dial_node_stream(&spec, &transport, &tls, None).await {
-            Ok(_) => panic!("REALITY-граница отклоняет"),
+            Ok(_) => panic!("резолв обязан пасть"),
             Err(err) => err,
         };
-        assert!(matches!(err, ConnectError::Unsupported(_)), "{err}");
+        assert!(matches!(err, ConnectError::Resolve(_)), "{err}");
     }
 
     #[tokio::test]

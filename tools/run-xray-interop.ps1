@@ -167,6 +167,18 @@ Write-Host "`n=== aeris-connect VLESS over XHTTP packet-up+REALITY interop ===" 
 cargo test -p aeris-connect --test xhttp_reality_packetup_interop -- --test-threads=1 --nocapture
 $connectXhttpPacketUpExit = $LASTEXITCODE
 
+# 4m2. XHTTP PERSISTENT SESSION over REALITY (паритет-фоллоу-аут 3;
+#     дизайн утверждён владельцем 01.01): connect_node ->
+#     dial_node_stream -> connect_xhttp_session (рекорд-памп КАЖДОЙ
+#     ноги: TCP -> reality_dial -> owned-туннель -> те же h2-драйверы)
+#     -> реальный Xray. Покрытие: stream-one (auto — прод-форма
+#     владельца), stream-up и packet-up (явные режимы — эталонная
+#     семантика: auto+reality не резолвится в них); VLESS-фрейминг
+#     СВЕРХУ сессии (полный прод-стек).
+Write-Host "`n=== aeris-connect VLESS over XHTTP SESSION+REALITY interop ===" -ForegroundColor Cyan
+cargo test -p aeris-connect --test xhttp_reality_session_interop -- --test-threads=1 --nocapture
+$connectXhttpSessionExit = $LASTEXITCODE
+
 # 4n. VMess dispatch slice (PROTO-02, P1 slice A): Mihomo-style profile ->
 #     VmessNodeSpec::from_proxy_json -> connect_vmess / connect_vmess_udp ->
 #     real Xray VMess inbound (AEAD, alterId=0; legacy removed in v26.x) ->
@@ -281,6 +293,6 @@ Write-Host "`n=== aeris-connect GUN PING-keepalive live interop ===" -Foreground
 cargo test -p aeris-connect --test grpc_ping_interop -- --test-threads=1 --nocapture
 $grpcPingExit = $LASTEXITCODE
 
-$exit = if ($vlessExit -ne 0 -or $xhttpExit -ne 0 -or $h3Exit -ne 0 -or $udpExit -ne 0 -or $streamExit -ne 0 -or $connectExit -ne 0 -or $connectXhttpExit -ne 0 -or $realityExit -ne 0 -or $connectRealityExit -ne 0 -or $visionExit -ne 0 -or $connectXhttpRealityExit -ne 0 -or $connectXhttpStreamUpExit -ne 0 -or $connectXhttpPacketUpExit -ne 0 -or $vmessExit -ne 0 -or $trojanExit -ne 0 -or $ss2022Exit -ne 0 -or $wsHttpExit -ne 0 -or $grpcExit -ne 0 -or $composeVmessExit -ne 0 -or $composeTrojanExit -ne 0 -or $composeSs2022RealityExit -ne 0 -or $composeSs2022TlsExit -ne 0 -or $ntpExit -ne 0 -or $grpcPingExit -ne 0) { 1 } else { 0 }
-Write-Host "Interop test exit codes: vless=$vlessExit xhttp=$xhttpExit h3=$h3Exit udp=$udpExit stream=$streamExit connect=$connectExit connectXhttp=$connectXhttpExit reality=$realityExit connectReality=$connectRealityExit vision=$visionExit connectXhttpReality=$connectXhttpRealityExit connectXhttpStreamUp=$connectXhttpStreamUpExit connectXhttpPacketUp=$connectXhttpPacketUpExit vmess=$vmessExit trojan=$trojanExit ss2022=$ss2022Exit wsHttp=$wsHttpExit grpc=$grpcExit composeVmess=$composeVmessExit composeTrojan=$composeTrojanExit composeSs2022Reality=$composeSs2022RealityExit composeSs2022Tls=$composeSs2022TlsExit ntp=$ntpExit grpcPing=$grpcPingExit"
+$exit = if ($vlessExit -ne 0 -or $xhttpExit -ne 0 -or $h3Exit -ne 0 -or $udpExit -ne 0 -or $streamExit -ne 0 -or $connectExit -ne 0 -or $connectXhttpExit -ne 0 -or $realityExit -ne 0 -or $connectRealityExit -ne 0 -or $visionExit -ne 0 -or $connectXhttpRealityExit -ne 0 -or $connectXhttpStreamUpExit -ne 0 -or $connectXhttpPacketUpExit -ne 0 -or $connectXhttpSessionExit -ne 0 -or $vmessExit -ne 0 -or $trojanExit -ne 0 -or $ss2022Exit -ne 0 -or $wsHttpExit -ne 0 -or $grpcExit -ne 0 -or $composeVmessExit -ne 0 -or $composeTrojanExit -ne 0 -or $composeSs2022RealityExit -ne 0 -or $composeSs2022TlsExit -ne 0 -or $ntpExit -ne 0 -or $grpcPingExit -ne 0) { 1 } else { 0 }
+Write-Host "Interop test exit codes: vless=$vlessExit xhttp=$xhttpExit h3=$h3Exit udp=$udpExit stream=$streamExit connect=$connectExit connectXhttp=$connectXhttpExit reality=$realityExit connectReality=$connectRealityExit vision=$visionExit connectXhttpReality=$connectXhttpRealityExit connectXhttpStreamUp=$connectXhttpStreamUpExit connectXhttpPacketUp=$connectXhttpPacketUpExit connectXhttpSession=$connectXhttpSessionExit vmess=$vmessExit trojan=$trojanExit ss2022=$ss2022Exit wsHttp=$wsHttpExit grpc=$grpcExit composeVmess=$composeVmessExit composeTrojan=$composeTrojanExit composeSs2022Reality=$composeSs2022RealityExit composeSs2022Tls=$composeSs2022TlsExit ntp=$ntpExit grpcPing=$grpcPingExit"
 exit $exit

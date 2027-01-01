@@ -24,10 +24,22 @@
 //! `UplinkGuard` stream-up отменяет uplink-задачу своим дропом).
 //!
 //! Границы (документированные, XHTTP-2):
-//! - REALITY-персистентность — НЕ воткнута: рекорд-слой `aeris-reality`
-//!   доказан в single-exchange форме (`connect_xhttp_reality*`);
-//!   персистентный рекорд-памп — отдельный фоллоу-аут. REALITY-нода →
-//!   честный `Unsupported` на конструкторе (до сети).
+//! - REALITY-персистентность — ВОТКНУТА (паритет-фоллоу-аут 3; дизайн
+//!   утверждён владельцем 01.01): каждая нога сессии — рекорд-памп
+//!   `aeris-reality` (`reality_dial` → owned-туннель
+//!   [`aeris_reality::RealityTunnel`] → те же h2-драйверы). Сессионная композиция (транспортный крейт не
+//!   тронут — паритет слоёв эталона: xhttp-клиент reality-агностичен,
+//!   обёртка живёт на слое композиции `vless.go:674-724`/`308-340`);
+//!   ограничение режимов — [`effective_mode`] (паритет `EffectiveMode` @
+//!   `transport/xhttp/config.go:77-89`: явные режимы насквозь;
+//!   auto+reality → stream-one/stream-up). Download-сторона —
+//!   РОДИТЕЛЬСКАЯ конфигурация (паритет `downloadRealityCfg :=
+//!   v.realityConfig` @ `vless.go:771`; `RealityOpts`-переопределение —
+//!   `Unsupported` на разборе, долг 2а). Дедлайн ноги ограничивает
+//!   ТОЛЬКО хендшейк (семантика `reality_dial`); туннель живёт до дропа
+//!   хендла. Профиль h2 — текущая дисциплина сессионного пути
+//!   (`with_tls_config` → профиль не резолвится; расхождение с
+//!   single-exchange формами — существующее, вне scope среза).
 //! - XMUX `reuse-settings` — XMUX-развилка (решение владельца 01.01
 //!   «2а сейчас, развилка позже»): блок отклоняется на разборе
 //!   `parse_xhttp_opts` (честный — молчаливый игнор солгал бы о
@@ -68,8 +80,12 @@ use aeris_xhttp::range::Range;
 use aeris_xhttp::request::{
     prepare_download_request, prepare_packet_request, prepare_stream_request,
 };
-use aeris_xhttp::{RequestTarget, SystemRng, XHttpOptions, XHttpSettings};
-use aeris_xhttp_transport::h2_chromium::H2Downlink;
+use aeris_xhttp::{PreparedRequest, RequestTarget, SystemRng, XHttpOptions, XHttpSettings};
+use aeris_xhttp_transport::client::build_h2_request;
+use aeris_xhttp_transport::h2_chromium::{
+    H2Downlink, h2_exchange_with_profile, h2_open_with_profile,
+    h2_uplink_fire_and_forget_with_profile, prepared_body,
+};
 use aeris_xhttp_transport::stream::UplinkGuard;
 use aeris_xhttp_transport::{HttpClient, HttpClientConfig};
 
@@ -398,14 +414,236 @@ impl PacketUpAccumulator {
     }
 }
 
+// ===================== исполнитель ног =====================
+
+/// Исполнитель ног сессии (паритет-фоллоу-аут 3): все режимы
+/// диспетчатся через один интерфейс, различие — транспорт каждой
+/// ноги:
+/// - [`LegBackend::Rustls`] — rustls-клиент сессионной дисциплины
+///   (`with_tls_config`: профиль не резолвится — дефолтные Chromium
+///   h2 SETTINGS);
+/// - [`LegBackend::Reality`] — рекорд-памп `aeris-reality`: КАЖДАЯ
+///   операция-нога поднимает НОВОЕ TCP-соединение к таргету и
+///   оборачивает его туннелем [`aeris_reality::reality_dial`]
+///   (паритет обёртки на уровне соединения эталона:
+///   `makeTransport`/`streamTLSConn` @ `vless.go:674-724`/`:308-340`;
+///   xhttp-клиент reality-агностичен — обёртка живёт на слое
+///   композиции).
+///
+/// Дедлайн ноги ограничивает ТОЛЬКО хендшейк рекорда (семантика
+/// [`aeris_reality::reality_dial`]); туннель живёт до дропа хендла
+/// вызывающей стороной. Профиль h2 — `None` (дисциплина сессионного
+/// пути: `with_tls_config` профиль не резолвится — расхождение с
+/// single-exchange формами существующее, вне scope среза).
+/// `Rustls` — в боксе: `HttpClient` крупен (гипер-клиент + rustls-
+/// конфиг), а исполнителей в сессии не более ДВУХ (основная и
+/// download-стороны); бокс снимает паразитную разницу размеров
+/// вариантов, индукция же дешёва (ноги строятся РАЗ-ДВА на сессию).
+enum LegBackend {
+    Rustls(Box<HttpClient>),
+    Reality(aeris_reality::RealityConfig),
+}
+
+impl LegBackend {
+    /// ONE reality-нога: TCP к таргету (дисциплина авторити — паритет
+    /// `connect_tls` @ `client.rs:485-491`: "host:port", порт после
+    /// последнего двоеточия — IPv6-литералы корректно; голый хост →
+    /// 443) → рекорд-памп ([`aeris_reality::reality_dial`]).
+    ///
+    /// Адрес сессионного шва — ЛИТЕРАЛ (шов M-15б-2 резолвит ДО ног),
+    /// повторный lookup не требуется; дисциплина отказа — паритет
+    /// `connect_tls` (ошибка транспорта на TCP-фазе, рекордная —
+    /// [`ConnectError::Reality`] на хендшейке).
+    async fn reality_leg(
+        target: &RequestTarget,
+        config: &aeris_reality::RealityConfig,
+        handshake_deadline: std::time::Instant,
+    ) -> Result<aeris_reality::RealityTunnel, ConnectError> {
+        let (host, port): (String, u16) = match target.host.rsplit_once(':') {
+            Some((h, p)) => (
+                h.trim_matches(['[', ']']).to_owned(),
+                p.parse()
+                    .map_err(|_| ConnectError::XHttp(aeris_xhttp::Error::InvalidUrl))?,
+            ),
+            None => (target.host.trim_matches(['[', ']']).to_owned(), 443),
+        };
+        let tcp = tokio::net::TcpStream::connect((host.as_str(), port))
+            .await
+            .map_err(|_| ConnectError::XHttp(aeris_xhttp::Error::Transport))?;
+        aeris_reality::reality_dial(tcp, config.clone(), handshake_deadline)
+            .await
+            .map_err(ConnectError::Reality)
+    }
+
+    /// ONE full-duplex обмен stream-one: тело — канал uplink, ответ —
+    /// инкрементальный downlink того же обмена (паритет
+    /// `execute_stream_one_chromium` @ `client.rs:247-272`).
+    async fn stream_one(
+        &self,
+        prepared: &PreparedRequest,
+        target: &RequestTarget,
+        body_rx: mpsc::Receiver<io::Result<Bytes>>,
+        deadline: Duration,
+    ) -> Result<(u16, H2Downlink, Option<JoinHandle<()>>), ConnectError> {
+        match self {
+            Self::Rustls(client) => client
+                .execute_stream_one_chromium(prepared, target, body_rx, deadline)
+                .await
+                .map_err(ConnectError::XHttp),
+            Self::Reality(config) => {
+                let request = build_h2_request(prepared, target).map_err(ConnectError::XHttp)?;
+                let tunnel =
+                    Self::reality_leg(target, config, std::time::Instant::now() + deadline).await?;
+                h2_open_with_profile(tunnel, request, Some(body_rx), deadline, None)
+                    .await
+                    .map_err(ConnectError::XHttp)
+            }
+        }
+    }
+
+    /// ONE persistent GET-downlink: статус-гейт, без тела запроса;
+    /// downlink живёт весь lifetime сессии (паритет
+    /// `execute_downlink_open` @ `client.rs:339-352`).
+    async fn downlink_open(
+        &self,
+        prepared: &PreparedRequest,
+        target: &RequestTarget,
+        deadline: Duration,
+    ) -> Result<(u16, H2Downlink), ConnectError> {
+        match self {
+            Self::Rustls(client) => client
+                .execute_downlink_open(prepared, target, deadline)
+                .await
+                .map_err(ConnectError::XHttp),
+            Self::Reality(config) => {
+                let request = build_h2_request(prepared, target).map_err(ConnectError::XHttp)?;
+                let tunnel =
+                    Self::reality_leg(target, config, std::time::Instant::now() + deadline).await?;
+                let (status, downlink, _no_uplink) =
+                    h2_open_with_profile(tunnel, request, None, deadline, None)
+                        .await
+                        .map_err(ConnectError::XHttp)?;
+                Ok((status, downlink))
+            }
+        }
+    }
+
+    /// stream-up БЕЗ download: GET-downlink + POST-uplink
+    /// fire-and-forget на НОВОМ соединении (паритет
+    /// `execute_stream_up_chromium` @ `client.rs:279-298`: статус GET
+    /// ожидается ДО старта POST).
+    async fn stream_up(
+        &self,
+        get_prepared: &PreparedRequest,
+        post_prepared: &PreparedRequest,
+        target: &RequestTarget,
+        body_rx: mpsc::Receiver<io::Result<Bytes>>,
+        deadline: Duration,
+    ) -> Result<(H2Downlink, UplinkGuard), ConnectError> {
+        match self {
+            Self::Rustls(client) => {
+                let session = client
+                    .execute_stream_up_chromium(
+                        get_prepared,
+                        post_prepared,
+                        target,
+                        body_rx,
+                        deadline,
+                    )
+                    .await
+                    .map_err(ConnectError::XHttp)?;
+                Ok(session.into_parts())
+            }
+            Self::Reality(_) => {
+                // Reality: обе ноги — РАЗДЕЛЬНЫЕ рекорд-туннели
+                // (паритет эталона: два независимых DialContext;
+                // дисциплина — та же, что у download-разделения:
+                // GET-статус до старта POST).
+                let (_status, downlink) =
+                    self.downlink_open(get_prepared, target, deadline).await?;
+                let guard = self.spawn_uplink(post_prepared, target, body_rx)?;
+                Ok((downlink, guard))
+            }
+        }
+    }
+
+    /// Uplink POST fire-and-forget (stream-up): НОВОЕ соединение;
+    /// ошибки соединения НЕ всплывают (всплывают на downlink —
+    /// эталонная дисциплина: Xray не флашит uplink-ответ promptly);
+    /// дроп guard отменяет задачу (паритет `Conn.Close`).
+    fn spawn_uplink(
+        &self,
+        prepared: &PreparedRequest,
+        target: &RequestTarget,
+        body_rx: mpsc::Receiver<io::Result<Bytes>>,
+    ) -> Result<UplinkGuard, ConnectError> {
+        match self {
+            Self::Rustls(client) => client
+                .spawn_uplink_fire_and_forget(prepared, target, body_rx)
+                .map_err(ConnectError::XHttp),
+            Self::Reality(config) => {
+                let up_req = build_h2_request(prepared, target).map_err(ConnectError::XHttp)?;
+                let config = config.clone();
+                let target = target.clone();
+                // Дисциплина fire-and-forget — паритет
+                // `spawn_uplink_fire_and_forget` @ `client.rs:311-331`
+                // (задача глотает ошибки; хендшейк-дедлайн — бюджет
+                // установки сессии).
+                let handle = tokio::spawn(async move {
+                    let deadline = std::time::Instant::now() + SESSION_OPEN_DEADLINE;
+                    if let Ok(tunnel) = Self::reality_leg(&target, &config, deadline).await {
+                        let _ =
+                            h2_uplink_fire_and_forget_with_profile(tunnel, up_req, body_rx, None)
+                                .await;
+                    }
+                });
+                Ok(UplinkGuard::new(handle))
+            }
+        }
+    }
+
+    /// ONE packet-up POST: буферизованное тело, ответ — статус + хвост
+    /// (паритет `execute_chromium_h2` @ `client.rs:215-233`).
+    async fn exchange(
+        &self,
+        prepared: &PreparedRequest,
+        target: &RequestTarget,
+        min_bytes: usize,
+        deadline: Duration,
+    ) -> Result<(), ConnectError> {
+        match self {
+            Self::Rustls(client) => {
+                client
+                    .execute_chromium_h2(prepared, target, min_bytes, deadline)
+                    .await
+                    .map_err(ConnectError::XHttp)?;
+                Ok(())
+            }
+            Self::Reality(config) => {
+                let request = build_h2_request(prepared, target).map_err(ConnectError::XHttp)?;
+                let body = prepared_body(prepared).map_err(ConnectError::XHttp)?;
+                let tunnel =
+                    Self::reality_leg(target, config, std::time::Instant::now() + deadline).await?;
+                h2_exchange_with_profile(tunnel, request, body, min_bytes, deadline, None)
+                    .await
+                    .map_err(ConnectError::XHttp)?;
+                Ok(())
+            }
+        }
+    }
+}
+
 /// POST-цикл packet-up (фон): чанел → аккумулятор → POST с
 /// `seq++` и пейсингом `scMinPostsIntervalMs` (паритет seq-цикла
 /// `connect_xhttp`: интервал рандомизируется НА каждый POST, зазор
-/// отсчитывается от времени прошлого POST). Ошибка POST —
-/// завершение цикла (честный сигнал всплывает на downlink: сессия
-/// сервера умирает — эталонная дисциплина stream/packet-режимов).
+/// отсчитывается от времени прошлого POST). Логика пейсинга —
+/// ЕДИНАЯ для обоих исполнителей ([`LegBackend`]: каждая нога
+/// POST-цикла — новое соединение, рекорд-памп — на нём). Ошибка
+/// POST — завершение цикла (честный сигнал всплывает на downlink:
+/// сессия сервера умирает — эталонная дисциплина stream/packet-
+/// режимов).
 async fn packet_up_post_loop(
-    client: HttpClient,
+    backend: LegBackend,
     settings: XHttpSettings,
     target: RequestTarget,
     session_id: String,
@@ -418,6 +656,7 @@ async fn packet_up_post_loop(
         settings: &settings,
         target: &target,
         session_id: &session_id,
+        backend: &backend,
         rng: SystemRng,
         min_interval,
         last_write: None,
@@ -431,7 +670,7 @@ async fn packet_up_post_loop(
                 while !acc.is_empty() {
                     match acc.take_post() {
                         Some((seq, chunk)) => {
-                            if ctx.post(&client, seq, &chunk).await.is_err() {
+                            if ctx.post(seq, &chunk).await.is_err() {
                                 return;
                             }
                         }
@@ -442,20 +681,21 @@ async fn packet_up_post_loop(
             }
         }
         while let Some((seq, chunk)) = acc.take_post() {
-            if ctx.post(&client, seq, &chunk).await.is_err() {
+            if ctx.post(seq, &chunk).await.is_err() {
                 return;
             }
         }
     }
 }
 
-/// Контекст packet-up POST-цикла (идентичность запроса + состояние
-/// пейсинга — сгруппировано: лимит аргументов; семантика — та же,
-/// что у отдельный аргументов).
+/// Контекст packet-up POST-цикла (идентичность запроса, исполнитель
+/// и состояние пейсинга — сгруппировано: лимит аргументов; семантика
+/// та же, что у отдельных аргументов).
 struct PostContext<'a> {
     settings: &'a XHttpSettings,
     target: &'a RequestTarget,
     session_id: &'a str,
+    backend: &'a LegBackend,
     rng: SystemRng,
     min_interval: Range,
     last_write: Option<tokio::time::Instant>,
@@ -466,12 +706,7 @@ impl PostContext<'_> {
     /// Пейсинг: интервал рандомизируется НА каждый POST, зазор
     /// отсчитывается от времени прошлого POST (паритет seq-цикла
     /// `connect_xhttp`).
-    async fn post(
-        &mut self,
-        client: &HttpClient,
-        seq: u64,
-        chunk: &[u8],
-    ) -> Result<(), ConnectError> {
+    async fn post(&mut self, seq: u64, chunk: &[u8]) -> Result<(), ConnectError> {
         if self.min_interval.from > 0 {
             let interval_ms = self
                 .min_interval
@@ -494,10 +729,9 @@ impl PostContext<'_> {
             &mut self.rng,
         )
         .map_err(ConnectError::XHttp)?;
-        client
-            .execute_chromium_h2(&post_req, self.target, 0, POST_DEADLINE)
-            .await
-            .map_err(ConnectError::XHttp)?;
+        self.backend
+            .exchange(&post_req, self.target, 0, POST_DEADLINE)
+            .await?;
         self.last_write = Some(tokio::time::Instant::now());
         Ok(())
     }
@@ -528,20 +762,26 @@ fn build_session_id(mode: Mode, settings: &XHttpSettings) -> Result<String, Conn
 /// `Client.Dial`: диспетч по режиму, один session-id на туннель).
 ///
 /// Порядок гейтов (fail-closed ДО сети): валидация опций
-/// (`XHttpSettings::try_new`) → REALITY-граница (`Unsupported`) →
-/// download-граница `tls: false` (`Unsupported`) → диспетч режима →
-/// режим-гейт stream-one+download (`vless.go:728-730`) → session-id →
-/// резолв сервера (шов — [`crate::NodeResolver`]) → открытие обмена.
-/// Download-сторона (паритет-фоллоу-аут 2а): блок → отдельный
-/// таргет/настройки/клиент для нисходящего GET; аплинк — на основной
-/// стороне (топологии — док модуля).
+/// (`XHttpSettings::try_new`) → download-граница `tls: false`
+/// (`Unsupported`) → диспетч режима (REALITY-контекст —
+/// [`effective_mode`] @ `config.go:77-89`) → режим-гейт
+/// stream-one+download (`vless.go:728-730`) → session-id → резолв
+/// сервера (шов — [`crate::NodeResolver`]) → открытие обмена.
+/// REALITY (паритет-фоллоу-аут 3): каждая нога сессии — рекорд-
+/// памп [`aeris_reality::reality_dial`] (исполнитель — приватный
+/// `LegBackend` модуля); download-сторона — РОДИТЕЛЬСКАЯ конфигурация
+/// рекорда (паритет `downloadRealityCfg := v.realityConfig` @
+/// `vless.go:771`). Download-блок (паритет-фоллоу-аут 2а): блок →
+/// отдельный таргет/настройки/исполнитель для нисходящего GET;
+/// аплинк — на основной стороне (топологии — док модуля).
 ///
 /// # Errors
 /// [`ConnectError::XHttp`] — валидация опций/wire-формат/открытие
-/// обмена; [`ConnectError::Unsupported`] — REALITY-персистентность
-/// (граница XHTTP-2), stream-one+download, download `tls: false`;
-/// [`ConnectError::Resolve`] — резолв сервера (шов/система, семья —
-/// `prefer.select`).
+/// обмена; [`ConnectError::Unsupported`] — stream-one+download,
+/// download `tls: false`; [`ConnectError::Resolve`] — резолв
+/// сервера (шов/система, семья — `prefer.select`);
+/// [`ConnectError::Reality`] — хендшейк рекорд-ноги (паритет-
+/// фоллоу-аут 3).
 pub async fn connect_xhttp_session(
     spec: &NodeSpec,
     tls: Arc<ClientConfig>,
@@ -550,16 +790,24 @@ pub async fn connect_xhttp_session(
 ) -> Result<XhttpSession, ConnectError> {
     // 1. Валидация опций ДО сети (мусор конфига не долбит сервер).
     let settings = XHttpSettings::try_new(options).map_err(ConnectError::XHttp)?;
-    // 2. REALITY-персистентность — граница XHTTP-2 (рекорд-памп —
-    //    фоллоу-аут; single-exchange форма доказана
-    //    `connect_xhttp_reality*`).
-    if spec.reality.is_some() {
-        return Err(ConnectError::Unsupported(
-            "xhttp persistent over reality (record-layer pump — follow-up)",
-        ));
-    }
+    // 2. REALITY (паритет-фоллоу-аут 3): единая конструкция A1
+    //    ([`crate::build_reality_config`]; SNI/fingerprint/шифры — та
+    //    же дисциплина, что у single-exchange форм и A1-композиций).
+    //    Клон — на КАЖДУЮ ногу (пумп-задача владеет своим экз.).
+    //    Download-сторона — РОДИТЕЛЬСКАЯ конфигурация (паритет
+    //    `downloadRealityCfg := v.realityConfig` @ `vless.go:771`;
+    //    `RealityOpts`-переопределение — `Unsupported` на разборе,
+    //    долг 2а).
+    let reality_config = spec.reality.as_ref().map(|reality| {
+        crate::build_reality_config(
+            reality,
+            &spec.server,
+            spec.server_name.as_deref(),
+            spec.fingerprint.as_deref(),
+        )
+    });
     // 3. Download-сторона (паритет-фоллоу-аут 2а): присутствие блока →
-    //    download-таргет/настройки/клиент (границы — док модуля
+    //    download-таргет/настройки/исполнитель (границы — док модуля
     //    [`crate::xhttp_download`]). Граница: download-`tls: false` —
     //    прод-путь сессии TLS-only (`HttpClient` https-only +
     //    `connect_tls`): честный Unsupported (нодовый `tls: false`
@@ -570,9 +818,11 @@ pub async fn connect_xhttp_session(
             "xhttp download-settings tls=false (session path is TLS-only)",
         ));
     }
-    // 4. Диспетч режима (контекст: reality — гейт выше (до сюда не
-    //    доходит с Some); флаг download — паритет `EffectiveMode` @
-    //    `transport/xhttp/config.go:77-89`).
+    // 4. Диспетч режима (контекст: REALITY — флаг ноды; флаг
+    //    download — паритет `EffectiveMode` @
+    //    `transport/xhttp/config.go:77-89`: явные режимы насквозь;
+    //    auto+reality → stream-one/stream-up; auto без reality →
+    //    packet-up).
     let mode = effective_mode(&options.mode, spec.reality.is_some(), ds.is_some())
         .map_err(ConnectError::XHttp)?;
     // 5. Режим-гейт: stream-one + download → отказ (паритет
@@ -603,18 +853,35 @@ pub async fn connect_xhttp_session(
         scheme: "https".to_owned(),
         host: addr.to_string(),
     };
-    // 8. Клиент основной стороны (паритет `connect_xhttp`:
-    //    alpn/fingerprint/SNI).
-    let config = HttpClientConfig {
-        alpn: vec!["h2".to_owned(), "http/1.1".to_owned()],
-        server_name: spec.server_name.clone(),
-        timeout_secs: Some(30),
-        fingerprint: spec.fingerprint.clone(),
+    // 8. Исполнитель основной стороны. REALITY (паритет-фоллоу-аут 3):
+    //    рекорд-памп — КАЖДАЯ нога поднимает НОВОЕ TCP-соединение к
+    //    таргету и оборачивает туннелем рекорд-слоя (паритет обёртки
+    //    на уровне соединения эталона); rustls-клиент НЕ строится —
+    //    ноги его не используют (честная ресурсная дисциплина;
+    //    публичная сигнатура не меняется — `tls` инертен для reality-
+    //    сессий). Иначе — текущая дисциплина сессии (паритет
+    //    `connect_xhttp`: alpn/fingerprint/SNI).
+    let backend = match reality_config.as_ref() {
+        Some(config) => LegBackend::Reality(config.clone()),
+        None => {
+            let config = HttpClientConfig {
+                alpn: vec!["h2".to_owned(), "http/1.1".to_owned()],
+                server_name: spec.server_name.clone(),
+                timeout_secs: Some(30),
+                fingerprint: spec.fingerprint.clone(),
+            };
+            LegBackend::Rustls(Box::new(
+                HttpClient::with_tls_config(config, (*tls).clone()).map_err(ConnectError::XHttp)?,
+            ))
+        }
     };
-    let client =
-        HttpClient::with_tls_config(config, (*tls).clone()).map_err(ConnectError::XHttp)?;
-    // 9. Download-сторона (2а): таргет + настройки + клиент — `None` →
-    //    обе стороны на основном адресе (форма прежняя).
+    // 9. Download-сторона (2а): таргет + настройки + исполнитель —
+    //    `None` → обе стороны на основном адресе (форма прежняя).
+    //    REALITY: исполнитель — РОДИТЕЛЬСКАЯ конфигурация рекорда
+    //    (паритет `downloadRealityCfg := v.realityConfig` @
+    //    `vless.go:771`); rustls-клиент download-стороны НЕ строится
+    //    (ноги — рекорд-памп; trust-поля/SNI — поверхность
+    //    rustls-хендшейка, рекорд-хендшейк их не использует).
     let download = match ds {
         None => None,
         Some(ds) => {
@@ -651,48 +918,57 @@ pub async fn connect_xhttp_session(
             };
             let download_settings =
                 XHttpSettings::try_new(&download_opts).map_err(ConnectError::XHttp)?;
-            // TLS: композиция родительских ECH/shadow-tls (паритет
-            // `vless.go:743-756`: родитель — дефолт; вложенные
-            // аддоны — Unsupported на разборе) + download trust-поля
-            // (пер-поле дефолты от родителя, паритет `vless.go:736-740`).
-            // Профиль-резолв пропускается (прецедент: прод-вызывающий
+            // Исполнитель: REALITY — РОДИТЕЛЬСКАЯ конфигурация рекорда
+            // (см. шаг 9); иначе — текущая дисциплина (TLS: композиция
+            // родительских ECH/shadow-tls, паритет `vless.go:743-756`:
+            // родитель — дефолт; вложенные аддоны — Unsupported на
+            // разборе + download trust-поля, пер-поле дефолты от
+            // родителя, паритет `vless.go:736-740`. Профиль-резолв
+            // пропускается (прецедент: прод-вызывающий
             // `vless_client_tls(spec, None, false)`; `with_tls_config`
             // profile=None — док сессии).
-            let trust = crate::xhttp_download::download_trust(ds, spec);
-            let download_sni = crate::xhttp_download::download_servername(ds, spec);
-            let fallback = download_sni
-                .clone()
-                .unwrap_or_else(|| crate::xhttp_download::download_server(ds, spec).to_owned());
-            let download_tls = crate::addon_client_tls(
-                spec.ech.as_ref(),
-                spec.shadow_tls.as_ref(),
-                &trust,
-                &fallback,
-                None,
-                false,
-            )
-            .await?;
-            // Клиент: ALPN из блока (дефолт — текущий хардкод
-            // сессионного пути: нодный alpn в сессионном пути
-            // дормантен); SNI — download-servername (дефолт от
-            // родителя); client-fingerprint — из блока (дефолт от
-            // родителя; конвенция A1: `"none"`/пусто = отсутствие).
-            let download_config = HttpClientConfig {
-                alpn: ds
-                    .alpn
-                    .clone()
-                    .unwrap_or_else(|| vec!["h2".to_owned(), "http/1.1".to_owned()]),
-                server_name: download_sni,
-                timeout_secs: Some(30),
-                fingerprint: ds
-                    .client_fingerprint
-                    .clone()
-                    .or_else(|| spec.fingerprint.clone()),
+            let download_backend = match reality_config.as_ref() {
+                Some(config) => LegBackend::Reality(config.clone()),
+                None => {
+                    let trust = crate::xhttp_download::download_trust(ds, spec);
+                    let download_sni = crate::xhttp_download::download_servername(ds, spec);
+                    let fallback = download_sni.clone().unwrap_or_else(|| {
+                        crate::xhttp_download::download_server(ds, spec).to_owned()
+                    });
+                    let download_tls = crate::addon_client_tls(
+                        spec.ech.as_ref(),
+                        spec.shadow_tls.as_ref(),
+                        &trust,
+                        &fallback,
+                        None,
+                        false,
+                    )
+                    .await?;
+                    // Клиент: ALPN из блока (дефолт — текущий хардкод
+                    // сессионного пути: нодный alpn в сессионном пути
+                    // дормантен); SNI — download-servername (дефолт от
+                    // родителя); client-fingerprint — из блока (дефолт
+                    // от родителя; конвенция A1: `"none"`/пусто =
+                    // отсутствие).
+                    let download_config = HttpClientConfig {
+                        alpn: ds
+                            .alpn
+                            .clone()
+                            .unwrap_or_else(|| vec!["h2".to_owned(), "http/1.1".to_owned()]),
+                        server_name: download_sni,
+                        timeout_secs: Some(30),
+                        fingerprint: ds
+                            .client_fingerprint
+                            .clone()
+                            .or_else(|| spec.fingerprint.clone()),
+                    };
+                    LegBackend::Rustls(Box::new(
+                        HttpClient::with_tls_config(download_config, (*download_tls).clone())
+                            .map_err(ConnectError::XHttp)?,
+                    ))
+                }
             };
-            let download_client =
-                HttpClient::with_tls_config(download_config, (*download_tls).clone())
-                    .map_err(ConnectError::XHttp)?;
-            Some((download_target, download_settings, download_client))
+            Some((download_target, download_settings, download_backend))
         }
     };
     // 10. Ветви режимов (топологии — док модуля; download: GET
@@ -707,10 +983,9 @@ pub async fn connect_xhttp_session(
             let (up_tx, up_rx) = mpsc::channel(UPLINK_QUEUE_DEPTH);
             let prepared = prepare_stream_request(&settings, &target, &session_id, &mut rng)
                 .map_err(ConnectError::XHttp)?;
-            let (_status, downlink, pump_guard) = client
-                .execute_stream_one_chromium(&prepared, &target, up_rx, SESSION_OPEN_DEADLINE)
-                .await
-                .map_err(ConnectError::XHttp)?;
+            let (_status, downlink, pump_guard) = backend
+                .stream_one(&prepared, &target, up_rx, SESSION_OPEN_DEADLINE)
+                .await?;
             let (reader, pump) = spawn_downlink_pump(downlink);
             tasks.push(pump);
             if let Some(guard) = pump_guard {
@@ -730,38 +1005,27 @@ pub async fn connect_xhttp_session(
             // `Conn.Close`).
             let (downlink, uplink_guard) = match download.as_ref() {
                 // Download-разделение (2а): GET-downlink — на
-                // download-стороне (таргет + настройки + клиент),
+                // download-стороне (таргет + настройки + исполнитель),
                 // POST-uplink — на основной (паритет `DialStreamUp` @
                 // `client.go:446-456`: streamURL/downloadURL).
                 // Статус GET ожидается ДО старта POST (эталонная
                 // дисциплина `client.go:550-552`: сервер уже
                 // обработал GET — сессия создана).
-                Some((dtarget, dsettings, dclient)) => {
+                Some((dtarget, dsettings, dbackend)) => {
                     let get = prepare_download_request(dsettings, dtarget, &session_id, &mut rng)
                         .map_err(ConnectError::XHttp)?;
-                    let (_status, downlink) = dclient
-                        .execute_downlink_open(&get, dtarget, SESSION_OPEN_DEADLINE)
-                        .await
-                        .map_err(ConnectError::XHttp)?;
-                    let guard = client
-                        .spawn_uplink_fire_and_forget(&post, &target, up_rx)
-                        .map_err(ConnectError::XHttp)?;
+                    let (_status, downlink) = dbackend
+                        .downlink_open(&get, dtarget, SESSION_OPEN_DEADLINE)
+                        .await?;
+                    let guard = backend.spawn_uplink(&post, &target, up_rx)?;
                     (downlink, guard)
                 }
                 None => {
                     let get = prepare_download_request(&settings, &target, &session_id, &mut rng)
                         .map_err(ConnectError::XHttp)?;
-                    let session_h2 = client
-                        .execute_stream_up_chromium(
-                            &get,
-                            &post,
-                            &target,
-                            up_rx,
-                            SESSION_OPEN_DEADLINE,
-                        )
-                        .await
-                        .map_err(ConnectError::XHttp)?;
-                    let (downlink, guard) = session_h2.into_parts();
+                    let (downlink, guard) = backend
+                        .stream_up(&get, &post, &target, up_rx, SESSION_OPEN_DEADLINE)
+                        .await?;
                     (downlink, guard)
                 }
             };
@@ -778,21 +1042,19 @@ pub async fn connect_xhttp_session(
             // `DialPacketUp` @ `client.go:584-594`: downloadURL/
             // downloadCfg) или основная (форма прежняя).
             let (_status, downlink) = match download.as_ref() {
-                Some((dtarget, dsettings, dclient)) => {
+                Some((dtarget, dsettings, dbackend)) => {
                     let get = prepare_download_request(dsettings, dtarget, &session_id, &mut rng)
                         .map_err(ConnectError::XHttp)?;
-                    dclient
-                        .execute_downlink_open(&get, dtarget, SESSION_OPEN_DEADLINE)
-                        .await
-                        .map_err(ConnectError::XHttp)?
+                    dbackend
+                        .downlink_open(&get, dtarget, SESSION_OPEN_DEADLINE)
+                        .await?
                 }
                 None => {
                     let get = prepare_download_request(&settings, &target, &session_id, &mut rng)
                         .map_err(ConnectError::XHttp)?;
-                    client
-                        .execute_downlink_open(&get, &target, SESSION_OPEN_DEADLINE)
-                        .await
-                        .map_err(ConnectError::XHttp)?
+                    backend
+                        .downlink_open(&get, &target, SESSION_OPEN_DEADLINE)
+                        .await?
                 }
             };
             let (reader, pump) = spawn_downlink_pump(downlink);
@@ -808,8 +1070,10 @@ pub async fn connect_xhttp_session(
             // POST-цикл — ОСНОВНАЯ сторона (uplink): паритет
             // `PacketUpWriter` @ `client.go:597-606` (writer несёт
             // `c.cfg`/`uploadTransport` — основные настройки/адрес).
+            // Исполнитель — ОСНОВНОЙ ([`LegBackend`]: каждая итерация
+            // POST-цикла — новое соединение; рекорд-памп — на нём).
             let post_loop = tokio::spawn(packet_up_post_loop(
-                client,
+                backend,
                 settings,
                 target,
                 session_id,
@@ -870,7 +1134,8 @@ mod tests {
         )
     }
 
-    // -- диспетч режима (контекст XHTTP-2: без REALITY/download) ----
+    // -- диспетч режима (контекст XHTTP-2/паритет-фоллоу-аут 3:
+    //    REALITY-гейт снят — контексты без и с реальи/download) ----
 
     #[test]
     fn mode_dispatch_context_table() {
@@ -880,6 +1145,22 @@ mod tests {
         assert_eq!(
             effective_mode(&opts.mode, false, false).unwrap(),
             Mode::PacketUp
+        );
+        // REALITY-контекст (эталон `EffectiveMode` @ `config.go:77-89`):
+        // auto+reality → stream-one (без download) / stream-up (с
+        // download); явные режимы — сквозь, вне зависимости от
+        // reality/download.
+        let auto = XHttpOptions {
+            mode: "auto".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_mode(&auto.mode, true, false).unwrap(),
+            Mode::StreamOne
+        );
+        assert_eq!(
+            effective_mode(&auto.mode, true, true).unwrap(),
+            Mode::StreamUp
         );
         // Явные режимы — сквозь.
         for (spec_mode, expected) in [
@@ -892,6 +1173,7 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(effective_mode(&opts.mode, false, false).unwrap(), expected);
+            assert_eq!(effective_mode(&opts.mode, true, false).unwrap(), expected);
         }
         // Мусор — отказ.
         let opts = XHttpOptions {
@@ -899,6 +1181,7 @@ mod tests {
             ..Default::default()
         };
         assert!(effective_mode(&opts.mode, false, false).is_err());
+        assert!(effective_mode(&opts.mode, true, false).is_err());
     }
 
     // -- session-id по опциям ноды (паритет-фикс хардкода) ----------
@@ -946,22 +1229,86 @@ mod tests {
 
     // -- гейты ДО сети ----------------------------------------------
 
-    #[tokio::test]
-    async fn reality_persistent_refuses_before_network() {
-        // REALITY-нода + персистентная сессия → честный Unsupported
-        // (граница XHTTP-2) ДО резолва (хост — несуществующий).
+    // -- REALITY (паритет-фоллоу-аут 3: гейт снят — рекорд-памп ног) --
+
+    /// REALITY-спека поверх [`plain_spec`] (гейты ДО сети: хост —
+    /// несуществующий).
+    fn reality_spec() -> NodeSpec {
         let mut spec = plain_spec();
-        spec.server = "aeris-xhttp2-reality.invalid".to_owned();
+        spec.server = "aeris-xhttp3-reality.invalid".to_owned();
+        spec.reality = Some(crate::RealityOpts {
+            public_key: [0u8; 32],
+            short_id: [0u8; 8],
+        });
+        spec
+    }
+
+    #[tokio::test]
+    async fn reality_auto_dispatch_reaches_resolve() {
+        // auto + reality → stream-one (эталон `EffectiveMode` @
+        // `config.go:77-89`): гейты пройдены, конструктор доходит до
+        // резолва — хост несуществующий → честный Resolve (не
+        // Unsupported: граница XHTTP-2 снята, рекорд-памп — на ногах;
+        // до сети дело не доходит — резолв падает первым).
+        let err = match connect_xhttp_session(
+            &reality_spec(),
+            inert_tls(),
+            &XHttpOptions::default(),
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("несуществующий хост отклоняется"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, ConnectError::Resolve(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn reality_stream_one_with_download_refuses_before_network() {
+        // Паритет `vless.go:728-730`: stream-one + download-settings →
+        // отказ — режим-гейт срабатывает И под reality (гейт ДО резолва:
+        // хост несуществующий, до сети дело не доходит).
+        let mut spec = spec_with_xhttp_opts(serde_json::json!({
+            "mode": "stream-one",
+            "download-settings": { "path": "/dl" },
+        }));
+        spec.server = "aeris-xhttp3-reality.invalid".to_owned();
+        spec.reality = Some(crate::RealityOpts {
+            public_key: [0u8; 32],
+            short_id: [0u8; 8],
+        });
+        let opts = XHttpOptions {
+            mode: "stream-one".to_owned(),
+            ..Default::default()
+        };
+        let err = match connect_xhttp_session(&spec, inert_tls(), &opts, None).await {
+            Ok(_) => panic!("stream-one + download отклоняется"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, ConnectError::Unsupported(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn reality_auto_with_download_dispatches_stream_up() {
+        // auto + reality + download → stream-up (эталон `EffectiveMode`:
+        // флаг download под reality выбирает stream-up): гейты пройдены
+        // (диспетч не режет) — резолв основного сервера падает честно
+        // (не Unsupported).
+        let mut spec = spec_with_xhttp_opts(serde_json::json!({
+            "download-settings": { "path": "/dl" },
+        }));
+        spec.server = "aeris-xhttp3-reality.invalid".to_owned();
         spec.reality = Some(crate::RealityOpts {
             public_key: [0u8; 32],
             short_id: [0u8; 8],
         });
         let err =
             match connect_xhttp_session(&spec, inert_tls(), &XHttpOptions::default(), None).await {
-                Ok(_) => panic!("REALITY-граница отклоняет"),
+                Ok(_) => panic!("несуществующий хост отклоняется"),
                 Err(err) => err,
             };
-        assert!(matches!(err, ConnectError::Unsupported(_)), "{err}");
+        assert!(matches!(err, ConnectError::Resolve(_)), "{err}");
     }
 
     #[tokio::test]
@@ -1046,9 +1393,9 @@ mod tests {
     async fn auto_with_download_does_not_hit_stream_one_gate() {
         // `auto` + download БЕЗ reality → packet-up (паритет
         // `EffectiveMode` @ `config.go:77-89`: флаг download влияет
-        // на диспетч только при reality — гейт reality выше).
-        // Диспетч без сети не наблюдаем — но гейты НЕ должны
-        // сработать (иначе — Unsupported ДО резолва).
+        // на диспетч только при reality — без reality диспетч
+        // packet-up; гейты НЕ должны сработать — иначе Unsupported
+        // ДО резолва).
         let mut spec = spec_with_xhttp_opts(serde_json::json!({
             "download-settings": { "path": "/dl" },
         }));

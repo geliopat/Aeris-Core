@@ -82,7 +82,8 @@ Wire-peer Aeris — сервер Xray, поэтому при расхожден�
   - **`download-settings`** — ВОТКНУТ в прод-путь сессии
     (`aeris-connect::xhttp_download` + `connect_xhttp_session`):
     нисходящий GET сессии уходит на download-адрес (свой таргет/
-    настройки/TLS-конструкция с дефолтами от родителя), аплинк — на
+    настройки/TLS-конструкция с дефолтами от родителя; при REALITY
+    — РОДИТЕЛЬСКАЯ конфигурация рекорда (паритет-фоллоу-аут 3), аплинк — на
     основной адрес ноды; session-id — ОДИН на диал (паритет mihomo
     `DialStreamUp`/`DialPacketUp` @ `transport/xhttp/client.go`).
     Границы (честные, задокументированы в доке `xhttp_download`):
@@ -96,7 +97,26 @@ Wire-peer Aeris — сервер Xray, поэтому при расхожден�
   без дефолтных фичей — ring исключён из runtime-дерева, инвариант D-30;
   `h3 =0.0.9` + `h3-quinn =0.0.12`; ALPN форсируется в `["h3"]`).
   До реализации рантайм отклонял `alpn:[h3]` — fail-closed.
-- **REALITY/uTLS**: этап 5, после XHTTP.
+- **REALITY/uTLS**: этап 5, после XHTTP. Статус прод-проводки
+  (обновлено — паритет-фоллоу-аут 3, 01.01): персистентная XHTTP-
+  сессия (`aeris-connect::xhttp_session`) поверх REALITY —
+  ВОТКНУТА. Каждая нога сессии — рекорд-памп `aeris-reality`
+  (TCP → `reality_dial` → owned-туннель → те же h2-драйверы);
+  сессионная композиция (транспортный крейт не тронут — паритет
+  слоёв эталона: xhttp-клиент reality-агностичен, обёртка живёт
+  на слое композиции `vless.go` `makeTransport`/`streamTLSConn`).
+  Режимы — все три: явные насквозь + auto-ограничение через
+  `effective_mode` (паритет `EffectiveMode` @
+  `transport/xhttp/config.go:77-89`); download-сторона —
+  РОДИТЕЛЬСКАЯ конфигурация рекорда (паритет
+  `downloadRealityCfg := v.realityConfig` @ `vless.go:771`;
+  `RealityOpts`-переопределение — `Unsupported` на разборе, долг
+  2а). Доказано интеропом против реального Xray 26.12.22
+  (базлайн `cb0b20e`): `tests/xhttp_reality_session_interop.rs`
+  — stream-one (auto — прод-форма владельца), stream-up и
+  packet-up (явные), полный прод-стек `connect_node` (VLESS-
+  фрейминг СВЕРХУ сессии). Single-exchange формы —
+  `connect_xhttp_reality*` (диагностика).
 
 ## Безопасность
 
