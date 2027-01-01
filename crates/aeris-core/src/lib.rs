@@ -324,8 +324,11 @@ pub mod node_composition;
 // M-16е: шестой носитель роутера — TUIC (`TuicTunDialer`).
 // Паритет-фоллоу-аут 1а: седьмой носитель роутера — SOCKS5
 // (`Socks5TunDialer`).
+// Паритет-фоллоу-аут 1б: HTTP-прокси — носитель роутера
+// (`HttpTunDialer`, реестр `http_nodes`).
 pub mod anytls_dialer;
 pub mod composition_dialer;
+pub mod http_dialer;
 pub mod hysteria2_dialer;
 pub mod socks5_dialer;
 pub mod ss_dialer;

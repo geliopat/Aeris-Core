@@ -64,6 +64,7 @@ dependencies = [
  "aeris-dns",
  "aeris-gun",
  "aeris-h2",
+ "aeris-http-proxy",
  "aeris-hysteria2",
  "aeris-kcp",
  "aeris-ntp",
@@ -203,6 +204,14 @@ dependencies = [
  "bytes",
  "h2",
  "http",
+ "tokio",
+]
+
+[[package]]
+name = "aeris-http-proxy"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
  "tokio",
 ]
 

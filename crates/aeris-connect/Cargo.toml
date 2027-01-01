@@ -85,6 +85,11 @@ aeris-trojan = { version = "=0.1.0", path = "../aeris-trojan" }
 # зависимость tokio/io-util уже в lock graph воркспейса — новый узел
 # графа НЕ добавляет (DEPENDENCY-POLICY)).
 aeris-socks5 = { version = "=0.1.0", path = "../aeris-socks5" }
+# HTTP proxy node dispatch (паритет-фоллоу-аут 1б): clean-room крейт
+# `aeris-http-proxy` (грамматика CONNECT-хендшейка; зависимости tokio/
+# io-util и base64 уже в lock graph воркспейса — новый узел графа НЕ
+# добавляет (DEPENDENCY-POLICY)).
+aeris-http-proxy = { version = "=0.1.0", path = "../aeris-http-proxy" }
 # Shadowsocks 2022 node dispatch (PROTO-02, P1 slice C): the proven
 # aeris-shadowsocks2022 codec/session crate (oracle-verified against the
 # Mihomo sing-shadowsocks2 v0.2.8 reference, cross-checked with Xray

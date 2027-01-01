@@ -7,7 +7,7 @@
 //! [`CompositionDialer`] — носители под одним [`ProxyDialer`]-
 //! контрактом (M-16а — два; M-16б — третий; M-16в — четвёртый;
 //! M-16г — пятый; M-16д — шестой; M-16е — седьмой; паритет-
-//! фоллоу-аут 1а — восьмой):
+//! фоллоу-аут 1а — восьмой; паритет-фоллоу-аут 1б — девятый):
 //!
 //! * [`SsTunDialer`] — SS-семейство (классический Shadowsocks +
 //!   ss2022; реестры раскладывает композиция `node_composition`);
@@ -23,6 +23,8 @@
 //!   композиции);
 //! * [`Socks5TunDialer`] — SOCKS5 (паритет-фоллоу-аут 1а; реестр
 //!   `socks5_nodes` композиции);
+//! * [`HttpTunDialer`] — HTTP-прокси (паритет-фоллоу-аут 1б;
+//!   реестр `http_nodes` композиции);
 //! * [`CarrierDialer`] — несущий композит vless + WG-ноги
 //!   (прежняя прод-форма; не изменён).
 //!
@@ -30,14 +32,20 @@
 //! иначе в VMess-реестре → VMess-носитель, иначе в Trojan-реестре →
 //! Trojan-носитель, иначе в AnyTLS-реестре → AnyTLS-носитель, иначе в
 //! Hysteria2-реестре → Hysteria2-носитель, иначе в TUIC-реестре →
-//! TUIC-носитель, иначе в SOCKS5-реестре → SOCKS5-носитель, иначе →
-//! несущий. Реестры ДИСКРЕТНЫ (композиция кладёт запись `proxies[]`
-//! в РОВНО ОДИН носитель;
-//! ss/vmess/trojan/anytls/hysteria2/tuic/socks5+`dialer-proxy`/ss/
-//! vmess/trojan/anytls/hysteria2/tuic/socks5+`smux` — ОТЛОЖЕНЫ
-//! на композиции, [`DeferredReason`](crate::node_composition::
+//! TUIC-носитель, иначе в SOCKS5-реестре → SOCKS5-носитель, иначе в
+//! HTTP-реестре → HTTP-носитель, иначе → несущий. Реестры ДИСКРЕТНЫ
+//! (композиция кладёт запись `proxies[]` в РОВНО ОДИН носитель;
+//! ss/vmess/trojan/anytls/hysteria2/tuic/socks5/http+`dialer-proxy`/
+//! ss/vmess/trojan/anytls/hysteria2/tuic/socks5/http+`smux` —
+//! ОТЛОЖЕНЫ на композиции, [`DeferredReason`](crate::node_composition::
 //! DeferredReason)), поэтому пересечения имён невозможны по
 //! конструкции — скрытых приоритетов нет.
+//!
+//! UDP-путь HTTP-носителя ОТСУТСТВУЕТ (паритет `SupportUDP()=false` —
+//! [`HttpTunDialer`]): `dial_udp` для HTTP-имени возвращает честный
+//! `Unsupported` ДО падения в carrier (имя ПРИНАДЛЕЖИТ носителю —
+//! «unknown proxy» солгал бы о диспетче); индекс `tun_direction`
+//! объявляет `(name, false)` — ветка не должна доводить сюда.
 //!
 //! # Продукты сессий
 //!
@@ -56,6 +64,7 @@
 use crate::anytls_dialer::AnytlsTunDialer;
 use crate::carrier_dialer::{CarrierDialer, CarrierTcpSession, CarrierUdpSession};
 use crate::dns_endpoint_router::{PollDatagram, PollSession};
+use crate::http_dialer::HttpTunDialer;
 use crate::hysteria2_dialer::Hysteria2TunDialer;
 use crate::socks5_dialer::Socks5TunDialer;
 use crate::ss_dialer::SsTunDialer;
@@ -82,6 +91,8 @@ pub struct CompositionDialer {
     tuic: TuicTunDialer,
     /// SOCKS5-носитель (паритет-фоллоу-аут 1а).
     socks5: Socks5TunDialer,
+    /// HTTP-носитель (паритет-фоллоу-аут 1б).
+    http: HttpTunDialer,
     carrier: CarrierDialer,
 }
 
@@ -89,10 +100,11 @@ impl CompositionDialer {
     /// Роутер над SS-носителем, VMess-носителем (M-16б), Trojan-
     /// носителем (M-16в), AnyTLS-носителем (M-16г), Hysteria2-
     /// носителем (M-16д), TUIC-носителем (M-16е), SOCKS5-носителем
-    /// (паритет-фоллоу-аут 1а) и несущим композитом (реестры
-    /// ДИСКРЕТНЫ — композиция; приоритеты не нужны).
+    /// (паритет-фоллоу-аут 1а), HTTP-носителем (паритет-фоллоу-аут
+    /// 1б) и несущим композитом (реестры ДИСКРЕТНЫ — композиция;
+    /// приоритеты не нужны).
     ///
-    /// `too_many_arguments` — вход-инъекционная композиция (семь
+    /// `too_many_arguments` — вход-инъекционная композиция (восемь
     /// носителей + несущий композит — диспетч-форма М-16-0(1));
     /// прецедент дома — `worker_runtime.rs:86` (тот же профиль:
     /// композиционный вход с инъекциями, а не «интерфейс с
@@ -107,6 +119,7 @@ impl CompositionDialer {
         hysteria2: Hysteria2TunDialer,
         tuic: TuicTunDialer,
         socks5: Socks5TunDialer,
+        http: HttpTunDialer,
         carrier: CarrierDialer,
     ) -> Self {
         Self {
@@ -117,6 +130,7 @@ impl CompositionDialer {
             hysteria2,
             tuic,
             socks5,
+            http,
             carrier,
         }
     }
@@ -169,6 +183,13 @@ impl CompositionDialer {
     pub fn owns_socks5(&self, proxy: &str) -> bool {
         self.socks5.has_node(proxy)
     }
+
+    /// Принадлежит ли имя HTTP-носителю (паритет-фоллоу-аут 1б;
+    /// диагностика/тесты — диспетч-форма).
+    #[must_use]
+    pub fn owns_http(&self, proxy: &str) -> bool {
+        self.http.has_node(proxy)
+    }
 }
 
 /// TCP-сессия композитного роутера (enum носителей — делегирование;
@@ -189,6 +210,9 @@ pub enum CompositionTcpSession {
     /// SOCKS5-мостовая сессия (носитель [`Socks5TunDialer`],
     /// паритет-фоллоу-аут 1а).
     Socks5(BridgeTcpSession),
+    /// HTTP-мостовая сессия (носитель [`HttpTunDialer`],
+    /// паритет-фоллоу-аут 1б).
+    Http(BridgeTcpSession),
     /// Сессия несущего композита (носитель [`CarrierDialer`]).
     Carrier(CarrierTcpSession),
 }
@@ -196,16 +220,17 @@ pub enum CompositionTcpSession {
 impl TcpProxySession for CompositionTcpSession {
     fn write_payload(&mut self, buf: &[u8]) -> io::Result<()> {
         match self {
-            // SS, VMess, Trojan, AnyTLS, Hysteria2, TUIC и SOCKS5 —
-            // один мост-продукт (`BridgeTcpSession`): делегирование
-            // без дублирования (AGENTS §3).
+            // SS, VMess, Trojan, AnyTLS, Hysteria2, TUIC, SOCKS5 и
+            // HTTP — один мост-продукт (`BridgeTcpSession`):
+            // делегирование без дублирования (AGENTS §3).
             Self::Ss(session)
             | Self::Vmess(session)
             | Self::Trojan(session)
             | Self::Anytls(session)
             | Self::Hysteria2(session)
             | Self::Tuic(session)
-            | Self::Socks5(session) => session.write_payload(buf),
+            | Self::Socks5(session)
+            | Self::Http(session) => session.write_payload(buf),
             // Явная квалификация: у `CarrierTcpSession` ЕСТЬ и
             // поллинг-контракт роутера (одинаковые имена методов).
             Self::Carrier(session) => {
@@ -222,7 +247,8 @@ impl TcpProxySession for CompositionTcpSession {
             | Self::Anytls(session)
             | Self::Hysteria2(session)
             | Self::Tuic(session)
-            | Self::Socks5(session) => session.read_response(buf),
+            | Self::Socks5(session)
+            | Self::Http(session) => session.read_response(buf),
             Self::Carrier(session) => {
                 <CarrierTcpSession as TcpProxySession>::read_response(session, buf)
             }
@@ -359,6 +385,13 @@ impl ProxyDialer for CompositionDialer {
                 self.socks5.dial_tcp(proxy, dst_ip, dst_port)?,
             ));
         }
+        // HTTP-носитель (паритет-фоллоу-аут 1б): та же дисциплина
+        // дискретных веток.
+        if self.http.has_node(proxy) {
+            return Ok(CompositionTcpSession::Http(
+                self.http.dial_tcp(proxy, dst_ip, dst_port)?,
+            ));
+        }
         Ok(CompositionTcpSession::Carrier(
             self.carrier.dial_tcp(proxy, dst_ip, dst_port)?,
         ))
@@ -410,6 +443,19 @@ impl ProxyDialer for CompositionDialer {
         if self.socks5.has_node(proxy) {
             return Ok(CompositionUdpSession::Socks5(
                 self.socks5.dial_udp(proxy, dst_ip, dst_port)?,
+            ));
+        }
+        // HTTP-носитель (паритет-фоллоу-аут 1б): UDP-пути НЕТ
+        // (паритет `SupportUDP()=false` — [`HttpTunDialer`]).
+        // ВАРИАНТА в [`CompositionUdpSession`] НЕТ; честный
+        // `Unsupported` — ДО падения в carrier (имя ПРИНАДЛЕЖИТ
+        // носителю — «unknown proxy» солгал бы о диспетче).
+        // Индекс `tun_direction` объявляет `(name, false)` — ветка
+        // не должна доводить сюда; защита в глубину.
+        if self.http.has_node(proxy) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "http nodes do not carry UDP (reference SupportUDP()=false)",
             ));
         }
         Ok(CompositionUdpSession::Carrier(
@@ -549,6 +595,19 @@ mod tests {
         })
     }
 
+    /// HTTP-запись (минимальная валидная форма парсера — гейты
+    /// `http_proxy.rs`: server/port обязательны, учётные данные/tls/
+    /// sni/headers ОПЦИОНАЛЬНЫ — plaintext легален; паритет-
+    /// фоллоу-аут 1б).
+    fn http_entry(name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "name": name,
+            "type": "http",
+            "server": "127.0.0.1",
+            "port": 8080,
+        })
+    }
+
     /// Диспетч-форма: имя → носитель (дискретность реестров —
     /// запись попадает в РОВНО один; переключений нет).
     #[test]
@@ -562,10 +621,11 @@ mod tests {
             hysteria2_entry("hy"),
             tuic_entry("tu"),
             socks5_entry("s5"),
+            http_entry("h1"),
             vless_entry("vl"),
         ]));
         let composition = compose_nodes(&doc).expect("композиция");
-        // Реестры дискретны: девять имён — восемь носителей.
+        // Реестры дискретны: десять имён — девять носителей.
         let ss_templates = composition.ss_nodes();
         assert!(ss_templates.contains_key("ss-old"));
         assert!(ss_templates.contains_key("ss-new"));
@@ -596,6 +656,11 @@ mod tests {
         assert!(composition.socks5_nodes().contains_key("s5"));
         assert!(!composition.socks5_nodes().contains_key("tu"));
         assert!(!composition.nodes().contains_key("s5"));
+        // Паритет-фоллоу-аут 1б: HTTP-реестр дискретен (имя НЕ
+        // попадает в остальные).
+        assert!(composition.http_nodes().contains_key("h1"));
+        assert!(!composition.http_nodes().contains_key("s5"));
+        assert!(!composition.nodes().contains_key("h1"));
 
         let runtime = tokio::runtime::Runtime::new().expect("рантайм");
         let dialer = CompositionDialer::new(
@@ -644,6 +709,12 @@ mod tests {
                 None,
                 None,
             ),
+            crate::http_dialer::HttpTunDialer::new(
+                runtime.handle().clone(),
+                composition.http_nodes().clone(),
+                None,
+                None,
+            ),
             crate::carrier_dialer::CarrierDialer::new(
                 runtime.handle().clone(),
                 crate::tun_bridge::VlessTunDialer::new(
@@ -680,6 +751,9 @@ mod tests {
         // Паритет-фоллоу-аут 1а: принадлежность — по реестру SOCKS5.
         assert!(dialer.owns_socks5("s5"));
         assert!(!dialer.owns_socks5("tu"));
+        // Паритет-фоллоу-аут 1б: принадлежность — по реестру HTTP.
+        assert!(dialer.owns_http("h1"));
+        assert!(!dialer.owns_http("s5"));
     }
 
     /// Имя вне обоих носителей — честный «unknown proxy» (скрытых
@@ -735,6 +809,12 @@ mod tests {
                 None,
                 None,
             ),
+            crate::http_dialer::HttpTunDialer::new(
+                runtime.handle().clone(),
+                composition.http_nodes().clone(),
+                None,
+                None,
+            ),
             crate::carrier_dialer::CarrierDialer::new(
                 runtime.handle().clone(),
                 crate::tun_bridge::VlessTunDialer::new(
@@ -758,6 +838,96 @@ mod tests {
                 "ожидался честный отказ: {err}"
             ),
             Ok(_) => panic!("вне реестров — отказ обязателен"),
+        }
+    }
+
+    /// HTTP-носитель (паритет-фоллоу-аут 1б): UDP-путь ОТСУТСТВУЕТ
+    /// (паритет `SupportUDP()=false`) — честный `Unsupported` ДО
+    /// падения в carrier (имя ПРИНАДЛЕЖИТ носителю — «unknown
+    /// proxy» солгал бы о диспетче).
+    #[test]
+    fn http_udp_is_an_honest_refusal() {
+        let doc = document(serde_json::json!([http_entry("h1")]));
+        let composition = compose_nodes(&doc).expect("композиция");
+        let runtime = tokio::runtime::Runtime::new().expect("рантайм");
+        let mut dialer = CompositionDialer::new(
+            SsTunDialer::from_templates(
+                runtime.handle().clone(),
+                composition.ss_nodes().clone(),
+                aeris_connect::default_transport().expect("транспорт"),
+                None,
+                None,
+            ),
+            crate::vmess_dialer::VmessTunDialer::new(
+                runtime.handle().clone(),
+                composition.vmess_nodes().clone(),
+                aeris_connect::default_transport().expect("транспорт"),
+                None,
+                None,
+            ),
+            crate::trojan_dialer::TrojanTunDialer::new(
+                runtime.handle().clone(),
+                composition.trojan_nodes().clone(),
+                aeris_connect::default_transport().expect("транспорт"),
+                None,
+                None,
+            ),
+            crate::anytls_dialer::AnytlsTunDialer::new(
+                runtime.handle().clone(),
+                composition.anytls_nodes().clone(),
+                None,
+                None,
+            ),
+            crate::hysteria2_dialer::Hysteria2TunDialer::new(
+                runtime.handle().clone(),
+                composition.hysteria2_nodes().clone(),
+                None,
+                None,
+            ),
+            crate::tuic_dialer::TuicTunDialer::new(
+                runtime.handle().clone(),
+                composition.tuic_nodes().clone(),
+                None,
+                None,
+            ),
+            crate::socks5_dialer::Socks5TunDialer::new(
+                runtime.handle().clone(),
+                composition.socks5_nodes().clone(),
+                None,
+                None,
+            ),
+            crate::http_dialer::HttpTunDialer::new(
+                runtime.handle().clone(),
+                composition.http_nodes().clone(),
+                None,
+                None,
+            ),
+            crate::carrier_dialer::CarrierDialer::new(
+                runtime.handle().clone(),
+                crate::tun_bridge::VlessTunDialer::new(
+                    runtime.handle().clone(),
+                    composition.nodes().clone(),
+                    aeris_connect::default_transport().expect("транспорт"),
+                    std::sync::Arc::new(
+                        aeris_tls::system_client_config().expect("системный траст"),
+                    ),
+                    None,
+                ),
+                composition.wg_nodes().clone(),
+                composition.vless_carriers().clone(),
+                None,
+            ),
+        );
+        // `expect_err` недоступен (у [`CompositionUdpSession`] нет
+        // `Debug`) — форма отказа через `match` (прецедент
+        // `unknown_name_fails_closed` этого же модуля).
+        match dialer.dial_udp("h1", std::net::IpAddr::from([127, 0, 0, 1]), 53) {
+            Err(err) => assert_eq!(
+                err.kind(),
+                io::ErrorKind::Unsupported,
+                "честный отказ носителя: {err}"
+            ),
+            Ok(_) => panic!("HTTP-носитель не несёт UDP — отказ обязателен"),
         }
     }
 

@@ -21,6 +21,7 @@ members = [
     "crates/aeris-vmess",
     "crates/aeris-trojan",
     "crates/aeris-socks5",
+    "crates/aeris-http-proxy",
     "crates/aeris-shadowsocks2022",
     "crates/aeris-shadowsocks-core",
     "crates/aeris-shadowtls-core",

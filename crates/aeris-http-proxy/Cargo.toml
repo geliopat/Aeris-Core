@@ -1,0 +1,26 @@
+[package]
+name = "aeris-http-proxy"
+description = "HTTP proxy CONNECT codec and handshake for Aeris (паритет-фоллоу-аут 1б)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Async stream surface for the handshake (AsyncRead/AsyncWrite traits).
+# Same pin/features baseline as aeris-socks5/aeris-trojan/aeris-vmess (D-30
+# workspace crypto stack). The crate never touches sockets itself - the
+# caller wires the stream (TCP dial + optional TLS happens in aeris-connect),
+# matching the aeris-socks5 layering discipline.
+tokio = { version = "=1.54.1", default-features = false, features = ["io-util"] }
+# Base64 (standard alphabet, padded) for `Proxy-Authorization: Basic`
+# (parity reference `base64.StdEncoding`, http.go:111). Same pin as
+# aeris-config/aeris-connect - already in the workspace lock graph (zero
+# new external nodes, DEPENDENCY-POLICY).
+base64 = "=0.23.1"
+
+[dev-dependencies]
+# Loopback harness tests: real TCP listener speaks the CONNECT grammar
+# against the client handshake (no external network).
+# "time": the trailing-target-bytes read deadline in the harness.
+tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "macros", "net", "rt", "time"] }
