@@ -80,7 +80,7 @@ use crate::tun_bridge::{
     BridgeTcpReader, BridgeTcpSession, BridgeTcpWriter, BridgeUdpReader, BridgeUdpSession,
     BridgeUdpWriter, DEFAULT_QUEUE_DEPTH, copy_datagram, spawn_tcp_bridge, spawn_udp_bridge,
 };
-use crate::tun_pipeline::ProxyDialer;
+use crate::tun_pipeline::{ProxyDialTarget, ProxyDialer};
 use aeris_anytls::{
     AnytlsClient, AnytlsStream, AnytlsStreamReadHalf, AnytlsStreamWriteHalf, UdpRecvHalf,
     UdpSendHalf,
@@ -93,7 +93,6 @@ use rustls::ClientConfig;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
-use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::runtime::Handle;
@@ -266,14 +265,16 @@ impl AnytlsTunDialer {
         }
     }
 
-    /// Шаблон с подменённым `target` (диал-форма — IP потока;
-    /// прецедент `VmessTunDialer::spec_for`). Вызывается ТОЛЬКО после
-    /// `has_node` ветки диспетча (иначе — неизвестное имя: честный
-    /// отказ, скрытых переходов между носителями нет).
+    /// Шаблон с подменённым `target` (диал-форма — цель потока
+    /// [`ProxyDialTarget`]: IP-литерал ИЛИ домен подтверждённого
+    /// фейкового IP — AUD-T2-01; прецедент `VmessTunDialer::spec_for`).
+    /// Вызывается ТОЛЬКО после `has_node` ветки диспетча (иначе —
+    /// неизвестное имя: честный отказ, скрытых переходов между
+    /// носителями нет).
     fn spec_for(
         map: &HashMap<String, AnytlsNodeSpec>,
         proxy: &str,
-        dst_ip: IpAddr,
+        target: &ProxyDialTarget,
         dst_port: u16,
     ) -> io::Result<AnytlsNodeSpec> {
         let mut spec = map
@@ -281,7 +282,7 @@ impl AnytlsTunDialer {
             .cloned()
             .ok_or_else(|| io::Error::other(format!("unknown proxy: {proxy}")))?;
         spec.target = TargetSpec {
-            host: dst_ip.to_string(),
+            host: target.target_host(),
             port: dst_port,
         };
         Ok(spec)
@@ -337,11 +338,11 @@ impl ProxyDialer for AnytlsTunDialer {
     fn dial_tcp(
         &mut self,
         proxy: &str,
-        dst_ip: IpAddr,
+        target: &ProxyDialTarget,
         dst_port: u16,
     ) -> io::Result<BridgeTcpSession> {
         // C.7d4b decision 7: block_on из не-воркер-потока пампа.
-        let spec = Self::spec_for(&self.nodes, proxy, dst_ip, dst_port)?;
+        let spec = Self::spec_for(&self.nodes, proxy, target, dst_port)?;
         let tls = self.node_tls(proxy, &spec)?;
         // Мутация кэша (`node_tls`) завершена ДО взятия шва —
         // порядок заимствований (модуль-док «Границы»).
@@ -365,10 +366,10 @@ impl ProxyDialer for AnytlsTunDialer {
     fn dial_udp(
         &mut self,
         proxy: &str,
-        dst_ip: IpAddr,
+        target: &ProxyDialTarget,
         dst_port: u16,
     ) -> io::Result<BridgeUdpSession> {
-        let spec = Self::spec_for(&self.nodes, proxy, dst_ip, dst_port)?;
+        let spec = Self::spec_for(&self.nodes, proxy, target, dst_port)?;
         // Гейт `spec.udp` — ЗДЕСЬ (диалер консумирует пул напрямую,
         // МИМО `connect_anytls_udp`): сообщение паритета байт-в-байт
         // (модуль-док «Границы»).
@@ -397,6 +398,7 @@ impl ProxyDialer for AnytlsTunDialer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::IpAddr;
 
     /// AnyTLS-шаблон-фикстура (минимальная валидная форма парсера —
     /// прецедент фикстур `node_composition` / `trojan_dialer`; гейты
@@ -430,16 +432,26 @@ mod tests {
     #[test]
     fn unknown_name_fails_closed() {
         let nodes = registry();
-        let err = AnytlsTunDialer::spec_for(&nodes, "no-such", IpAddr::from([127, 0, 0, 1]), 80)
-            .expect_err("вне реестра — отказ");
+        let err = AnytlsTunDialer::spec_for(
+            &nodes,
+            "no-such",
+            &ProxyDialTarget::Ip(IpAddr::from([127, 0, 0, 1])),
+            80,
+        )
+        .expect_err("вне реестра — отказ");
         assert!(err.to_string().contains("unknown"), "честный отказ: {err}");
     }
 
     #[test]
     fn dial_form_replaces_target() {
         let nodes = registry();
-        let spec = AnytlsTunDialer::spec_for(&nodes, "at", IpAddr::from([10, 0, 0, 2]), 443)
-            .expect("spec");
+        let spec = AnytlsTunDialer::spec_for(
+            &nodes,
+            "at",
+            &ProxyDialTarget::Ip(IpAddr::from([10, 0, 0, 2])),
+            443,
+        )
+        .expect("spec");
         // Диал-форма: target — IP потока (прецедент `spec_for`).
         assert_eq!(spec.target.host, "10.0.0.2");
         assert_eq!(spec.target.port, 443);
@@ -454,7 +466,7 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().expect("рантайм");
         let mut dialer = AnytlsTunDialer::new(runtime.handle().clone(), registry(), None, None);
         let err = dialer
-            .dial_tcp("at", IpAddr::from([127, 0, 0, 1]), 80)
+            .dial_tcp("at", &ProxyDialTarget::Ip(IpAddr::from([127, 0, 0, 1])), 80)
             .expect_err("TLS-конфиг обязателен");
         assert!(
             err.to_string().contains("TLS config"),
@@ -484,7 +496,7 @@ mod tests {
             None,
         );
         let err = dialer
-            .dial_udp("at", IpAddr::from([127, 0, 0, 1]), 53)
+            .dial_udp("at", &ProxyDialTarget::Ip(IpAddr::from([127, 0, 0, 1])), 53)
             .expect_err("гейт udp обязателен");
         assert_eq!(
             err.to_string(),

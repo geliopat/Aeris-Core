@@ -235,12 +235,16 @@ fn recovery_runs_the_full_plan_over_a_live_device() {
     );
 
     // (5) Рантайм: ЖИВЫЕ компоненты + СИНТЕТИЧЕСКОЕ событие.
+    // AUD-T2-02: роутер-шов DNS-эндпоинтов — `None` (тест-гейт не
+    // моделирует сессионный хот-своп роутера; прод-проводка передаёт
+    // ЖИВОЙ роутер сессии).
     let runner = LiveRecoveryRunner::new(
         &document,
         device_name.clone(),
         dns.relay.clone(),
         iface_plan,
         hosts_env,
+        None,
     );
     let mut runtime = RecoveryRuntime::new(
         vec![Box::new(SyntheticSource {

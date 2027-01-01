@@ -1431,6 +1431,10 @@ fn run_session(
             dns.relay.clone(),
             iface_plan.clone(),
             hosts_env.clone(),
+            // AUD-T2-02: ЖИВОЙ роутер-шов сессии (тот же Arc, что
+            // взведён выше и привязан к хот-своп-хуку) — ребинд
+            // переносит его в пересобранную пару.
+            Some(Arc::clone(&dns_router) as Arc<dyn aeris_dns::EndpointRouter>),
         )),
         device_name.clone(),
         kill_switch_mode,

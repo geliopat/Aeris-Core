@@ -358,7 +358,7 @@ mod tests {
         fn dial_tcp(
             &mut self,
             _proxy: &str,
-            _dst_ip: IpAddr,
+            _target: &crate::tun_pipeline::ProxyDialTarget,
             _dst_port: u16,
         ) -> io::Result<Self::Tcp> {
             Err(io::Error::other("the driver gate never routes payloads"))
@@ -366,7 +366,7 @@ mod tests {
         fn dial_udp(
             &mut self,
             _proxy: &str,
-            _dst_ip: IpAddr,
+            _target: &crate::tun_pipeline::ProxyDialTarget,
             _dst_port: u16,
         ) -> io::Result<Self::Udp> {
             Err(io::Error::other("the driver gate never routes payloads"))

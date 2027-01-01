@@ -507,7 +507,7 @@ impl aeris_core::tun_pipeline::ProxyDialer for NeverDialer {
     fn dial_tcp(
         &mut self,
         _proxy: &str,
-        _dst_ip: std::net::IpAddr,
+        _target: &aeris_core::tun_pipeline::ProxyDialTarget,
         _dst_port: u16,
     ) -> io::Result<Self::Tcp> {
         Err(io::Error::other("the gate never routes payloads"))
@@ -515,7 +515,7 @@ impl aeris_core::tun_pipeline::ProxyDialer for NeverDialer {
     fn dial_udp(
         &mut self,
         _proxy: &str,
-        _dst_ip: std::net::IpAddr,
+        _target: &aeris_core::tun_pipeline::ProxyDialTarget,
         _dst_port: u16,
     ) -> io::Result<Self::Udp> {
         Err(io::Error::other("the gate never routes payloads"))

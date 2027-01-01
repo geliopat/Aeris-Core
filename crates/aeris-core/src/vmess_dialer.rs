@@ -54,7 +54,7 @@ use crate::tun_bridge::{
     BridgeTcpReader, BridgeTcpSession, BridgeTcpWriter, BridgeUdpReader, BridgeUdpSession,
     BridgeUdpWriter, DEFAULT_QUEUE_DEPTH, copy_datagram, spawn_tcp_bridge, spawn_udp_bridge,
 };
-use crate::tun_pipeline::ProxyDialer;
+use crate::tun_pipeline::{ProxyDialTarget, ProxyDialer};
 use aeris_connect::{
     NodeResolver, TargetSpec, VmessNodeSpec, connect_vmess, connect_vmess_packet_addr,
     connect_vmess_reality, connect_vmess_reality_packet_addr, connect_vmess_reality_udp,
@@ -362,14 +362,16 @@ impl VmessTunDialer {
         }
     }
 
-    /// Шаблон с подменённым `target` (диал-форма — IP потока;
-    /// прецедент `SsTunDialer::spec_for`). Вызывается ТОЛЬКО после
-    /// `has_node` ветки диспетча (иначе — неизвестное имя: честный
-    /// отказ, скрытых переходов между носителями нет).
+    /// Шаблон с подменённым `target` (диал-форма — цель потока
+    /// [`ProxyDialTarget`]: IP-литерал ИЛИ домен подтверждённого
+    /// фейкового IP — AUD-T2-01; прецедент `SsTunDialer::spec_for`).
+    /// Вызывается ТОЛЬКО после `has_node` ветки диспетча (иначе —
+    /// неизвестное имя: честный отказ, скрытых переходов между
+    /// носителями нет).
     fn spec_for(
         map: &HashMap<String, VmessNodeSpec>,
         proxy: &str,
-        dst_ip: IpAddr,
+        target: &ProxyDialTarget,
         dst_port: u16,
     ) -> io::Result<VmessNodeSpec> {
         let mut spec = map
@@ -377,7 +379,7 @@ impl VmessTunDialer {
             .cloned()
             .ok_or_else(|| io::Error::other(format!("unknown proxy: {proxy}")))?;
         spec.target = TargetSpec {
-            host: dst_ip.to_string(),
+            host: target.target_host(),
             port: dst_port,
         };
         Ok(spec)
@@ -476,11 +478,11 @@ impl ProxyDialer for VmessTunDialer {
     fn dial_tcp(
         &mut self,
         proxy: &str,
-        dst_ip: IpAddr,
+        target: &ProxyDialTarget,
         dst_port: u16,
     ) -> io::Result<BridgeTcpSession> {
         // C.7d4b decision 7: block_on из не-воркер-потока пампа.
-        let spec = Self::spec_for(&self.nodes, proxy, dst_ip, dst_port)?;
+        let spec = Self::spec_for(&self.nodes, proxy, target, dst_port)?;
         // Таблица решений спеки (модуль-док `aeris-connect::vmess`):
         // `reality-opts` → REALITY-туннель (дедлайн-конвенция);
         // иначе TLS (гибрид M-16г: `node_tls` — транспортная сеть узла
@@ -511,13 +513,29 @@ impl ProxyDialer for VmessTunDialer {
     fn dial_udp(
         &mut self,
         proxy: &str,
-        dst_ip: IpAddr,
+        target: &ProxyDialTarget,
         dst_port: u16,
     ) -> io::Result<BridgeUdpSession> {
-        let spec = Self::spec_for(&self.nodes, proxy, dst_ip, dst_port)?;
+        let spec = Self::spec_for(&self.nodes, proxy, target, dst_port)?;
         // Назначение-кадр (packet-addr/XUDP) фиксируется на диале
         // (семантика ассоциации mihomo — мост source-адрес не несёт).
-        let dest = wire_address(dst_ip);
+        // AUD-T2-01: домен подтверждённого фейкового IP — целевая
+        // форма кадра назначения: сериализация заголовка/XUDP НЕСЁТ
+        // домен (atyp=2, address.rs); packet-addr-сериализация
+        // протокола эталона домены ОТКАЗЫВАЕТ (ErrFqdnUnsupported) —
+        // честный отказ на диале (граница задокументирована, тихой
+        // подмены IP-формой НЕТ).
+        let dest = match target {
+            ProxyDialTarget::Ip(ip) => wire_address(*ip),
+            ProxyDialTarget::Domain(name) => {
+                Address::domain(name).map_err(|err| io::Error::other(err.to_string()))?
+            }
+        };
+        if spec.packet_addr && matches!(dest, Address::Domain(_)) {
+            return Err(io::Error::other(
+                "vmess packet-addr association does not carry domain destinations (reference ErrFqdnUnsupported)",
+            ));
+        }
         // Sugar-вердикт спеки (разбор `aeris-connect::vmess`): xudp
         // ПЕРВИЧЕН (XUDP гасит packet-addr — дисциплина инвентаря);
         // иначе packet-addr; иначе классическая ассоциация.
@@ -624,16 +642,26 @@ mod tests {
     #[test]
     fn unknown_name_fails_closed() {
         let nodes = registry();
-        let err = VmessTunDialer::spec_for(&nodes, "no-such", IpAddr::from([127, 0, 0, 1]), 80)
-            .expect_err("вне реестра — отказ");
+        let err = VmessTunDialer::spec_for(
+            &nodes,
+            "no-such",
+            &ProxyDialTarget::Ip(IpAddr::from([127, 0, 0, 1])),
+            80,
+        )
+        .expect_err("вне реестра — отказ");
         assert!(err.to_string().contains("unknown"), "честный отказ: {err}");
     }
 
     #[test]
     fn dial_form_replaces_target() {
         let nodes = registry();
-        let spec =
-            VmessTunDialer::spec_for(&nodes, "vm", IpAddr::from([10, 0, 0, 2]), 443).expect("spec");
+        let spec = VmessTunDialer::spec_for(
+            &nodes,
+            "vm",
+            &ProxyDialTarget::Ip(IpAddr::from([10, 0, 0, 2])),
+            443,
+        )
+        .expect("spec");
         // Диал-форма: target — IP потока (прецедент `spec_for`).
         assert_eq!(spec.target.host, "10.0.0.2");
         assert_eq!(spec.target.port, 443);
@@ -654,7 +682,7 @@ mod tests {
             None,
         );
         let err = dialer
-            .dial_tcp("vm", IpAddr::from([127, 0, 0, 1]), 80)
+            .dial_tcp("vm", &ProxyDialTarget::Ip(IpAddr::from([127, 0, 0, 1])), 80)
             .expect_err("TLS-конфиг обязателен");
         assert!(
             err.to_string().contains("TLS config"),

@@ -63,7 +63,7 @@ use crate::tun_bridge::{
     BridgeTcpReader, BridgeTcpSession, BridgeTcpWriter, BridgeUdpReader, BridgeUdpSession,
     BridgeUdpWriter, DEFAULT_QUEUE_DEPTH, copy_datagram, spawn_tcp_bridge, spawn_udp_bridge,
 };
-use crate::tun_pipeline::ProxyDialer;
+use crate::tun_pipeline::{ProxyDialTarget, ProxyDialer};
 use aeris_connect::{
     NodeResolver, TargetSpec, TrojanNodeSpec, connect_trojan, connect_trojan_reality,
     connect_trojan_reality_udp, connect_trojan_udp, trojan_client_tls,
@@ -73,7 +73,6 @@ use rustls::ClientConfig;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
-use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -261,14 +260,16 @@ impl TrojanTunDialer {
         }
     }
 
-    /// Шаблон с подменённым `target` (диал-форма — IP потока;
-    /// прецедент `VmessTunDialer::spec_for`). Вызывается ТОЛЬКО после
-    /// `has_node` ветки диспетча (иначе — неизвестное имя: честный
-    /// отказ, скрытых переходов между носителями нет).
+    /// Шаблон с подменённым `target` (диал-форма — цель потока
+    /// [`ProxyDialTarget`]: IP-литерал ИЛИ домен подтверждённого
+    /// фейкового IP — AUD-T2-01; прецедент `VmessTunDialer::spec_for`).
+    /// Вызывается ТОЛЬКО после `has_node` ветки диспетча (иначе —
+    /// неизвестное имя: честный отказ, скрытых переходов между
+    /// носителями нет).
     fn spec_for(
         map: &HashMap<String, TrojanNodeSpec>,
         proxy: &str,
-        dst_ip: IpAddr,
+        target: &ProxyDialTarget,
         dst_port: u16,
     ) -> io::Result<TrojanNodeSpec> {
         let mut spec = map
@@ -276,7 +277,7 @@ impl TrojanTunDialer {
             .cloned()
             .ok_or_else(|| io::Error::other(format!("unknown proxy: {proxy}")))?;
         spec.target = TargetSpec {
-            host: dst_ip.to_string(),
+            host: target.target_host(),
             port: dst_port,
         };
         Ok(spec)
@@ -322,11 +323,11 @@ impl ProxyDialer for TrojanTunDialer {
     fn dial_tcp(
         &mut self,
         proxy: &str,
-        dst_ip: IpAddr,
+        target: &ProxyDialTarget,
         dst_port: u16,
     ) -> io::Result<BridgeTcpSession> {
         // C.7d4b decision 7: block_on из не-воркер-потока пампа.
-        let spec = Self::spec_for(&self.nodes, proxy, dst_ip, dst_port)?;
+        let spec = Self::spec_for(&self.nodes, proxy, target, dst_port)?;
         // Таблица решений спеки (модуль-док `aeris-connect::trojan`):
         // `reality-opts` → REALITY-туннель (дедлайн-конвенция);
         // иначе TLS (гибрид M-16г: `node_tls`; транспортные сети
@@ -358,10 +359,10 @@ impl ProxyDialer for TrojanTunDialer {
     fn dial_udp(
         &mut self,
         proxy: &str,
-        dst_ip: IpAddr,
+        target: &ProxyDialTarget,
         dst_port: u16,
     ) -> io::Result<BridgeUdpSession> {
-        let spec = Self::spec_for(&self.nodes, proxy, dst_ip, dst_port)?;
+        let spec = Self::spec_for(&self.nodes, proxy, target, dst_port)?;
         // Sugar-диспетча НЕТ (асимметрия с VMess — модуль-док): единственная
         // UDP-форма — ассоциация команды 3 (пер-пакетная адресация,
         // фикс-назначение = цель диала внутри send-половины). Гейт
@@ -394,6 +395,7 @@ impl ProxyDialer for TrojanTunDialer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::IpAddr;
 
     /// Trojan-шаблон-фикстура (минимальная валидная форма парсера —
     /// прецедент фикстур `node_composition` / `vmess_dialer`; гейты
@@ -423,16 +425,26 @@ mod tests {
     #[test]
     fn unknown_name_fails_closed() {
         let nodes = registry();
-        let err = TrojanTunDialer::spec_for(&nodes, "no-such", IpAddr::from([127, 0, 0, 1]), 80)
-            .expect_err("вне реестра — отказ");
+        let err = TrojanTunDialer::spec_for(
+            &nodes,
+            "no-such",
+            &ProxyDialTarget::Ip(IpAddr::from([127, 0, 0, 1])),
+            80,
+        )
+        .expect_err("вне реестра — отказ");
         assert!(err.to_string().contains("unknown"), "честный отказ: {err}");
     }
 
     #[test]
     fn dial_form_replaces_target() {
         let nodes = registry();
-        let spec = TrojanTunDialer::spec_for(&nodes, "tj", IpAddr::from([10, 0, 0, 2]), 443)
-            .expect("spec");
+        let spec = TrojanTunDialer::spec_for(
+            &nodes,
+            "tj",
+            &ProxyDialTarget::Ip(IpAddr::from([10, 0, 0, 2])),
+            443,
+        )
+        .expect("spec");
         // Диал-форма: target — IP потока (прецедент `spec_for`).
         assert_eq!(spec.target.host, "10.0.0.2");
         assert_eq!(spec.target.port, 443);
@@ -453,7 +465,7 @@ mod tests {
             None,
         );
         let err = dialer
-            .dial_tcp("tj", IpAddr::from([127, 0, 0, 1]), 80)
+            .dial_tcp("tj", &ProxyDialTarget::Ip(IpAddr::from([127, 0, 0, 1])), 80)
             .expect_err("TLS-конфиг обязателен");
         assert!(
             err.to_string().contains("TLS config"),

@@ -876,6 +876,21 @@ impl DnsRelaySlot {
         let resolver = guard.resolver_mut().resolver();
         (resolver.fakeip_engine().cloned(), resolver.cache().clone())
     }
+
+    /// The router-seam state (AUD-T2-02 observability delegate): the
+    /// recovery rebind carries the live [`EndpointRouter`] through the
+    /// rebuild; this surface verifies the carried seam on the slot
+    /// (routed endpoints — `#группа`/RULES — must survive the event).
+    #[must_use]
+    pub fn has_endpoint_router(&self) -> bool {
+        self.inner
+            .lock()
+            .expect("the dns relay slot lock")
+            .resolver_mut()
+            .resolver()
+            .endpoint_router()
+            .is_some()
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -320,24 +320,24 @@ mod tests {
         fn dial_tcp(
             &mut self,
             proxy: &str,
-            dst_ip: IpAddr,
+            target: &crate::tun_pipeline::ProxyDialTarget,
             dst_port: u16,
         ) -> io::Result<Self::Tcp> {
             self.log
                 .borrow_mut()
-                .push(format!("proxy:{proxy}:{dst_ip}:{dst_port}"));
+                .push(format!("proxy:{proxy}:{}:{dst_port}", target.target_host()));
             Ok(SilentProxySession)
         }
 
         fn dial_udp(
             &mut self,
             proxy: &str,
-            dst_ip: IpAddr,
+            target: &crate::tun_pipeline::ProxyDialTarget,
             dst_port: u16,
         ) -> io::Result<Self::Udp> {
             self.log
                 .borrow_mut()
-                .push(format!("proxy:{proxy}:{dst_ip}:{dst_port}"));
+                .push(format!("proxy:{proxy}:{}:{dst_port}", target.target_host()));
             Ok(SilentProxySession)
         }
     }
@@ -488,9 +488,13 @@ mod tests {
     fn the_composed_feed_puts_the_table_domain_into_the_route() {
         // The composition test item (5): the fake-IP destination rides
         // the composed feed — the DOMAIN rule matches (the metadata
-        // domain reached the route) and the flow dials the PROXY leg
-        // toward the RAW destination (the Aeris divergence: the
-        // destination address STAYS — the chain matches both forms).
+        // domain reached the route) and the flow dials the PROXY leg.
+        // AUD-T2-01 (паритет закрыт): диал несёт ВОССТАНОВЛЕННОЕ ИМЯ —
+        // эталон `preHandleMetadata` гасит DstIP подтверждённого
+        // фейкового IP (`Metadata.String()` отдаёт Host приоритетом);
+        // прежнее «Aeris divergence: адрес STAYS» ОТМЕНЁН находкой
+        // T2-01 — `198.18.0.x` больше НЕ становится конечной целью
+        // прокси-ноги (нога диалится по имени: удалённое разрешение).
         let (dns, ip) = fake_ip_assembly();
         let log: Log = Rc::new(RefCell::new(Vec::new()));
         let mut registry = UdpFlowRegistry::new();
@@ -513,7 +517,7 @@ mod tests {
         pipeline.pump_udp(&mut registry, 10, &mut replies);
         assert_eq!(
             *log.borrow(),
-            vec![format!("proxy:testproxy:{ip}:443")],
+            vec!["proxy:testproxy:www.example.org:443"],
             "the DOMAIN rule matched through the composed feed"
         );
         assert_eq!(pipeline.stats().udp_sessions_opened, 1);

@@ -507,6 +507,36 @@ pub trait UdpProxySession {
     fn recv_response(&mut self, buf: &mut [u8]) -> io::Result<usize>;
 }
 
+/// The dial target of a proxy leg (AUD-T2-01 — паритет
+/// `preHandleMetadata` @ tunnel.go:296-315 + `Metadata.String()` @
+/// constant/metadata.go:306-309): a CONFIRMED fake-IP destination
+/// (host-feed hit — the fake-ip table) rides the recovered DOMAIN —
+/// the reference clears DstIP and the node dials by name (ATYP
+/// domain, удалённое разрешение; `198.18.0.2` никогда не становится
+/// конечной целью на прокси-ноге); every other destination rides
+/// its literal address (форма прежняя — WG-привязка резолвит домен
+/// ДО диала, D-73 срез 2в).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProxyDialTarget {
+    /// Literal address (адрес датаграммы / резолв WG-привязки).
+    Ip(IpAddr),
+    /// Domain name (подтверждённый фейковый IP — имя хост-фида).
+    Domain(String),
+}
+
+impl ProxyDialTarget {
+    /// The host string for the node `TargetSpec` (IP-литерал —
+    /// round-trip `to_string`; домен — как есть; `TargetSpec.host`
+    /// принимает обе формы — док типа в aeris-connect).
+    #[must_use]
+    pub fn target_host(&self) -> String {
+        match self {
+            Self::Ip(ip) => ip.to_string(),
+            Self::Domain(name) => name.clone(),
+        }
+    }
+}
+
 /// The injectable dialer boundary (contract decision 5): the runtime
 /// slice (d4) implements it over the async VLESS sessions; the tests
 /// use fakes.
@@ -516,10 +546,23 @@ pub trait ProxyDialer {
     /// The dialled UDP path product.
     type Udp: UdpProxySession;
     /// Dial the named proxy for the destination (fail-closed on any
-    /// error — the payload drops with a counter).
-    fn dial_tcp(&mut self, proxy: &str, dst_ip: IpAddr, dst_port: u16) -> io::Result<Self::Tcp>;
-    /// Dial the named proxy UDP path.
-    fn dial_udp(&mut self, proxy: &str, dst_ip: IpAddr, dst_port: u16) -> io::Result<Self::Udp>;
+    /// error — the payload drops with a counter). `target` — цель
+    /// потока (AUD-T2-01): IP-литерал ИЛИ домен подтверждённого
+    /// фейкового IP (нога диалится по имени — удалённое разрешение);
+    /// IP-ONLY ноги (WG-туннель) на доменную цель отказывают честно.
+    fn dial_tcp(
+        &mut self,
+        proxy: &str,
+        target: &ProxyDialTarget,
+        dst_port: u16,
+    ) -> io::Result<Self::Tcp>;
+    /// Dial the named proxy UDP path (цель — [`ProxyDialer::dial_tcp`]).
+    fn dial_udp(
+        &mut self,
+        proxy: &str,
+        target: &ProxyDialTarget,
+        dst_port: u16,
+    ) -> io::Result<Self::Udp>;
 }
 
 /// The TCP carry seam (срез 12-48B — V6): the CLIENT-side payload
@@ -1226,34 +1269,62 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
         }
     }
 
-    /// Адрес диала прокси-ноги (D-73 срез 2в — паритет
-    /// `DialContext`/`ResolveUDP` @ wireguard.go:817-875): шов
-    /// АКТИВЕН и в metadata есть домен → имя резолвится нодным
-    /// резолвером ПРИВЯЗКИ WG-ноги ПЕРЕД диалом прокси-ноги; нога
-    /// НЕ привязана (гейт OFF / пустой `dns` / не-WG-нода) — адрес
-    /// датаграммы как прежде (нулевое изменение формы). `None` —
-    /// привязанная нога: резолв ОТКАЗАЛ (fail-closed на вызывающей
-    /// стороне: счётчик + дроп; тихого фолбэка на адрес датаграммы
-    /// при активном шве НЕТ — дисциплина [`WgTargetResolver`]).
+    /// Цель диала прокси-ноги (D-73 срез 2в + AUD-T2-01 — паритет
+    /// `DialContext`/`ResolveUDP` @ wireguard.go:817-875 и
+    /// `preHandleMetadata` @ tunnel.go:296-315):
     ///
-    /// Документированная аппроксимация паритета: эталон
+    /// 1. шов АКТИВЕН и в metadata есть домен → имя резолвится
+    ///    нодным резолвером ПРИВЯЗКИ WG-ноги ПЕРЕД диалом прокси-ноги;
+    ///    `Err` — привязанная нога: резолв ОТКАЗАЛ (fail-closed на
+    ///    вызывающей стороне: счётчик + дроп; тихого фолбэка на
+    ///    адрес датаграммы при активном шве НЕТ — дисциплина
+    ///    [`WgTargetResolver`]); `Ok(None)` — нога НЕ привязана
+    ///    (гейт OFF / пустой `dns` / не-WG-нода) → правила 2/3.
+    /// 2. AUD-T2-01: `fake_ip_name` — имя ХОСТ-ФИДА (подтверждённый
+    ///    фейковый IP): цель = ДОМЕН (эталон гасит DstIP —
+    ///    `Metadata.String()` отдаёт Host приоритетом, нога диалится
+    ///    по имени: ATYP domain, удалённое разрешение). Фейковый IP
+    ///    НЕ становится конечной целью прокси-ноги (офлайн-доказательство
+    ///    аудита: `198.18.0.2 → x.example`, цель оставалась
+    ///    `198.18.0.2:443`).
+    /// 3. иначе — адрес датаграммы (форма прежняя).
+    ///
+    /// Документированная аппроксимация паритета WG-привязки: эталон
     /// перерезолвляет при `!metadata.Resolved() || w.resolver !=
     /// nil`; Aeris не моделирует «resolved»-флаг — при АКТИВНОЙ
     /// привязке и домене перерезолв ВСЕГДА (зеркало дисциплины
     /// DNS-1 [`direct_dst`]).
-    fn wg_proxy_dst(&self, proxy: &str, domain: Option<&str>, fallback: IpAddr) -> Option<IpAddr> {
-        match (self.wg_target_resolver.as_ref(), domain) {
-            (Some(resolver), Some(host)) => match resolver.resolve_wg_target(proxy, host) {
+    fn proxy_dial_target(
+        &self,
+        proxy: &str,
+        domain: Option<&str>,
+        fake_ip_name: Option<&str>,
+        fallback: IpAddr,
+    ) -> io::Result<ProxyDialTarget> {
+        // 1) WG-привязка (D-73 срез 2в — форма прежняя).
+        if let (Some(resolver), Some(host)) = (self.wg_target_resolver.as_ref(), domain) {
+            match resolver.resolve_wg_target(proxy, host) {
                 // Привязанная нога — адрес резолва привязки.
-                Ok(Some(ip)) => Some(ip),
-                // Прокси НЕ привязан — форма НЕ меняется.
-                Ok(None) => Some(fallback),
+                Ok(Some(ip)) => return Ok(ProxyDialTarget::Ip(ip)),
+                // Прокси НЕ привязан — правила 2/3.
+                Ok(None) => {}
                 // Привязанная нога — резолв отказал (fail-closed).
-                Err(_) => None,
-            },
-            // Шва нет / домена нет — адрес датаграммы как прежде.
-            _ => Some(fallback),
+                Err(_) => {
+                    return Err(io::Error::other(format!(
+                        "the wg-bound target resolution failed for {proxy:?}"
+                    )));
+                }
+            }
         }
+        // 2) AUD-T2-01: подтверждённый фейковый IP — доменная цель.
+        //    (Хост-фид — фейковая таблица по контракту [`DnsHostLookup`];
+        //    СНИФФЕР-домен здесь НЕ участвует: эталон гасит DstIP
+        //    только для подтверждённого фейкового IP.)
+        if let Some(name) = fake_ip_name {
+            return Ok(ProxyDialTarget::Domain(name.to_owned()));
+        }
+        // 3) Адрес датаграммы как прежде.
+        Ok(ProxyDialTarget::Ip(fallback))
     }
 
     /// Install the DNS endpoint-router swap hook (срез 12-38b, D13 —
@@ -1697,6 +1768,11 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
             // parity: tunnel.go preHandleMetadata FindHostByIP); the
             // default lookup answers None (the behavior without the
             // injection is unchanged).
+            // AUD-T2-01: имя хост-фида копией — подтверждённый
+            // фейковый IP: цель диала прокси-ноги (правило 2
+            // [`Pipeline::proxy_dial_target`]; домен маршрутизации —
+            // прежняя ветвь ниже).
+            let fake_ip_name = known_domain.clone();
             if let Some(domain) = known_domain {
                 md = md.with_domain(domain);
             }
@@ -1783,7 +1859,18 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
                     // D-73 срез 2в: домен metadata — WG-привязка
                     // резолвит ПЕРЕД диалом ноги при АКТИВНОЙ
                     // привязке (паритет `DialContext`).
-                    self.forward_tcp(&key, &payload, name, carry, now_ns, replies, md.domain());
+                    // AUD-T2-01: имя хост-фида — цель диала
+                    // (подтверждённый фейковый IP → домен).
+                    self.forward_tcp(
+                        &key,
+                        &payload,
+                        name,
+                        carry,
+                        now_ns,
+                        replies,
+                        md.domain(),
+                        fake_ip_name.as_deref(),
+                    );
                 }
             }
         }
@@ -1814,7 +1901,8 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
     ///
     /// `too_many_arguments` — сигнатура памп-форварда выросла на один
     /// аргумент (D-73 срез 2в: домен metadata — WG-привязка резолвит
-    /// ПЕРЕД диалом; зеркало DNS-1-профиля `forward_tcp_direct`);
+    /// ПЕРЕД диалом; зеркало DNS-1-профиля `forward_tcp_direct`;
+    /// AUD-T2-01: имя хост-фида — доменная цель фейкового IP);
     /// прецедент дома — `worker_runtime.rs:86` (тот же профиль:
     /// сессионная мебель + доменный шов, а не «интерфейс с раздутым
     /// списком»).
@@ -1832,15 +1920,25 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
         // прокси-ноги (паритет `DialContext`); `None` — домена нет
         // (форма прежняя).
         domain: Option<&str>,
+        // AUD-T2-01: имя ХОСТ-ФИДА (подтверждённый фейковый IP) —
+        // цель диала прокси-ноги (правило 2 [`Pipeline::proxy_dial_target`]);
+        // `None` — фейкового IP нет (форма прежняя).
+        fake_ip_name: Option<&str>,
     ) {
         // Dial on cache miss.
         if !self.tcp_sessions.contains_key(key) {
             // D-73 срез 2в: WG-привязка резолвит домен ПЕРЕД диалом
-            // (паритет `DialContext` @ wireguard.go:817-841); нога
-            // НЕ привязана — адрес датаграммы как прежде.
-            let dst_ip = match self.wg_proxy_dst(&proxy, domain, tcp_addr_to_ip(&key.dst)) {
-                Some(ip) => ip,
-                None => {
+            // (паритет `DialContext` @ wireguard.go:817-841);
+            // AUD-T2-01: подтверждённый фейковый IP — доменная цель
+            // (эталон `preHandleMetadata` гасит DstIP).
+            let target = match self.proxy_dial_target(
+                &proxy,
+                domain,
+                fake_ip_name,
+                tcp_addr_to_ip(&key.dst),
+            ) {
+                Ok(target) => target,
+                Err(_) => {
                     // Fail-closed: привязанная WG-нога — резолв
                     // отказал; payload дропается со счётчиком
                     // (AGENTS §2 — no silent drops).
@@ -1848,7 +1946,7 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
                     return;
                 }
             };
-            match self.dialer.dial_tcp(&proxy, dst_ip, key.dst_port) {
+            match self.dialer.dial_tcp(&proxy, &target, key.dst_port) {
                 Ok(session) => {
                     self.tcp_sessions.insert(*key, session);
                     self.stats.tcp_sessions_opened += 1;
@@ -2228,6 +2326,9 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
         // 11-2c: the host feed (the TCP mirror — the default lookup
         // answers None; the behavior without the injection is
         // unchanged).
+        // AUD-T2-01: имя хост-фида копией — цель диала прокси-ноги
+        // (TCP-зеркало: правило 2 [`Pipeline::proxy_dial_target`]).
+        let fake_ip_name = known_domain.clone();
         if let Some(domain) = known_domain {
             md = md.with_domain(domain);
         }
@@ -2283,7 +2384,16 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
                 // D-73 срез 2в: домен metadata — WG-привязка
                 // резолвит ПЕРЕД диалом ноги при АКТИВНОЙ привязке
                 // (паритет `ResolveUDP` @ wireguard.go:862-875).
-                self.forward_udp_proxy(&flow_key, &dg, name, replies, md.domain());
+                // AUD-T2-01: имя хост-фида — цель диала
+                // (подтверждённый фейковый IP → домен; TCP-зеркало).
+                self.forward_udp_proxy(
+                    &flow_key,
+                    &dg,
+                    name,
+                    replies,
+                    md.domain(),
+                    fake_ip_name.as_deref(),
+                );
             }
         }
     }
@@ -2303,23 +2413,29 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
         // прокси-ноги (паритет `ResolveUDP`); `None` — домена нет
         // (форма прежняя).
         domain: Option<&str>,
+        // AUD-T2-01: имя ХОСТ-ФИДА (подтверждённый фейковый IP) —
+        // цель диала прокси-ноги (TCP-зеркало); `None` — формы нет.
+        fake_ip_name: Option<&str>,
     ) {
         // Dial on cache miss.
         if !self.udp_sessions.contains_key(flow_key) {
             // D-73 срез 2в: WG-привязка резолвит домен ПЕРЕД диалом
-            // (паритет `ResolveUDP` @ wireguard.go:862-875); нога
-            // НЕ привязана — адрес датаграммы как прежде.
-            let dst_ip = match self.wg_proxy_dst(&proxy, domain, udp_addr_to_ip(&dg.dst)) {
-                Some(ip) => ip,
-                None => {
-                    // Fail-closed: привязанная WG-нога — резолв
-                    // отказал; даттограмма дропается со счётчиком
-                    // (AGENTS §2 — no silent drops).
-                    self.stats.udp_wg_dns_errors += 1;
-                    return;
-                }
-            };
-            match self.dialer.dial_udp(&proxy, dst_ip, dg.dst_port) {
+            // (паритет `ResolveUDP` @ wireguard.go:862-875);
+            // AUD-T2-01: подтверждённый фейковый IP — доменная цель
+            // (TCP-зеркало).
+            let target =
+                match self.proxy_dial_target(&proxy, domain, fake_ip_name, udp_addr_to_ip(&dg.dst))
+                {
+                    Ok(target) => target,
+                    Err(_) => {
+                        // Fail-closed: привязанная WG-нога — резолв
+                        // отказал; даттограмма дропается со счётчиком
+                        // (AGENTS §2 — no silent drops).
+                        self.stats.udp_wg_dns_errors += 1;
+                        return;
+                    }
+                };
+            match self.dialer.dial_udp(&proxy, &target, dg.dst_port) {
                 Ok(session) => {
                     self.udp_sessions.insert(
                         flow_key.clone(),
@@ -3010,8 +3126,11 @@ mod tests {
         fail_udp_dial: bool,
         tcp_scripts: VecDeque<TcpScript>,
         udp_scripts: VecDeque<UdpScript>,
-        tcp_dials: Vec<(String, IpAddr, u16)>,
-        udp_dials: Vec<(String, IpAddr, u16)>,
+        /// The dial log rides the FULL target (AUD-T2-01):
+        /// `ProxyDialTarget::Ip` (литерал) или `::Domain` (домен
+        /// подтверждённого фейкового IP).
+        tcp_dials: Vec<(String, ProxyDialTarget, u16)>,
+        udp_dials: Vec<(String, ProxyDialTarget, u16)>,
         tcp_writes: Vec<Vec<u8>>,
         udp_sends: Vec<Vec<u8>>,
         /// Per-dial response queues (C.7d4b): the queue index rides
@@ -3078,11 +3197,13 @@ mod tests {
         fn dial_tcp(
             &mut self,
             proxy: &str,
-            dst_ip: IpAddr,
+            target: &ProxyDialTarget,
             dst_port: u16,
         ) -> io::Result<FakeTcpSession> {
             let mut state = self.state.borrow_mut();
-            state.tcp_dials.push((proxy.to_owned(), dst_ip, dst_port));
+            state
+                .tcp_dials
+                .push((proxy.to_owned(), target.clone(), dst_port));
             if state.fail_tcp_dial {
                 return Err(io::Error::other("dial refused"));
             }
@@ -3104,11 +3225,13 @@ mod tests {
         fn dial_udp(
             &mut self,
             proxy: &str,
-            dst_ip: IpAddr,
+            target: &ProxyDialTarget,
             dst_port: u16,
         ) -> io::Result<FakeUdpSession> {
             let mut state = self.state.borrow_mut();
-            state.udp_dials.push((proxy.to_owned(), dst_ip, dst_port));
+            state
+                .udp_dials
+                .push((proxy.to_owned(), target.clone(), dst_port));
             if state.fail_udp_dial {
                 return Err(io::Error::other("dial refused"));
             }
@@ -4136,7 +4259,7 @@ mod tests {
             dials,
             vec![(
                 "testproxy".to_owned(),
-                IpAddr::V4(Ipv4Addr::from(REMOTE)),
+                ProxyDialTarget::Ip(IpAddr::V4(Ipv4Addr::from(REMOTE))),
                 80
             )]
         );
@@ -4236,6 +4359,7 @@ mod tests {
             &mut harness.terminator,
             20,
             &mut replies,
+            None,
             None,
         );
         assert_eq!(pipeline.stats().tcp_sessions_opened, 1);
@@ -4621,6 +4745,7 @@ mod tests {
             10,
             &mut replies,
             None,
+            None,
         );
         assert_eq!(pipeline.tcp_session_count(), 1);
         // Second forward: the cache hit reuses the session.
@@ -4631,6 +4756,7 @@ mod tests {
             &mut harness.terminator,
             10,
             &mut replies,
+            None,
             None,
         );
         // ONE dial, TWO writes (the cache discipline).
@@ -4815,7 +4941,7 @@ mod tests {
             dials,
             vec![(
                 "testproxy".to_owned(),
-                IpAddr::V4(Ipv4Addr::from(REMOTE)),
+                ProxyDialTarget::Ip(IpAddr::V4(Ipv4Addr::from(REMOTE))),
                 53
             )]
         );
@@ -5503,11 +5629,14 @@ mod tests {
         assert_eq!(stats.tcp_sessions_opened, 1);
         assert_eq!(stats.tcp_direct_relayed, 0, "the proxy leg flow");
         let dials = harness.state.borrow().tcp_dials.clone();
+        // AUD-T2-01: подтверждённый фейковый IP — диал несёт ВОССТАНОВЛЕННОЕ
+        // ИМЯ (эталон `preHandleMetadata` гасит DstIP; `198.18.0.x`
+        // НЕ становится конечной целью прокси-ноги).
         assert_eq!(
             dials,
             vec![(
                 "testproxy".to_owned(),
-                IpAddr::V4(Ipv4Addr::from(FAKE_DST)),
+                ProxyDialTarget::Domain("www.example.org".to_owned()),
                 443
             )]
         );
@@ -5730,11 +5859,14 @@ mod tests {
         let counters = pipeline.sniffer_counters().expect("the seam is injected");
         assert_eq!(counters.sniffed_http, 1);
         let dials = harness.state.borrow().tcp_dials.clone();
+        // AUD-T2-01: домен СНИФФЕРА цели диала НЕ подменяет —
+        // эталон гасит DstIP только для подтверждённого фейкового IP
+        // (хост-фид); цель остаётся адресом датаграммы.
         assert_eq!(
             dials,
             vec![(
                 "testproxy".to_owned(),
-                IpAddr::V4(Ipv4Addr::from(FAKE_DST)),
+                ProxyDialTarget::Ip(IpAddr::V4(Ipv4Addr::from(FAKE_DST))),
                 443
             )]
         );
@@ -5847,11 +5979,13 @@ mod tests {
         assert_eq!(stats.udp_sessions_opened, 1);
         assert_eq!(stats.udp_direct_relayed, 0, "the proxy leg flow");
         let dials = harness.state.borrow().udp_dials.clone();
+        // AUD-T2-01: подтверждённый фейковый IP — доменная цель
+        // (UDP-зеркало `pump_tcp_fake_ip_feed_reaches_the_chain`).
         assert_eq!(
             dials,
             vec![(
                 "testproxy".to_owned(),
-                IpAddr::V4(Ipv4Addr::from(FAKE_DST)),
+                ProxyDialTarget::Domain("www.example.org".to_owned()),
                 443
             )]
         );
@@ -5955,7 +6089,7 @@ mod tests {
             dials,
             vec![(
                 "testproxy".to_owned(),
-                IpAddr::V4(Ipv4Addr::from(REMOTE)),
+                ProxyDialTarget::Ip(IpAddr::V4(Ipv4Addr::from(REMOTE))),
                 53
             )]
         );
@@ -5996,7 +6130,7 @@ mod tests {
             harness.state.borrow().tcp_dials.clone(),
             vec![(
                 "testproxy".to_owned(),
-                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)),
+                ProxyDialTarget::Ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7))),
                 443
             )]
         );
@@ -6041,7 +6175,7 @@ mod tests {
             harness.state.borrow().udp_dials.clone(),
             vec![(
                 "testproxy".to_owned(),
-                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)),
+                ProxyDialTarget::Ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7))),
                 443
             )]
         );
@@ -6074,12 +6208,15 @@ mod tests {
         let stats = *pipeline.stats();
         assert_eq!(stats.tcp_sessions_opened, 1);
         assert_eq!(stats.tcp_wg_dns_errors, 0);
-        // Адрес датаграммы — как прежде (привязка НЕ консумирована).
+        // AUD-T2-01: привязка НЕ консумирована (резолва нет, ошибок
+        // нет) — но подтверждённый фейковый IP даёт ДОМЕННУЮ цель
+        // (правило 2 [`Pipeline::proxy_dial_target`] приоритетнее
+        // адреса датаграммы; форма диала — прежняя для не-фейковых).
         assert_eq!(
             harness.state.borrow().tcp_dials.clone(),
             vec![(
                 "testproxy".to_owned(),
-                IpAddr::V4(Ipv4Addr::from(FAKE_DST)),
+                ProxyDialTarget::Domain("www.example.org".to_owned()),
                 443
             )]
         );
@@ -6177,7 +6314,7 @@ mod tests {
             harness.state.borrow().tcp_dials.clone(),
             vec![(
                 "testproxy".to_owned(),
-                IpAddr::V4(Ipv4Addr::from(REMOTE)),
+                ProxyDialTarget::Ip(IpAddr::V4(Ipv4Addr::from(REMOTE))),
                 80
             )]
         );
@@ -6920,7 +7057,7 @@ mod tests {
             harness.state.borrow().tcp_dials.clone(),
             vec![(
                 "testproxy".to_owned(),
-                IpAddr::V4(Ipv4Addr::from(REMOTE)),
+                ProxyDialTarget::Ip(IpAddr::V4(Ipv4Addr::from(REMOTE))),
                 80
             )]
         );

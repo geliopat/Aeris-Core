@@ -51,9 +51,22 @@ pub struct UdpTransport {
     pub addr: SocketAddr,
 }
 
+/// AUD-T2-17 fix (DNS-01/DNS-06 parity): the local bind address follows
+/// the TARGET address family — a V4 wildcard socket cannot connect to a
+/// V6 resolver address (and vice versa), while the policy parser accepts
+/// IPv6 literals for `udp://`/`quic://` endpoints (`strip_brackets` +
+/// `IpAddr` validation, policy.rs). Precedent of the family-aware bind:
+/// `doh_h3.rs` (DohH3Transport).
+pub(crate) fn udp_bind_for(target: &SocketAddr) -> SocketAddr {
+    match target.ip() {
+        std::net::IpAddr::V4(_) => "0.0.0.0:0".parse().expect("static"),
+        std::net::IpAddr::V6(_) => "[::]:0".parse().expect("static"),
+    }
+}
+
 impl DnsTransport for UdpTransport {
     fn query(&self, wire: &[u8]) -> Result<Vec<u8>, DnsTransportError> {
-        let sock = std::net::UdpSocket::bind("0.0.0.0:0").map_err(io_err)?;
+        let sock = std::net::UdpSocket::bind(udp_bind_for(&self.addr)).map_err(io_err)?;
         sock.set_read_timeout(Some(IO_TIMEOUT)).map_err(io_err)?;
         // Audit DNS-SEC-1: connect the socket to the resolver so the
         // kernel drops datagrams from any other source before `recv`
@@ -363,6 +376,18 @@ fn base64url(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// AUD-T2-17 (DNS-01/DNS-06 parity): the UDP bind family follows the
+    /// target family — a V4 wildcard cannot reach a V6 resolver address.
+    #[test]
+    fn udp_bind_matches_the_target_family() {
+        let v4: SocketAddr = "1.1.1.1:53".parse().expect("v4");
+        let v6: SocketAddr = "[2001:db8::53]:53".parse().expect("v6");
+        assert!(udp_bind_for(&v4).is_ipv4());
+        assert!(udp_bind_for(&v6).is_ipv6());
+        assert_eq!(udp_bind_for(&v4).port(), 0);
+        assert_eq!(udp_bind_for(&v6).port(), 0);
+    }
 
     #[test]
     fn base64url_known_vectors() {

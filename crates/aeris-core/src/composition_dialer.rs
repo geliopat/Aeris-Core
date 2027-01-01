@@ -71,10 +71,9 @@ use crate::ss_dialer::SsTunDialer;
 use crate::trojan_dialer::TrojanTunDialer;
 use crate::tuic_dialer::TuicTunDialer;
 use crate::tun_bridge::{BridgeTcpSession, BridgeUdpSession};
-use crate::tun_pipeline::{ProxyDialer, TcpProxySession, UdpProxySession};
+use crate::tun_pipeline::{ProxyDialTarget, ProxyDialer, TcpProxySession, UdpProxySession};
 use crate::vmess_dialer::VmessTunDialer;
 use std::io;
-use std::net::IpAddr;
 
 /// Роутер носителей по имени ноды (решение М-16-0(1)).
 pub struct CompositionDialer {
@@ -338,12 +337,12 @@ impl ProxyDialer for CompositionDialer {
     fn dial_tcp(
         &mut self,
         proxy: &str,
-        dst_ip: IpAddr,
+        target: &ProxyDialTarget,
         dst_port: u16,
     ) -> io::Result<CompositionTcpSession> {
         if self.ss.has_node(proxy) {
             return Ok(CompositionTcpSession::Ss(
-                self.ss.dial_tcp(proxy, dst_ip, dst_port)?,
+                self.ss.dial_tcp(proxy, target, dst_port)?,
             ));
         }
         // VMess-носитель (M-16б): ветка ДИСКРЕТНА (реестры раздельны —
@@ -351,98 +350,98 @@ impl ProxyDialer for CompositionDialer {
         // (fail-closed).
         if self.vmess.has_node(proxy) {
             return Ok(CompositionTcpSession::Vmess(
-                self.vmess.dial_tcp(proxy, dst_ip, dst_port)?,
+                self.vmess.dial_tcp(proxy, target, dst_port)?,
             ));
         }
         // Trojan-носитель (M-16в): та же дисциплина дискретных веток.
         if self.trojan.has_node(proxy) {
             return Ok(CompositionTcpSession::Trojan(
-                self.trojan.dial_tcp(proxy, dst_ip, dst_port)?,
+                self.trojan.dial_tcp(proxy, target, dst_port)?,
             ));
         }
         // AnyTLS-носитель (M-16г): та же дисциплина дискретных веток.
         if self.anytls.has_node(proxy) {
             return Ok(CompositionTcpSession::Anytls(
-                self.anytls.dial_tcp(proxy, dst_ip, dst_port)?,
+                self.anytls.dial_tcp(proxy, target, dst_port)?,
             ));
         }
         // Hysteria2-носитель (M-16д): та же дисциплина дискретных веток.
         if self.hysteria2.has_node(proxy) {
             return Ok(CompositionTcpSession::Hysteria2(
-                self.hysteria2.dial_tcp(proxy, dst_ip, dst_port)?,
+                self.hysteria2.dial_tcp(proxy, target, dst_port)?,
             ));
         }
         // TUIC-носитель (M-16е): та же дисциплина дискретных веток.
         if self.tuic.has_node(proxy) {
             return Ok(CompositionTcpSession::Tuic(
-                self.tuic.dial_tcp(proxy, dst_ip, dst_port)?,
+                self.tuic.dial_tcp(proxy, target, dst_port)?,
             ));
         }
         // SOCKS5-носитель (паритет-фоллоу-аут 1а): та же дисциплина
         // дискретных веток.
         if self.socks5.has_node(proxy) {
             return Ok(CompositionTcpSession::Socks5(
-                self.socks5.dial_tcp(proxy, dst_ip, dst_port)?,
+                self.socks5.dial_tcp(proxy, target, dst_port)?,
             ));
         }
         // HTTP-носитель (паритет-фоллоу-аут 1б): та же дисциплина
         // дискретных веток.
         if self.http.has_node(proxy) {
             return Ok(CompositionTcpSession::Http(
-                self.http.dial_tcp(proxy, dst_ip, dst_port)?,
+                self.http.dial_tcp(proxy, target, dst_port)?,
             ));
         }
         Ok(CompositionTcpSession::Carrier(
-            self.carrier.dial_tcp(proxy, dst_ip, dst_port)?,
+            self.carrier.dial_tcp(proxy, target, dst_port)?,
         ))
     }
 
     fn dial_udp(
         &mut self,
         proxy: &str,
-        dst_ip: IpAddr,
+        target: &ProxyDialTarget,
         dst_port: u16,
     ) -> io::Result<CompositionUdpSession> {
         if self.ss.has_node(proxy) {
             return Ok(CompositionUdpSession::Ss(
-                self.ss.dial_udp(proxy, dst_ip, dst_port)?,
+                self.ss.dial_udp(proxy, target, dst_port)?,
             ));
         }
         // Дисциплина веток — см. [`ProxyDialer::dial_tcp`].
         if self.vmess.has_node(proxy) {
             return Ok(CompositionUdpSession::Vmess(
-                self.vmess.dial_udp(proxy, dst_ip, dst_port)?,
+                self.vmess.dial_udp(proxy, target, dst_port)?,
             ));
         }
         // Trojan-носитель (M-16в): та же дисциплина дискретных веток.
         if self.trojan.has_node(proxy) {
             return Ok(CompositionUdpSession::Trojan(
-                self.trojan.dial_udp(proxy, dst_ip, dst_port)?,
+                self.trojan.dial_udp(proxy, target, dst_port)?,
             ));
         }
         // AnyTLS-носитель (M-16г): та же дисциплина дискретных веток.
         if self.anytls.has_node(proxy) {
             return Ok(CompositionUdpSession::Anytls(
-                self.anytls.dial_udp(proxy, dst_ip, dst_port)?,
+                self.anytls.dial_udp(proxy, target, dst_port)?,
             ));
         }
         // Hysteria2-носитель (M-16д): та же дисциплина дискретных веток.
         if self.hysteria2.has_node(proxy) {
             return Ok(CompositionUdpSession::Hysteria2(
-                self.hysteria2.dial_udp(proxy, dst_ip, dst_port)?,
+                self.hysteria2.dial_udp(proxy, target, dst_port)?,
             ));
         }
         // TUIC-носитель (M-16е): та же дисциплина дискретных веток.
         if self.tuic.has_node(proxy) {
             return Ok(CompositionUdpSession::Tuic(
-                self.tuic.dial_udp(proxy, dst_ip, dst_port)?,
+                self.tuic.dial_udp(proxy, target, dst_port)?,
             ));
         }
         // SOCKS5-носитель (паритет-фоллоу-аут 1а): та же дисциплина
         // дискретных веток.
         if self.socks5.has_node(proxy) {
             return Ok(CompositionUdpSession::Socks5(
-                self.socks5.dial_udp(proxy, dst_ip, dst_port)?,
+                self.socks5.dial_udp(proxy, target, dst_port)?,
             ));
         }
         // HTTP-носитель (паритет-фоллоу-аут 1б): UDP-пути НЕТ
@@ -459,7 +458,7 @@ impl ProxyDialer for CompositionDialer {
             ));
         }
         Ok(CompositionUdpSession::Carrier(
-            self.carrier.dial_udp(proxy, dst_ip, dst_port)?,
+            self.carrier.dial_udp(proxy, target, dst_port)?,
         ))
     }
 }
@@ -838,7 +837,11 @@ mod tests {
             ),
         );
         let mut dialer = dialer;
-        match dialer.dial_tcp("no-such-node", std::net::IpAddr::from([127, 0, 0, 1]), 80) {
+        match dialer.dial_tcp(
+            "no-such-node",
+            &ProxyDialTarget::Ip(std::net::IpAddr::from([127, 0, 0, 1])),
+            80,
+        ) {
             Err(err) => assert!(
                 err.to_string().contains("unknown"),
                 "ожидался честный отказ: {err}"
@@ -930,7 +933,11 @@ mod tests {
         // `expect_err` недоступен (у [`CompositionUdpSession`] нет
         // `Debug`) — форма отказа через `match` (прецедент
         // `unknown_name_fails_closed` этого же модуля).
-        match dialer.dial_udp("h1", std::net::IpAddr::from([127, 0, 0, 1]), 53) {
+        match dialer.dial_udp(
+            "h1",
+            &ProxyDialTarget::Ip(std::net::IpAddr::from([127, 0, 0, 1])),
+            53,
+        ) {
             Err(err) => assert_eq!(
                 err.kind(),
                 io::ErrorKind::Unsupported,

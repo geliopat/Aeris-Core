@@ -347,6 +347,15 @@ impl OrchestratedResolver {
         self.dnssec
     }
 
+    /// The router seam state (AUD-T2-02 observability hook — same
+    /// precedent as [`Self::dnssec_enabled`]): the composition layer
+    /// verifies that a recovery rebind CARRIED the live router through
+    /// the rebuild (routed endpoints must survive the recovery event).
+    #[must_use]
+    pub fn endpoint_router(&self) -> Option<&Arc<dyn EndpointRouter>> {
+        self.router.as_ref()
+    }
+
     /// Resolve one name through a policy plan (hosts shortcut included;
     /// [`OrchestratedResolver::resolve_entry`] is the full entry point
     /// adding the fake-ip front and OS hosts file layers).
@@ -876,6 +885,32 @@ impl OrchestratedResolver {
                     return None;
                 }
             }
+            self.cache.put(name, qtype, resp.clone());
+            return Some(resp);
+        }
+        // AUD-T2-06 fix (DNS-04 parity): authoritative NEGATIVE answers
+        // are valid results, not failures. The reference turns into an
+        // error ONLY the transport failure and the SERVFAIL/REFUSED
+        // rcodes (`batchExchange`, dns/util.go:415-439); a well-formed
+        // NXDOMAIN or NOERROR/NODATA is returned to the caller and
+        // cached (`putMsgToCache`, dns/util.go:60-86 — negative TTL).
+        // Previously such answers fell through to the error push here →
+        // a single-upstream plan answered SERVFAIL for names that simply
+        // do not exist (the relay echoed ServerFailure, dns_relay.rs).
+        if resp.rcode == 3 || resp.rcode == 0 {
+            // rcode 3 = NXDOMAIN; rcode 0 with zero answers = NODATA.
+            // Boundaries (documented, honest scope):
+            // (1) the DNSSEC gate stays on the positive path — negative
+            //     validation (NSEC/NSEC3 proofs) is not implemented and
+            //     the reference does not do it either (dnssec opt-in,
+            //     D-51); the DNS-SEC-1 structural checks still applied —
+            //     `parse_verified` (id + question echo) ran BEFORE this
+            //     function, and the kernel source filter guards the
+            //     datagram origin;
+            // (2) the rebinding guard has nothing to guard — the answer
+            //     set is empty;
+            // (3) the cache stores the negative under the bounded
+            //     [`DnsCache`] negative TTL (cache.rs — existing shape).
             self.cache.put(name, qtype, resp.clone());
             return Some(resp);
         }
@@ -1995,6 +2030,29 @@ mod tests {
         }
     }
 
+    /// AUD-T2-06 fixture: a well-formed response echoing the query's id
+    /// and question with the given rcode and ZERO answer/authority/additional
+    /// counts (NXDOMAIN / NODATA / SERVFAIL shapes).
+    fn mock_rcode_response(query: &[u8], rcode: u8) -> Vec<u8> {
+        // Question section span of the query: labels + 0x00 + qtype + qclass.
+        let mut pos = 12usize;
+        while pos < query.len() && query[pos] != 0 {
+            pos += 1 + query[pos] as usize;
+        }
+        pos = (pos + 5).min(query.len());
+        let echoed = &query[12..pos];
+        let mut out = Vec::new();
+        out.extend_from_slice(&query[0..2]); // id echo (DNS-SEC-1)
+        out.extend_from_slice(&[
+            0x81, // QR | RD
+            rcode, 0x00, 0x01, // QDCOUNT 1
+            0x00, 0x00, // ANCOUNT 0 (negative)
+            0x00, 0x00, 0x00, 0x00, // NSCOUNT/ARCOUNT
+        ]);
+        out.extend_from_slice(echoed);
+        out
+    }
+
     /// Audit DNS-SEC-1 regression: a response echoing a WRONG
     /// transaction id must be rejected fail-closed (previously the
     /// orchestrator accepted the first datagram that parsed).
@@ -2056,6 +2114,83 @@ mod tests {
             "got: {err}"
         );
         handle.join().unwrap();
+    }
+
+    // ===== AUD-T2-06: негативные ответы — валидный результат =====
+
+    /// NXDOMAIN — валидный NEGATIVE-ответ (паритет `batchExchange`:
+    /// ошибкой является только транспортный провал либо SERVFAIL/REFUSED,
+    /// dns/util.go:415-439): принимается, НЕ отбрасывается в failover,
+    /// попадает в кэш (ограниченный negative TTL) — ранее такой ответ
+    /// отбрасывался и реле выдавало SERVFAIL для несуществующих имён.
+    #[test]
+    fn nxdomain_answer_accepted_and_cached() {
+        let (port, hits, handle) = spawn_udp_mock(1, |q| mock_rcode_response(q, 3));
+        let mut res = dead_resolver();
+        let resp = res
+            .resolve(
+                &ResolutionPlan::Chain(vec![plain_endpoint(port)], vec![], false),
+                "www.example",
+                Qtype::A,
+            )
+            .expect("NXDOMAIN is a valid answer (AUD-T2-06)");
+        assert_eq!(resp.rcode, 3);
+        assert!(resp.answers.is_empty());
+        // Негативный кэш заполнен; второй резолв НЕ трогает сеть.
+        assert!(res.cache.get("www.example", Qtype::A).is_some());
+        let again = res
+            .resolve(
+                &ResolutionPlan::Chain(vec![plain_endpoint(port)], vec![], false),
+                "www.example",
+                Qtype::A,
+            )
+            .expect("cache hit serves the negative");
+        assert_eq!(again.rcode, 3);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        handle.join().unwrap();
+    }
+
+    /// NOERROR/NODATA (rcode 0, пустой answer-секции) — тот же класс:
+    /// валидный негатив (паритет `putMsgToCache` — кэшируется).
+    #[test]
+    fn nodata_answer_accepted() {
+        let (port, _hits, handle) = spawn_udp_mock(1, |q| mock_rcode_response(q, 0));
+        let mut res = dead_resolver();
+        let resp = res
+            .resolve(
+                &ResolutionPlan::Chain(vec![plain_endpoint(port)], vec![], false),
+                "www.example",
+                Qtype::A,
+            )
+            .expect("NODATA is a valid answer (AUD-T2-06)");
+        assert_eq!(resp.rcode, 0);
+        assert!(resp.answers.is_empty());
+        handle.join().unwrap();
+    }
+
+    /// SERVFAIL (rcode 2) остаётся ОШИБКОЙ (паритет util.go:432-435):
+    /// цепь делает failover на следующий эндпоинт — поведение прежнего.
+    #[test]
+    fn servfail_answer_still_fails_over() {
+        let (bad_port, _hits1, h1) = spawn_udp_mock(2, |q| mock_rcode_response(q, 2));
+        let (good_port, _hits2, h2) = spawn_udp_mock(1, |q| {
+            mock_a_response(q, None, None, std::net::Ipv4Addr::new(142, 250, 10, 1))
+        });
+        let mut res = dead_resolver();
+        let resp = res
+            .resolve(
+                &ResolutionPlan::Chain(
+                    vec![plain_endpoint(bad_port), plain_endpoint(good_port)],
+                    vec![],
+                    false,
+                ),
+                "www.example",
+                Qtype::A,
+            )
+            .expect("failover to the healthy endpoint");
+        assert_eq!(resp.answers.len(), 1);
+        h1.join().unwrap();
+        h2.join().unwrap();
     }
 
     /// Happy path through the connected UDP socket plus verification,

@@ -105,7 +105,7 @@ use tokio::sync::mpsc::{
 };
 
 use crate::dns_runtime::NodeResolver;
-use crate::tun_pipeline::{ProxyDialer, TcpProxySession, UdpProxySession};
+use crate::tun_pipeline::{ProxyDialTarget, ProxyDialer, TcpProxySession, UdpProxySession};
 use crate::tun_wg::WG_TUNNEL_DEFAULT_MTU;
 
 // ===================== константы профиля =====================
@@ -1478,29 +1478,51 @@ impl ProxyDialer for WgProxyDialer {
     type Tcp = WgTcpLeg;
     type Udp = WgUdpLeg;
 
-    fn dial_tcp(&mut self, proxy: &str, dst_ip: IpAddr, dst_port: u16) -> io::Result<Self::Tcp> {
+    fn dial_tcp(
+        &mut self,
+        proxy: &str,
+        target: &ProxyDialTarget,
+        dst_port: u16,
+    ) -> io::Result<Self::Tcp> {
         let leg = self.legs.get(proxy).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("wg leg: unknown proxy '{proxy}'"),
             )
         })?;
-        match dst_ip {
-            IpAddr::V4(v4) => leg.dial_tcp(v4, dst_port),
-            IpAddr::V6(_) => Err(WgLegError::UnsupportedFamily.into_io()),
+        match target {
+            ProxyDialTarget::Ip(IpAddr::V4(v4)) => leg.dial_tcp(*v4, dst_port),
+            ProxyDialTarget::Ip(IpAddr::V6(_)) => Err(WgLegError::UnsupportedFamily.into_io()),
+            // AUD-T2-01: WG-нога — IP-only (туннельная цель — адрес;
+            // 12-17-i): привязанная WG-нога резолвит домен ДО диала
+            // (D-73 срез 2в — `WgTargetResolver`) — доменная цель
+            // сюда не должна достигать (честный отказ, тихой
+            // подмены IP-формой НЕТ).
+            ProxyDialTarget::Domain(name) => Err(io::Error::other(format!(
+                "wg leg '{proxy}': the wg tunnel leg is IP-only; the domain target {name:?} requires the wg-bound resolution (D-73)"
+            ))),
         }
     }
 
-    fn dial_udp(&mut self, proxy: &str, dst_ip: IpAddr, dst_port: u16) -> io::Result<Self::Udp> {
+    fn dial_udp(
+        &mut self,
+        proxy: &str,
+        target: &ProxyDialTarget,
+        dst_port: u16,
+    ) -> io::Result<Self::Udp> {
         let leg = self.legs.get(proxy).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("wg leg: unknown proxy '{proxy}'"),
             )
         })?;
-        match dst_ip {
-            IpAddr::V4(v4) => leg.dial_udp(v4, dst_port),
-            IpAddr::V6(_) => Err(WgLegError::UnsupportedFamily.into_io()),
+        match target {
+            ProxyDialTarget::Ip(IpAddr::V4(v4)) => leg.dial_udp(*v4, dst_port),
+            ProxyDialTarget::Ip(IpAddr::V6(_)) => Err(WgLegError::UnsupportedFamily.into_io()),
+            // AUD-T2-01: дисциплина `dial_tcp` (тот же IP-only гейт).
+            ProxyDialTarget::Domain(name) => Err(io::Error::other(format!(
+                "wg leg '{proxy}': the wg tunnel leg is IP-only; the domain target {name:?} requires the wg-bound resolution (D-73)"
+            ))),
         }
     }
 }
@@ -1908,12 +1930,20 @@ mod tests {
 
         // Нога A: TCP-dial; счётчики независимы.
         let mut tcp_a = dialer
-            .dial_tcp("wg-a", IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443)
+            .dial_tcp(
+                "wg-a",
+                &ProxyDialTarget::Ip(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))),
+                443,
+            )
             .expect("dial A");
         tcp_a.write_payload(b"ping").expect("write A");
         // Нога B: UDP-dial; своё объявление allowed-ips.
         let mut udp_b = dialer
-            .dial_udp("wg-b", IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1)), 53)
+            .dial_udp(
+                "wg-b",
+                &ProxyDialTarget::Ip(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1))),
+                53,
+            )
             .expect("dial B");
         udp_b.send_payload(b"query").expect("send B");
 
@@ -1935,12 +1965,20 @@ mod tests {
         );
 
         // Неизвестное имя — честный отказ (не тихий).
-        match dialer.dial_tcp("wg-z", IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 80) {
+        match dialer.dial_tcp(
+            "wg-z",
+            &ProxyDialTarget::Ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))),
+            80,
+        ) {
             Err(err) => assert_eq!(err.kind(), io::ErrorKind::InvalidInput),
             Ok(_) => panic!("неизвестное имя прокси должно отклоняться"),
         }
         // IPv6-назначение — типизированный отказ границы среза.
-        match dialer.dial_tcp("wg-a", IpAddr::V6(Ipv6Addr::LOCALHOST), 80) {
+        match dialer.dial_tcp(
+            "wg-a",
+            &ProxyDialTarget::Ip(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            80,
+        ) {
             Err(err) => assert_eq!(err.kind(), io::ErrorKind::InvalidInput),
             Ok(_) => panic!("IPv6-назначение должно отклоняться (граница 12-17-i)"),
         }

@@ -270,7 +270,7 @@ mod tests {
     use super::*;
     use crate::dns_pipeline::parse_dns_hijack;
     use crate::dns_runtime::ResolverInjections;
-    use crate::tun_pipeline::RouteOutcome;
+    use crate::tun_pipeline::{ProxyDialTarget, RouteOutcome};
     use aeris_dns::{BootstrapResolver, DnsCache};
     use aeris_routing::{MemberHealthTable, Metadata, Network, RuleChain};
     use std::io;
@@ -310,7 +310,7 @@ mod tests {
         fn dial_tcp(
             &mut self,
             _proxy: &str,
-            _dst_ip: IpAddr,
+            _target: &ProxyDialTarget,
             _dst_port: u16,
         ) -> io::Result<Self::Tcp> {
             Ok(FakeProxyTcp)
@@ -318,7 +318,7 @@ mod tests {
         fn dial_udp(
             &mut self,
             _proxy: &str,
-            _dst_ip: IpAddr,
+            _target: &ProxyDialTarget,
             _dst_port: u16,
         ) -> io::Result<Self::Udp> {
             Ok(FakeProxyUdp)

@@ -40,7 +40,7 @@ use crate::tun_bridge::{
     BridgeTcpSession, BridgeUdpSession, DEFAULT_QUEUE_DEPTH, VlessTunDialer, spawn_tcp_bridge,
     spawn_udp_bridge,
 };
-use crate::tun_pipeline::{ProxyDialer, TcpProxySession, UdpProxySession};
+use crate::tun_pipeline::{ProxyDialTarget, ProxyDialer, TcpProxySession, UdpProxySession};
 use crate::wg_leg::{WgLeg, WgLegError, WgTcpLeg, WgUdpLeg};
 use aeris_connect::wireguard::{WgTransport, WireGuardSession};
 use aeris_connect::{SmuxDialer, SmuxOptions, TargetSpec};
@@ -518,13 +518,25 @@ impl ProxyDialer for CarrierDialer {
     fn dial_tcp(
         &mut self,
         proxy: &str,
-        dst_ip: IpAddr,
+        target: &ProxyDialTarget,
         dst_port: u16,
     ) -> io::Result<CarrierTcpSession> {
         if self.is_wg_name(proxy) {
+            // AUD-T2-01: WG-нога — IP-only (туннельная цель — адрес;
+            // 12-17-i): привязанная WG-нога резолвит домен ДО диала
+            // (D-73 срез 2в) — доменная цель сюда не должна
+            // достигать (честный отказ, тихой подмены НЕТ).
+            let ip = match target {
+                ProxyDialTarget::Ip(ip) => *ip,
+                ProxyDialTarget::Domain(name) => {
+                    return Err(io::Error::other(format!(
+                        "wg leg '{proxy}': the wg tunnel leg is IP-only; the domain target {name:?} requires the wg-bound resolution (D-73)"
+                    )));
+                }
+            };
             // WG — IPv4 only (срез 12-17-i): V6-dst — типизированный
             // отказ.
-            let IpAddr::V4(v4) = dst_ip else {
+            let IpAddr::V4(v4) = ip else {
                 return Err(WgLegError::UnsupportedFamily.into_io());
             };
             // 12-50C: каскадная WG-нога + активный `smux` (пул-
@@ -571,28 +583,37 @@ impl ProxyDialer for CarrierDialer {
             if self.vless.cascade_smux_applicable(proxy, &carrier, false) {
                 return Ok(CarrierTcpSession::Vless(
                     self.vless
-                        .dial_tcp_cascade_smux(proxy, &carrier, dst_ip, dst_port)?,
+                        .dial_tcp_cascade_smux(proxy, &carrier, target, dst_port)?,
                 ));
             }
             let stream = self.resolve_carrier_stream(proxy, &carrier)?;
             return Ok(CarrierTcpSession::Vless(
                 self.vless
-                    .dial_tcp_carried(proxy, dst_ip, dst_port, stream)?,
+                    .dial_tcp_carried(proxy, target, dst_port, stream)?,
             ));
         }
         Ok(CarrierTcpSession::Vless(
-            self.vless.dial_tcp(proxy, dst_ip, dst_port)?,
+            self.vless.dial_tcp(proxy, target, dst_port)?,
         ))
     }
 
     fn dial_udp(
         &mut self,
         proxy: &str,
-        dst_ip: IpAddr,
+        target: &ProxyDialTarget,
         dst_port: u16,
     ) -> io::Result<CarrierUdpSession> {
         if self.is_wg_name(proxy) {
-            let IpAddr::V4(v4) = dst_ip else {
+            // AUD-T2-01: WG-нога — IP-only (дисциплина `dial_tcp`).
+            let ip = match target {
+                ProxyDialTarget::Ip(ip) => *ip,
+                ProxyDialTarget::Domain(name) => {
+                    return Err(io::Error::other(format!(
+                        "wg leg '{proxy}': the wg tunnel leg is IP-only; the domain target {name:?} requires the wg-bound resolution (D-73)"
+                    )));
+                }
+            };
+            let IpAddr::V4(v4) = ip else {
                 return Err(WgLegError::UnsupportedFamily.into_io());
             };
             // 12-50C: каскадная WG-нога + активный `smux` БЕЗ
@@ -643,17 +664,17 @@ impl ProxyDialer for CarrierDialer {
             if self.vless.cascade_smux_applicable(proxy, &carrier, true) {
                 return Ok(CarrierUdpSession::Vless(
                     self.vless
-                        .dial_udp_cascade_smux(proxy, &carrier, dst_ip, dst_port)?,
+                        .dial_udp_cascade_smux(proxy, &carrier, target, dst_port)?,
                 ));
             }
             let stream = self.resolve_carrier_stream(proxy, &carrier)?;
             return Ok(CarrierUdpSession::Vless(
                 self.vless
-                    .dial_udp_carried(proxy, dst_ip, dst_port, stream)?,
+                    .dial_udp_carried(proxy, target, dst_port, stream)?,
             ));
         }
         Ok(CarrierUdpSession::Vless(
-            self.vless.dial_udp(proxy, dst_ip, dst_port)?,
+            self.vless.dial_udp(proxy, target, dst_port)?,
         ))
     }
 }
@@ -823,7 +844,7 @@ mod tests {
         // `match` вместо `expect_err`: сессия диала НЕ `Debug`.
         let err = match dialer.dial_tcp(
             "wg-cycle",
-            IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34)),
+            &ProxyDialTarget::Ip(IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34))),
             443,
         ) {
             Err(err) => err,
@@ -856,14 +877,18 @@ mod tests {
         let session = dialer
             .dial_tcp(
                 "wg-a",
-                IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34)),
+                &ProxyDialTarget::Ip(IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34))),
                 443,
             )
             .expect("диал WG-ноги");
         assert!(matches!(session, CarrierTcpSession::Wg(_)));
         // Второй диал — кэш (нога не переподключается).
         let session = dialer
-            .dial_udp("wg-a", IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)), 53)
+            .dial_udp(
+                "wg-a",
+                &ProxyDialTarget::Ip(IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1))),
+                53,
+            )
             .expect("диал UDP");
         assert!(matches!(session, CarrierUdpSession::Wg(_)));
     }
@@ -875,7 +900,11 @@ mod tests {
         let comp = compose_nodes(&doc).expect("композиция");
         let (mut dialer, _rt) = test_dialer(comp.wg_nodes().clone());
         // (Сессия без `Debug` — извлечение ошибки через match.)
-        let error = match dialer.dial_tcp("wg-a", IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 443) {
+        let error = match dialer.dial_tcp(
+            "wg-a",
+            &ProxyDialTarget::Ip(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
+            443,
+        ) {
             Ok(_) => panic!("V6-dst в WG-носитель должен быть отклонён"),
             Err(error) => error,
         };
@@ -946,11 +975,14 @@ mod tests {
         let doc = document(serde_json::json!([entry]));
         let comp = compose_nodes(&doc).expect("композиция");
         let (mut dialer, _rt) = test_dialer(comp.wg_nodes().clone());
-        let error =
-            match dialer.dial_tcp("wg-a", IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)), 53) {
-                Ok(_) => panic!("несущее-призрак должно быть отклонено"),
-                Err(error) => error,
-            };
+        let error = match dialer.dial_tcp(
+            "wg-a",
+            &ProxyDialTarget::Ip(IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1))),
+            53,
+        ) {
+            Ok(_) => panic!("несущее-призрак должно быть отклонено"),
+            Err(error) => error,
+        };
         assert!(
             error.to_string().contains("ghost"),
             "отказ атрибутирует несущее: {error}"
@@ -1014,8 +1046,11 @@ mod tests {
             HashMap::new(),
         );
         // TCP: отказ атрибутирует несущее.
-        let error = match dialer.dial_tcp("vx", IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)), 53)
-        {
+        let error = match dialer.dial_tcp(
+            "vx",
+            &ProxyDialTarget::Ip(IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1))),
+            53,
+        ) {
             Ok(_) => panic!("несущее-призрак должно быть отклонено (TCP)"),
             Err(error) => error,
         };
@@ -1024,8 +1059,11 @@ mod tests {
             "отказ атрибутирует несущее: {error}"
         );
         // UDP: то же (паритет: нижний net.Conn — из proxydialer).
-        let error = match dialer.dial_udp("vx", IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)), 53)
-        {
+        let error = match dialer.dial_udp(
+            "vx",
+            &ProxyDialTarget::Ip(IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1))),
+            53,
+        ) {
             Ok(_) => panic!("несущее-призрак должно быть отклонено (UDP)"),
             Err(error) => error,
         };
@@ -1051,8 +1089,11 @@ mod tests {
             comp.vless_carriers().clone(),
             HashMap::new(),
         );
-        let error = match dialer.dial_tcp("vx", IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)), 53)
-        {
+        let error = match dialer.dial_tcp(
+            "vx",
+            &ProxyDialTarget::Ip(IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1))),
+            53,
+        ) {
             Ok(_) => panic!("офлайн-несущее должно быть отклонено"),
             Err(error) => error,
         };
@@ -1126,7 +1167,11 @@ mod tests {
     fn unknown_name_refuses_fail_closed() {
         // Имя вне обоих носителей — vless-отказ (скрытых ветвей нет).
         let (mut dialer, _rt) = test_dialer(HashMap::new());
-        let error = match dialer.dial_tcp("nope", IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 80) {
+        let error = match dialer.dial_tcp(
+            "nope",
+            &ProxyDialTarget::Ip(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            80,
+        ) {
             Ok(_) => panic!("неизвестное имя должно быть отклонено"),
             Err(error) => error,
         };
@@ -1197,11 +1242,14 @@ mod tests {
         let doc = document(serde_json::json!([entry]));
         let comp = compose_nodes(&doc).expect("композиция");
         let (mut dialer, _rt) = test_dialer(comp.wg_nodes().clone());
-        let error =
-            match dialer.dial_tcp("wg-c", IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)), 443) {
-                Ok(_) => panic!("каскадная WG-нога со smux должна быть отклонена"),
-                Err(error) => error,
-            };
+        let error = match dialer.dial_tcp(
+            "wg-c",
+            &ProxyDialTarget::Ip(IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1))),
+            443,
+        ) {
+            Ok(_) => panic!("каскадная WG-нога со smux должна быть отклонена"),
+            Err(error) => error,
+        };
         assert!(
             error.to_string().contains("P7-A3"),
             "отказ атрибутирует границу: {error}"
@@ -1224,11 +1272,14 @@ mod tests {
         let doc = document(serde_json::json!([entry]));
         let comp = compose_nodes(&doc).expect("композиция");
         let (mut dialer, _rt) = test_dialer(comp.wg_nodes().clone());
-        let error =
-            match dialer.dial_udp("wg-o", IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)), 53) {
-                Ok(_) => panic!("офлайн-несущее должно быть отклонено"),
-                Err(error) => error,
-            };
+        let error = match dialer.dial_udp(
+            "wg-o",
+            &ProxyDialTarget::Ip(IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1))),
+            53,
+        ) {
+            Ok(_) => panic!("офлайн-несущее должно быть отклонено"),
+            Err(error) => error,
+        };
         assert!(
             error.to_string().contains("ghost"),
             "отказ атрибутирует несущее (отказ P7-A3 НЕ применён): {error}"
@@ -1259,7 +1310,7 @@ mod tests {
         let session = dialer
             .dial_tcp(
                 "wg-i",
-                IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34)),
+                &ProxyDialTarget::Ip(IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34))),
                 443,
             )
             .expect("диал WG-ноги");

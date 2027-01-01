@@ -71,8 +71,8 @@ use crate::direct_leg::{
     DirectDialer, SystemDirectDialer, SystemDirectTcpSession, SystemDirectUdpSession,
 };
 use crate::tun_pipeline::{
-    ProxyDialer, RouteOutcome, TcpProxySession, UdpProxySession, is_reserved_spelling,
-    resolve_route_target, route_target,
+    ProxyDialTarget, ProxyDialer, RouteOutcome, TcpProxySession, UdpProxySession,
+    is_reserved_spelling, resolve_route_target, route_target,
 };
 
 /// The response-read budget of ONE routed DNS query over a session
@@ -322,7 +322,10 @@ where
                     .carrier
                     .lock()
                     .map_err(|_| io::Error::other("the router dialer lock is poisoned"))?;
-                let session = carrier.dial_tcp(name, dst_ip, dst_port)?;
+                // AUD-T2-01: роутер диалит DNS-эндпоинты по АДРЕСУ
+                // (литерал датаграммы/резолва — доменная форма здесь
+                // не достигается: путь без metadata соединения).
+                let session = carrier.dial_tcp(name, &ProxyDialTarget::Ip(dst_ip), dst_port)?;
                 Ok(Box::new(StreamAdapter::new(session, deadline)))
             }
             None => {
@@ -348,7 +351,8 @@ where
                     .carrier
                     .lock()
                     .map_err(|_| io::Error::other("the router dialer lock is poisoned"))?;
-                let session = carrier.dial_udp(name, dst_ip, dst_port)?;
+                // AUD-T2-01: дисциплина `dial_stream` (IP-литерал).
+                let session = carrier.dial_udp(name, &ProxyDialTarget::Ip(dst_ip), dst_port)?;
                 Ok(Box::new(DatagramWrapper(session)))
             }
             None => {

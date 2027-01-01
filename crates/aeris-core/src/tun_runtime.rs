@@ -1061,7 +1061,7 @@ mod tests {
         fn dial_tcp(
             &mut self,
             _proxy: &str,
-            _dst_ip: std::net::IpAddr,
+            _target: &crate::tun_pipeline::ProxyDialTarget,
             _dst_port: u16,
         ) -> io::Result<Self::Tcp> {
             if self.fail_dials {
@@ -1075,7 +1075,7 @@ mod tests {
         fn dial_udp(
             &mut self,
             _proxy: &str,
-            _dst_ip: std::net::IpAddr,
+            _target: &crate::tun_pipeline::ProxyDialTarget,
             _dst_port: u16,
         ) -> io::Result<Self::Udp> {
             if self.fail_dials {

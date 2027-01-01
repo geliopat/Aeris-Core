@@ -72,7 +72,7 @@ use crate::tun_bridge::{
     BridgeTcpSession, BridgeUdpReader, BridgeUdpSession, BridgeUdpWriter, DEFAULT_QUEUE_DEPTH,
     spawn_tcp_bridge, spawn_udp_bridge,
 };
-use crate::tun_pipeline::ProxyDialer;
+use crate::tun_pipeline::{ProxyDialTarget, ProxyDialer};
 use aeris_connect::{
     NodeResolver, Socks5NodeSpec, Socks5UdpRecvHalf, Socks5UdpSendHalf, TargetSpec, connect_socks5,
     connect_socks5_udp, socks5_client_tls,
@@ -81,7 +81,6 @@ use rustls::ClientConfig;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
-use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::runtime::Handle;
@@ -219,14 +218,16 @@ impl Socks5TunDialer {
         }
     }
 
-    /// Шаблон с подменённым `target` (диал-форма — IP потока;
-    /// прецедент `TuicTunDialer::spec_for`). Вызывается ТОЛЬКО
-    /// после `has_node` ветки диспетча (иначе — неизвестное имя:
-    /// честный отказ, скрытых переходов между носителями нет).
+    /// Шаблон с подменённым `target` (диал-форма — цель потока
+    /// [`ProxyDialTarget`]: IP-литерал ИЛИ домен подтверждённого
+    /// фейкового IP — AUD-T2-01; прецедент `TuicTunDialer::spec_for`).
+    /// Вызывается ТОЛЬКО после `has_node` ветки диспетча (иначе —
+    /// неизвестное имя: честный отказ, скрытых переходов между
+    /// носителями нет).
     fn spec_for(
         map: &HashMap<String, Socks5NodeSpec>,
         proxy: &str,
-        dst_ip: IpAddr,
+        target: &ProxyDialTarget,
         dst_port: u16,
     ) -> io::Result<Socks5NodeSpec> {
         let mut spec = map
@@ -234,7 +235,7 @@ impl Socks5TunDialer {
             .cloned()
             .ok_or_else(|| io::Error::other(format!("unknown proxy: {proxy}")))?;
         spec.target = TargetSpec {
-            host: dst_ip.to_string(),
+            host: target.target_host(),
             port: dst_port,
         };
         Ok(spec)
@@ -248,11 +249,11 @@ impl ProxyDialer for Socks5TunDialer {
     fn dial_tcp(
         &mut self,
         proxy: &str,
-        dst_ip: IpAddr,
+        target: &ProxyDialTarget,
         dst_port: u16,
     ) -> io::Result<BridgeTcpSession> {
         // C.7d4b decision 7: block_on из не-воркер-потока пампа.
-        let spec = Self::spec_for(&self.nodes, proxy, dst_ip, dst_port)?;
+        let spec = Self::spec_for(&self.nodes, proxy, target, dst_port)?;
         let tls = self.node_tls(proxy, &spec)?;
         // НОВОЕ соединение на КАЖДЫЙ диал (паритет mihomo —
         // пула НЕТ; модуль-док).
@@ -273,10 +274,10 @@ impl ProxyDialer for Socks5TunDialer {
     fn dial_udp(
         &mut self,
         proxy: &str,
-        dst_ip: IpAddr,
+        target: &ProxyDialTarget,
         dst_port: u16,
     ) -> io::Result<BridgeUdpSession> {
-        let spec = Self::spec_for(&self.nodes, proxy, dst_ip, dst_port)?;
+        let spec = Self::spec_for(&self.nodes, proxy, target, dst_port)?;
         let tls = self.node_tls(proxy, &spec)?;
         // НОВАЯ ASSOCIATE на КАЖДУЮ сессию (паритет: у mihomo-
         // адаптера ASSOCIATE привязана к control-соединению;
@@ -298,6 +299,7 @@ impl ProxyDialer for Socks5TunDialer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::IpAddr;
 
     /// SOCKS5-шаблон-фикстура (минимальная валидная форма парсера —
     /// прецедент фикстур `node_composition` / `tuic_dialer`; гейты
@@ -333,16 +335,26 @@ mod tests {
     #[test]
     fn unknown_name_fails_closed() {
         let nodes = registry();
-        let err = Socks5TunDialer::spec_for(&nodes, "no-such", IpAddr::from([127, 0, 0, 1]), 80)
-            .expect_err("вне реестра — отказ");
+        let err = Socks5TunDialer::spec_for(
+            &nodes,
+            "no-such",
+            &ProxyDialTarget::Ip(IpAddr::from([127, 0, 0, 1])),
+            80,
+        )
+        .expect_err("вне реестра — отказ");
         assert!(err.to_string().contains("unknown"), "честный отказ: {err}");
     }
 
     #[test]
     fn dial_form_replaces_target() {
         let nodes = registry();
-        let spec = Socks5TunDialer::spec_for(&nodes, "s5", IpAddr::from([10, 0, 0, 2]), 443)
-            .expect("spec");
+        let spec = Socks5TunDialer::spec_for(
+            &nodes,
+            "s5",
+            &ProxyDialTarget::Ip(IpAddr::from([10, 0, 0, 2])),
+            443,
+        )
+        .expect("spec");
         // Диал-форма: target — IP потока (прецедент `spec_for`).
         assert_eq!(spec.target.host, "10.0.0.2");
         assert_eq!(spec.target.port, 443);
@@ -374,7 +386,11 @@ mod tests {
         nodes.insert("s5-tls".to_owned(), socks5_spec("s5-tls", true, false));
         let mut dialer = Socks5TunDialer::new(runtime.handle().clone(), nodes, None, None);
         let err = dialer
-            .dial_tcp("s5-tls", IpAddr::from([127, 0, 0, 1]), 80)
+            .dial_tcp(
+                "s5-tls",
+                &ProxyDialTarget::Ip(IpAddr::from([127, 0, 0, 1])),
+                80,
+            )
             .expect_err("TLS-конфиг обязателен");
         assert!(
             err.to_string().contains("TLS config"),

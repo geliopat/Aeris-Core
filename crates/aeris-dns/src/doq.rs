@@ -69,7 +69,10 @@ impl DoqTransport {
             quinn::crypto::rustls::QuicClientConfig::try_from(tls)
                 .map_err(|e| DnsTransportError::Tls(e.to_string()))?,
         ));
-        let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse().unwrap())
+        // AUD-T2-17 fix: family-aware quinn bind (a V4 wildcard cannot
+        // reach a V6 DoQ address; precedent doh_h3.rs / `udp_bind_for`).
+        let bind = crate::transports::udp_bind_for(&self.addr);
+        let mut endpoint = quinn::Endpoint::client(bind)
             .map_err(|e| DnsTransportError::Io(format!("doq endpoint: {e}")))?;
         endpoint.set_default_client_config(client_config);
 

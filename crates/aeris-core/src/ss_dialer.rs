@@ -44,7 +44,7 @@ use crate::tun_bridge::{
     BridgeTcpReader, BridgeTcpSession, BridgeTcpWriter, BridgeUdpReader, BridgeUdpSession,
     BridgeUdpWriter, DEFAULT_QUEUE_DEPTH, spawn_tcp_bridge, spawn_udp_bridge,
 };
-use crate::tun_pipeline::ProxyDialer;
+use crate::tun_pipeline::{ProxyDialTarget, ProxyDialer};
 use aeris_connect::{
     NodeResolver, Shadowsocks2022NodeSpec, Shadowsocks2022UdpConnection, ShadowsocksNodeSpec,
     ShadowsocksTcpSession, TargetSpec, connect_shadowsocks, connect_shadowsocks_udp,
@@ -56,7 +56,6 @@ use rustls::ClientConfig;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
-use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -292,14 +291,16 @@ impl SsTunDialer {
         self.classic.contains_key(proxy) || self.v2022.contains_key(proxy)
     }
 
-    /// Шаблон с подменённым `target` (диал-форма — IP потока;
-    /// прецедент `VlessTunDialer::spec_for`). Вызывается ТОЛЬКО
-    /// после `contains_key` ветки (иначе — неизвестное имя: честный
-    /// отказ, скрытых переходов между реестрами нет).
+    /// Шаблон с подменённым `target` (диал-форма — цель потока
+    /// [`ProxyDialTarget`]: IP-литерал ИЛИ домен подтверждённого
+    /// фейкового IP — AUD-T2-01; прецедент `VlessTunDialer::spec_for`).
+    /// Вызывается ТОЛЬКО после `contains_key` ветки (иначе —
+    /// неизвестное имя: честный отказ, скрытых переходов между
+    /// реестрами нет).
     fn spec_for<T>(
         map: &HashMap<String, T>,
         proxy: &str,
-        dst_ip: IpAddr,
+        target: &ProxyDialTarget,
         dst_port: u16,
     ) -> io::Result<T>
     where
@@ -310,7 +311,7 @@ impl SsTunDialer {
             .cloned()
             .ok_or_else(|| io::Error::other(format!("unknown proxy: {proxy}")))?;
         spec.set_target(TargetSpec {
-            host: dst_ip.to_string(),
+            host: target.target_host(),
             port: dst_port,
         });
         Ok(spec)
@@ -366,7 +367,7 @@ impl ProxyDialer for SsTunDialer {
     fn dial_tcp(
         &mut self,
         proxy: &str,
-        dst_ip: IpAddr,
+        target: &ProxyDialTarget,
         dst_port: u16,
     ) -> io::Result<BridgeTcpSession> {
         // C.7d4b decision 7: block_on из не-воркер-потока пампа.
@@ -376,7 +377,7 @@ impl ProxyDialer for SsTunDialer {
         // между ветками при промахе НЕ выполняется (скрытых
         // fallback'ов нет — имя вне обоих реестров: «unknown proxy»).
         if self.classic.contains_key(proxy) {
-            let spec = Self::spec_for(&self.classic, proxy, dst_ip, dst_port)?;
+            let spec = Self::spec_for(&self.classic, proxy, target, dst_port)?;
             let session = self
                 .handle
                 .block_on(connect_shadowsocks(&spec, &self.transport, seam))
@@ -384,7 +385,7 @@ impl ProxyDialer for SsTunDialer {
             return self.bridge_classic(session);
         }
         if self.v2022.contains_key(proxy) {
-            let spec = Self::spec_for(&self.v2022, proxy, dst_ip, dst_port)?;
+            let spec = Self::spec_for(&self.v2022, proxy, target, dst_port)?;
             // Таблица решений спеки (модуль-док ss2022):
             // `reality-opts` → REALITY; иначе `tls: true` → rustls
             // TLS; иначе — сырой SIP022.
@@ -426,13 +427,13 @@ impl ProxyDialer for SsTunDialer {
     fn dial_udp(
         &mut self,
         proxy: &str,
-        dst_ip: IpAddr,
+        target: &ProxyDialTarget,
         dst_port: u16,
     ) -> io::Result<BridgeUdpSession> {
         let seam = self.node_resolver.as_ref();
         // Дискретность веток — дисциплина `dial_tcp` (те же гейты).
         if self.classic.contains_key(proxy) {
-            let spec = Self::spec_for(&self.classic, proxy, dst_ip, dst_port)?;
+            let spec = Self::spec_for(&self.classic, proxy, target, dst_port)?;
             // Гейт `spec.udp` — внутри connect (честный отказ).
             let conn = self
                 .handle
@@ -445,7 +446,7 @@ impl ProxyDialer for SsTunDialer {
             return Ok(bridge);
         }
         if self.v2022.contains_key(proxy) {
-            let spec = Self::spec_for(&self.v2022, proxy, dst_ip, dst_port)?;
+            let spec = Self::spec_for(&self.v2022, proxy, target, dst_port)?;
             let conn: Shadowsocks2022UdpConnection = self
                 .handle
                 .block_on(connect_shadowsocks2022_udp(&spec, &self.transport, seam))

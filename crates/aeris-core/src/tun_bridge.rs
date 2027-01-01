@@ -74,12 +74,11 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
-use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use crate::node_pools::NodePoolRegistry;
-use crate::tun_pipeline::{ProxyDialer, TcpProxySession, UdpProxySession};
+use crate::tun_pipeline::{ProxyDialTarget, ProxyDialer, TcpProxySession, UdpProxySession};
 use aeris_connect::{
     NodeSpec, SmuxDialer, SmuxTcpReadHalf, SmuxTcpWriteHalf, SmuxUdpReadHalf, SmuxUdpWriteHalf,
     TargetSpec, XhttpPool, connect_node, connect_node_carried, connect_node_udp,
@@ -782,17 +781,23 @@ impl VlessTunDialer {
     }
 
     /// The node template with the flow-target override: the template's
-    /// target is replaced by the flow's destination (the dialer forms
-    /// the target from the IP — `IpAddr::to_string` round-trips
-    /// through `target_address`; an unknown proxy name fails closed).
-    fn spec_for(&self, proxy: &str, dst_ip: IpAddr, dst_port: u16) -> io::Result<NodeSpec> {
+    /// target is replaced by the flow's destination ([`ProxyDialTarget`]
+    /// — AUD-T2-01: IP-литерал ИЛИ домен подтверждённого фейкового IP;
+    /// `TargetSpec.host` принимает обе формы — док типа
+    /// aeris-connect; неизвестное имя прокси — честный отказ).
+    fn spec_for(
+        &self,
+        proxy: &str,
+        target: &ProxyDialTarget,
+        dst_port: u16,
+    ) -> io::Result<NodeSpec> {
         let mut spec = self
             .nodes
             .get(proxy)
             .cloned()
             .ok_or_else(|| io::Error::other(format!("unknown proxy: {proxy}")))?;
         spec.target = TargetSpec {
-            host: dst_ip.to_string(),
+            host: target.target_host(),
             port: dst_port,
         };
         Ok(spec)
@@ -1036,10 +1041,10 @@ impl VlessTunDialer {
         &self,
         proxy: &str,
         carrier: &str,
-        dst_ip: IpAddr,
+        target: &ProxyDialTarget,
         dst_port: u16,
     ) -> io::Result<BridgeUdpSession> {
-        let spec = self.spec_for(proxy, dst_ip, dst_port)?;
+        let spec = self.spec_for(proxy, target, dst_port)?;
         let dialer = self.cascade_smux_dialer(proxy, carrier, &spec)?;
         let stream = self
             .handle
@@ -1068,10 +1073,10 @@ impl VlessTunDialer {
         &self,
         proxy: &str,
         carrier: &str,
-        dst_ip: IpAddr,
+        target: &ProxyDialTarget,
         dst_port: u16,
     ) -> io::Result<BridgeTcpSession> {
-        let spec = self.spec_for(proxy, dst_ip, dst_port)?;
+        let spec = self.spec_for(proxy, target, dst_port)?;
         let dialer = self.cascade_smux_dialer(proxy, carrier, &spec)?;
         let stream = self
             .handle
@@ -1278,11 +1283,11 @@ impl VlessTunDialer {
     pub fn dial_tcp_carried(
         &self,
         proxy: &str,
-        dst_ip: IpAddr,
+        target: &ProxyDialTarget,
         dst_port: u16,
         carrier: impl aeris_connect::CarriedStream,
     ) -> io::Result<BridgeTcpSession> {
-        let spec = self.spec_for(proxy, dst_ip, dst_port)?;
+        let spec = self.spec_for(proxy, target, dst_port)?;
         // C8-граница (срез 12-50B): внешний `smux` консумируется
         // каскадным пулом ([`Self::dial_tcp_cascade_smux`] —
         // маршрутизация `CarrierDialer`); отказ здесь — ЗАЩИТА В
@@ -1320,11 +1325,11 @@ impl VlessTunDialer {
     pub fn dial_udp_carried(
         &self,
         proxy: &str,
-        dst_ip: IpAddr,
+        target: &ProxyDialTarget,
         dst_port: u16,
         carrier: impl aeris_connect::CarriedStream,
     ) -> io::Result<BridgeUdpSession> {
-        let spec = self.spec_for(proxy, dst_ip, dst_port)?;
+        let spec = self.spec_for(proxy, target, dst_port)?;
         // C8-граница (срез 12-50B): внешний `smux` консумируется
         // каскадным пулом ([`Self::dial_udp_cascade_smux`] —
         // маршрутизация `CarrierDialer`); ИСКЛЮЧЕНИЕ `only-tcp` —
@@ -1376,10 +1381,10 @@ impl ProxyDialer for VlessTunDialer {
     fn dial_tcp(
         &mut self,
         proxy: &str,
-        dst_ip: IpAddr,
+        target: &ProxyDialTarget,
         dst_port: u16,
     ) -> io::Result<BridgeTcpSession> {
-        let spec = self.spec_for(proxy, dst_ip, dst_port)?;
+        let spec = self.spec_for(proxy, target, dst_port)?;
         // C8: нодный smux — прям TCP-путь через пул (REAL-цель едет
         // внутри StreamRequest; паритет `SingMux::DialContext`).
         if smux_active(&spec) {
@@ -1425,10 +1430,10 @@ impl ProxyDialer for VlessTunDialer {
     fn dial_udp(
         &mut self,
         proxy: &str,
-        dst_ip: IpAddr,
+        target: &ProxyDialTarget,
         dst_port: u16,
     ) -> io::Result<BridgeUdpSession> {
-        let spec = self.spec_for(proxy, dst_ip, dst_port)?;
+        let spec = self.spec_for(proxy, target, dst_port)?;
         // C8: нодный smux — UDP через пул, КРОМЕ `only-tcp` (паритет
         // `singmux.go:49-52`: ListenPacketContext с onlyTcp уходит в
         // адаптер ноды — фолбэк ниже).
@@ -1492,6 +1497,7 @@ mod tests {
     use aeris_vless::{
         Addons, Address, Command, ResponseHeader, decode_request_header, encode_response_header,
     };
+    use std::net::IpAddr;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
     use tokio::sync::oneshot;
 
@@ -2148,8 +2154,16 @@ mod tests {
     fn dialer_unknown_proxy_fails_closed() {
         let (mut dialer, _rt) = dialer_with(HashMap::new(), DEFAULT_QUEUE_DEPTH);
         let dst = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 2));
-        assert!(dialer.dial_tcp("nope", dst, 443).is_err());
-        assert!(dialer.dial_udp("nope", dst, 443).is_err());
+        assert!(
+            dialer
+                .dial_tcp("nope", &ProxyDialTarget::Ip(dst), 443)
+                .is_err()
+        );
+        assert!(
+            dialer
+                .dial_udp("nope", &ProxyDialTarget::Ip(dst), 443)
+                .is_err()
+        );
     }
 
     #[test]
@@ -2161,8 +2175,16 @@ mod tests {
         nodes.insert("p".to_owned(), test_spec("127.0.0.1", 1));
         let (mut dialer, _rt) = dialer_with(nodes, DEFAULT_QUEUE_DEPTH);
         let dst = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 2));
-        assert!(dialer.dial_tcp("p", dst, 443).is_err());
-        assert!(dialer.dial_udp("p", dst, 443).is_err());
+        assert!(
+            dialer
+                .dial_tcp("p", &ProxyDialTarget::Ip(dst), 443)
+                .is_err()
+        );
+        assert!(
+            dialer
+                .dial_udp("p", &ProxyDialTarget::Ip(dst), 443)
+                .is_err()
+        );
     }
 
     #[test]
@@ -2174,7 +2196,7 @@ mod tests {
         let spec = dialer
             .spec_for(
                 "p",
-                IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 2)),
+                &ProxyDialTarget::Ip(IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 2))),
                 443,
             )
             .expect("spec");
@@ -2184,7 +2206,9 @@ mod tests {
         let spec = dialer
             .spec_for(
                 "p",
-                IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)),
+                &ProxyDialTarget::Ip(IpAddr::V6(std::net::Ipv6Addr::new(
+                    0x2001, 0x0db8, 0, 0, 0, 0, 0, 1,
+                ))),
                 80,
             )
             .expect("spec");
@@ -2225,7 +2249,11 @@ mod tests {
         let (mut dialer, _rt) = dialer_with(nodes, DEFAULT_QUEUE_DEPTH);
         let dst = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 2));
         // Отказной диал падает fail-closed (прямой путь — без пула).
-        assert!(dialer.dial_udp("p", dst, 443).is_err());
+        assert!(
+            dialer
+                .dial_udp("p", &ProxyDialTarget::Ip(dst), 443)
+                .is_err()
+        );
         assert!(dialer.smux_pools.lock().expect("registry").is_empty());
     }
 
@@ -2237,7 +2265,11 @@ mod tests {
         let dst = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 2));
         // Отказной underlying-диал пропагирует через пул — но сам
         // пул построен (реестр — одна запись на имя ноды).
-        assert!(dialer.dial_udp("p", dst, 443).is_err());
+        assert!(
+            dialer
+                .dial_udp("p", &ProxyDialTarget::Ip(dst), 443)
+                .is_err()
+        );
         assert_eq!(dialer.smux_pools.lock().expect("registry").len(), 1);
     }
 
@@ -2249,7 +2281,11 @@ mod tests {
         let dst = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 2));
         // only-tcp: UDP мимо мультиплексора (паритет
         // `singmux.go:49-52`) — пул НЕ строится.
-        assert!(dialer.dial_udp("p", dst, 443).is_err());
+        assert!(
+            dialer
+                .dial_udp("p", &ProxyDialTarget::Ip(dst), 443)
+                .is_err()
+        );
         assert!(dialer.smux_pools.lock().expect("registry").is_empty());
     }
 
@@ -2259,7 +2295,11 @@ mod tests {
         nodes.insert("p".to_owned(), test_spec_with_smux("127.0.0.1", 1, false));
         let (dialer, _rt) = dialer_with(nodes, DEFAULT_QUEUE_DEPTH);
         let spec = dialer
-            .spec_for("p", IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 443)
+            .spec_for(
+                "p",
+                &ProxyDialTarget::Ip(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+                443,
+            )
             .expect("spec");
         // Дисциплина гонки: вторая сборка возвращает ПЕРВУЮ
         // (`or_insert` сохраняет первый; реестр — на имя ноды).
@@ -2284,9 +2324,17 @@ mod tests {
         // Generic-карриед-метод с активным `smux` — отказ (защита
         // в глубину: путовый путь — точка входа).
         let carrier = duplex(64 * 1024).0;
-        assert!(dialer.dial_tcp_carried("p", dst, 443, carrier).is_err());
+        assert!(
+            dialer
+                .dial_tcp_carried("p", &ProxyDialTarget::Ip(dst), 443, carrier)
+                .is_err()
+        );
         let carrier = duplex(64 * 1024).0;
-        assert!(dialer.dial_udp_carried("p", dst, 443, carrier).is_err());
+        assert!(
+            dialer
+                .dial_udp_carried("p", &ProxyDialTarget::Ip(dst), 443, carrier)
+                .is_err()
+        );
     }
 
     // ===== каскадный smux (срез 12-50B P6) =====
@@ -2302,7 +2350,11 @@ mod tests {
         nodes.insert("c".to_owned(), test_spec("127.0.0.1", 1));
         let (dialer, _rt) = dialer_with(nodes, DEFAULT_QUEUE_DEPTH);
         let dst = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 2));
-        assert!(dialer.dial_tcp_cascade_smux("p", "c", dst, 443).is_err());
+        assert!(
+            dialer
+                .dial_tcp_cascade_smux("p", "c", &ProxyDialTarget::Ip(dst), 443)
+                .is_err()
+        );
         let registry = dialer.smux_pools.lock().expect("registry");
         assert_eq!(registry.len(), 1);
         assert!(registry.contains_key("cascade:p"));
@@ -2318,7 +2370,11 @@ mod tests {
         nodes.insert("c".to_owned(), test_spec("127.0.0.1", 1));
         let (dialer, _rt) = dialer_with(nodes, DEFAULT_QUEUE_DEPTH);
         let dst = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 2));
-        assert!(dialer.dial_udp_cascade_smux("p", "c", dst, 443).is_err());
+        assert!(
+            dialer
+                .dial_udp_cascade_smux("p", "c", &ProxyDialTarget::Ip(dst), 443)
+                .is_err()
+        );
         assert!(
             dialer
                 .smux_pools
@@ -2337,7 +2393,11 @@ mod tests {
         nodes.insert("c".to_owned(), test_spec("127.0.0.1", 1));
         let (dialer, _rt) = dialer_with(nodes, DEFAULT_QUEUE_DEPTH);
         let spec = dialer
-            .spec_for("p", IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 443)
+            .spec_for(
+                "p",
+                &ProxyDialTarget::Ip(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+                443,
+            )
             .expect("spec");
         let first = dialer
             .cascade_smux_dialer("p", "c", &spec)
@@ -2359,7 +2419,7 @@ mod tests {
         let (dialer, _rt) = dialer_with(nodes, DEFAULT_QUEUE_DEPTH);
         let dst = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 2));
         let err = dialer
-            .dial_tcp_cascade_smux("p", "c", dst, 443)
+            .dial_tcp_cascade_smux("p", "c", &ProxyDialTarget::Ip(dst), 443)
             .expect_err("вложенность отклоняется");
         assert!(
             err.to_string().contains("nested smux"),

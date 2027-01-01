@@ -52,8 +52,12 @@
 //! фабрики: клон fake-IP движка (таблица соответствий — ЕДИНАЯ,
 //! докс слота 12-14-ii «Why shared») + клон кэша ответов (событие
 //! НЕ очищает кэш — ре-резолвинг остаётся TTL-дисциплиной самого
-//! резолвера). Счётчики реле НЕПРЕРЫВНЫ (`DnsRelay::replace_
-//! resolver`) — честная атрибуция драйвера не обнуляется событием.
+//! резолвера) + ЖИВОЙ роутер-шов (AUD-T2-02: тот же `Arc`-экземпляр,
+//! что взведён на шаге (5) сессии и привязан к хот-своп-хуку — без
+//! переноса `#группа`/RULES-эндпоинты после события падали бы
+//! fail-closed «requires the router seam»). Счётчики реле
+//! НЕПРЕРЫВНЫ (`DnsRelay::replace_resolver`) — честная атрибуция
+//! драйвера не обнуляется событием.
 //!
 //! # Boundaries (задокументированы, НЕ выдуманы)
 //!
@@ -70,9 +74,11 @@
 //!   сторона передаёт `None` — инертная фаза грида).
 
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use aeris_config::ConfigDocument;
+use aeris_dns::EndpointRouter;
 use aeris_tun::KillSwitchMode;
 
 #[cfg(windows)]
@@ -285,11 +291,20 @@ impl<'a> RecoveryRuntime<'a> {
 /// Чистая (тестируема без OS): инъекции собирает
 /// [`compose_resolver_injections`] (прод-бундл), кэш-инъекция
 /// ЗАМЕНЯЕТСЯ снимком до пересборки.
+///
+/// `router` — ЖИВОЙ роутер-шов сессии (AUD-T2-02): прод-проводка
+/// передаёт ТОТ ЖЕ `Arc`-экземпляр
+/// [`crate::dns_endpoint_router::DnsEndpointRouter`], что
+/// взведён на шаге (5) и привязан к хот-своп-хуку пайплайна —
+/// `#группа`/RULES-эндпоинты переживают событие. `None` — шов
+/// отсутствует (пересобранная пара честна: routed-эндпоинты
+/// fail-closed, как и без роутера).
 pub fn rebind_resolver(
     document: &ConfigDocument,
     hosts_env: Option<&str>,
     slot: &DnsRelaySlot,
     lan_addresses: &[IpAddr],
+    router: Option<Arc<dyn EndpointRouter>>,
 ) -> Result<(), String> {
     // The retention snapshot (живые поверхности — до пересборки).
     let (engine, cache) = slot.retention_snapshot();
@@ -303,6 +318,9 @@ pub fn rebind_resolver(
     // инъекция ЗАМЕНЯЕТСЯ снимком (пин 11-5: событие НЕ очищает
     // кэш; ре-резолвинг — TTL-дисциплина резолвера).
     injections.cache = cache;
+    // AUD-T2-02: роутер-шов — ЖИВОЙ экземпляр сессии (тот же Arc:
+    // поверхность/взведение переживают пересборку).
+    injections.endpoint_router = router;
     let mut adapter =
         build_relay_resolver(&mapping.raw, injections).map_err(|error| error.to_string())?;
     // The engine transplant (таблица ЕДИНАЯ — докс слота 12-14-ii
@@ -345,6 +363,12 @@ pub struct LiveRecoveryRunner<'a> {
     /// The hosts env decision (ЗАХВАЧЕН на старте сессии — env не
     /// меняется внутри сессии; тот же вход, что первичная сборка).
     hosts_env: Option<String>,
+    /// ЖИВОЙ роутер-шов DNS-эндпоинтов сессии (AUD-T2-02): ТОТ ЖЕ
+    /// `Arc`-экземпляр, что взведён на шаге (5) и привязан к
+    /// хот-своп-хуку — ребинд переносит его в пересобранную пару
+    /// (иначе `#группа`/RULES-эндпоинты после события падали бы
+    /// fail-closed).
+    endpoint_router: Option<Arc<dyn EndpointRouter>>,
     /// Свежий if_index пробы (шаг ре-пробы → шаг применения).
     fresh_if_index: Option<u32>,
     /// Свежие LAN-адреса пробы (шаг ре-пробы → шаг ребинда).
@@ -354,7 +378,9 @@ pub struct LiveRecoveryRunner<'a> {
 #[cfg(windows)]
 impl<'a> LiveRecoveryRunner<'a> {
     /// The runner over the session context (входы — данные сессии;
-    /// свежие пробы — состояние шагов, старт `None`).
+    /// свежие пробы — состояние шагов, старт `None`). `router` —
+    /// ЖИВОЙ роутер-шов DNS-эндпоинтов сессии (AUD-T2-02; `None` —
+    /// шов отсутствует).
     #[must_use]
     pub fn new(
         document: &'a ConfigDocument,
@@ -362,6 +388,7 @@ impl<'a> LiveRecoveryRunner<'a> {
         slot: DnsRelaySlot,
         iface_plan: InterfaceConfigPlan,
         hosts_env: Option<String>,
+        router: Option<Arc<dyn EndpointRouter>>,
     ) -> Self {
         Self {
             document,
@@ -369,6 +396,7 @@ impl<'a> LiveRecoveryRunner<'a> {
             slot,
             iface_plan,
             hosts_env,
+            endpoint_router: router,
             fresh_if_index: None,
             fresh_lan: None,
         }
@@ -396,7 +424,15 @@ impl<'a> RecoveryStepRunner for LiveRecoveryRunner<'a> {
                 let lan = self.fresh_lan.as_ref().ok_or(
                     "the rebind requires the fresh lan probe input (the plan order guarantees it)",
                 )?;
-                rebind_resolver(self.document, self.hosts_env.as_deref(), &self.slot, lan)
+                rebind_resolver(
+                    self.document,
+                    self.hosts_env.as_deref(),
+                    &self.slot,
+                    lan,
+                    // AUD-T2-02: ЖИВОЙ роутер-шов сессии (тот же
+                    // Arc — поверхность/взведение переживают ребинд).
+                    self.endpoint_router.clone(),
+                )
             }
             RecoveryStep::ReapplyInterfacePlan => {
                 // Расхождение индекса — аномалия сессии: адаптер
@@ -477,7 +513,10 @@ mod tests {
     use super::*;
     use crate::dns_relay::RelayResolver;
     use crate::dns_runtime::ResolverInjections;
-    use aeris_dns::{BootstrapResolver, DnsCache, Qtype, RecordData};
+    use aeris_dns::{
+        BootstrapResolver, DnsCache, DnsTransport, EndpointRouter, Qtype, RecordData,
+        ResolverEndpoint,
+    };
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
     use std::net::Ipv4Addr;
@@ -766,6 +805,7 @@ mod tests {
             None,
             &slot,
             &[IpAddr::V4(Ipv4Addr::new(10, 20, 30, 40))],
+            None,
         )
         .expect("rebind");
         // RETENTION: таблица соответствий ПЕРЕЖИЛА пересборку
@@ -782,11 +822,48 @@ mod tests {
         let mapping = map_from_document(&document, &[]).expect("maps");
         let adapter = build_relay_resolver(&mapping.raw, injections()).expect("builds");
         let slot = DnsRelaySlot::new(adapter);
-        rebind_resolver(&document, None, &slot, &[]).expect("rebind");
+        rebind_resolver(&document, None, &slot, &[], None).expect("rebind");
         assert_eq!(
             slot.fake_reverse(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2))),
             None
         );
+    }
+
+    /// AUD-T2-02 фейк-шов: транспорт честно не строится (наблюдаема
+    /// ТОЛЬКО сама факт-переносимость шва — транспорт_for в тесте
+    /// не вызывается).
+    struct FakeRouter;
+
+    impl EndpointRouter for FakeRouter {
+        fn transport_for(
+            &self,
+            ep: &ResolverEndpoint,
+            _target: &str,
+        ) -> Result<Arc<dyn DnsTransport>, String> {
+            Err(format!("unit-test seam: {:?}", ep.host))
+        }
+    }
+
+    #[test]
+    fn rebind_carries_the_endpoint_router() {
+        // AUD-T2-02: первичная сборка БЕЗ шва → ребинд с ЖИВЫМ
+        // роутером → шов ПЕРЕЖИЛ пересборку (иначе #группа/RULES-
+        // эндпоинты после события падали бы fail-closed); честный
+        // ребинд без роутера → шва нет.
+        let document =
+            ConfigDocument::parse("dns:\n  enable: true\n".to_owned()).expect("the fixture parses");
+        let mapping = map_from_document(&document, &[]).expect("maps");
+        let adapter = build_relay_resolver(&mapping.raw, injections()).expect("builds");
+        let slot = DnsRelaySlot::new(adapter);
+        assert!(!slot.has_endpoint_router());
+        let router: Arc<dyn EndpointRouter> = Arc::new(FakeRouter);
+        rebind_resolver(&document, None, &slot, &[], Some(Arc::clone(&router))).expect("rebind");
+        assert!(
+            slot.has_endpoint_router(),
+            "AUD-T2-02: the router seam survives the rebind"
+        );
+        rebind_resolver(&document, None, &slot, &[], None).expect("rebind");
+        assert!(!slot.has_endpoint_router());
     }
 
     // ===== The slot surfaces (счётчики непрерывны; снимок живой) =====
