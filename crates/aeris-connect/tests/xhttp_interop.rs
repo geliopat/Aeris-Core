@@ -11,12 +11,18 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use aeris_connect::{NodeSpec, TargetSpec, connect_xhttp};
+use aeris_connect::{
+    NodeSpec, PoolMaker, PooledLeg, TargetSpec, XhttpPool, connect_node, connect_xhttp,
+    default_transport,
+};
+use aeris_xhttp_transport::{HttpClient, HttpClientConfig};
 use rustls::pki_types::CertificateDer;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::time::timeout;
 
 const ACCOUNT_UUID: &str = "11223344-5566-7788-9900-aabbccddeeff";
 
@@ -225,6 +231,7 @@ async fn connect_xhttp_over_tls_against_real_xray() {
         mkcp_opts: None,
         xhttp_opts: None,
         xhttp_download: None,
+        xhttp_reuse: None,
         alpn: None,
         dial: aeris_connect::DialOptions::default(),
         smux: None,
@@ -396,6 +403,7 @@ async fn connect_xhttp_multi_post_against_real_xray() {
         mkcp_opts: None,
         xhttp_opts: None,
         xhttp_download: None,
+        xhttp_reuse: None,
         alpn: None,
         dial: aeris_connect::DialOptions::default(),
         smux: None,
@@ -454,6 +462,248 @@ async fn connect_xhttp_multi_post_against_real_xray() {
         "multi-post downlink mismatch (len {} vs {})",
         downlink.len(),
         payload.len()
+    );
+
+    echo_task.abort();
+}
+
+/// XMUX-пул (паритет-фоллоу-аут 4а — решение владельца 01.01 «A — полный
+/// паритет»; mihomo `NewClient` @ `vless.go:923` — клиент на outbound
+/// владеет пул): ДВЕ последовательные сессии через ОДИН пул ноды против
+/// реального Xray:
+///
+/// 1. корректность трафика — байт-точное эхо в обоих раундах (packet-up);
+/// 2. наблюдаемость переиспользования — фабрика вызвана ОДИН раз: вторая
+///    сессия берёт ту же запись пула (`max_connections=0` →
+///    `shouldCreateLocked` @ `reuse.go:167-175` создаёт только при
+///    пустом пуле; `release` с остаточным бюджетом запись НЕ закрывает —
+///    `reuse.go:122-140`).
+///
+/// Счётчик фабрики — на уровне ТЕСТА (пул собран вручную, не
+/// [`aeris_connect::xhttp_pool_for_node`]): прод-путь владения (TUN-
+/// мост) — пер-нодовый реестр [`aeris_core::tun_bridge`]; здесь
+/// доказуема именно семантика аренды/возврата между сессиями.
+///
+/// Env-gated on `AERIS_XRAY_BIN` (deterministic skip in CI without Go).
+#[tokio::test]
+async fn connect_node_session_pool_reuse_against_real_xray() {
+    let Ok(bin) = std::env::var("AERIS_XRAY_BIN") else {
+        eprintln!("SKIPPED: AERIS_XRAY_BIN not set; run tools/run-xray-interop.ps1");
+        return;
+    };
+
+    let dir = temp_dir();
+    let cert_path = dir.join("server.pem");
+    let key_path = dir.join("server-key.pem");
+
+    let certified =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("rcgen cert");
+    std::fs::write(&cert_path, certified.cert.pem()).expect("write server cert");
+    std::fs::write(&key_path, certified.signing_key.serialize_pem()).expect("write server key");
+    let cert_der: CertificateDer<'static> = certified.cert.der().clone();
+
+    // Та же фикстура, что у `connect_xhttp_over_tls_against_real_xray`:
+    // VLESS-inbound + XHTTP (packet-up) поверх TLS + freedom на
+    // лупбэковое эхо.
+    let (port, child) = spawn_xray_with_retry(std::path::Path::new(&bin), &dir, |port| {
+        format!(
+            r#"{{
+  "log": {{ "loglevel": "info" }},
+  "inbounds": [{{
+    "listen": "127.0.0.1",
+    "port": {port},
+    "protocol": "vless",
+    "settings": {{
+      "clients": [{{ "id": "{ACCOUNT_UUID}", "flow": "" }}],
+      "decryption": "none"
+    }},
+    "streamSettings": {{
+      "network": "xhttp",
+      "security": "tls",
+      "tlsSettings": {{
+        "certificates": [{{ "certificateFile": "{cert}", "keyFile": "{key}" }}]
+      }},
+      "xhttpSettings": {{ "path": "/xhttp", "mode": "packet-up" }}
+    }}
+  }}],
+  "outbounds": [{{
+    "protocol": "freedom",
+    "settings": {{
+      "firewall": [{{ "action": "allow", "ip": ["127.0.0.1"] }}]
+    }}
+  }}]
+}}"#,
+            cert = json_path(&cert_path),
+            key = json_path(&key_path),
+        )
+    })
+    .await;
+    let _server = XrayServer { child, dir };
+
+    let echo = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .expect("bind echo server");
+    let echo_port = echo.local_addr().expect("echo port").port();
+    // MULTI-ACCEPT: каждая сессия раунда — НЕЗАВИСИМОЕ freedom-соединение
+    // Xray → эхо (после дропа сессии предыдущий раунд закрывает своё
+    // соединение; следующему нужна новая ветка accept). Иначе второй
+    // раунд не обслуживается (одиночный accept = «early eof»).
+    let echo_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = echo.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                while let Ok(n) = socket.read(&mut buf).await {
+                    if n == 0 || socket.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    // TLS: тестовый сертификат в корнях (как у соседних фикстур).
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert_der).expect("add test root");
+    let tls_config = Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("safe default protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth(),
+    );
+
+    // Специ ноды с АКТИВНЫМ `reuse-settings` (пустой блок — все
+    // дефолты `"0"` = не ограничен; паритет `ParseRange(field, v,
+    // "0")` @ `config.go:361-399`).
+    let spec = NodeSpec::from_proxy_json(
+        &serde_json::json!({
+            "uuid": ACCOUNT_UUID,
+            "server": "127.0.0.1",
+            "port": port,
+            "tls": true,
+            "network": "xhttp",
+            "servername": "localhost",
+            "xhttp-opts": {
+                "mode": "packet-up",
+                "path": "/xhttp",
+                "reuse-settings": {}
+            }
+        }),
+        TargetSpec {
+            host: "127.0.0.1".to_owned(),
+            port: echo_port,
+        },
+    )
+    .expect("spec parses");
+    assert!(
+        spec.xhttp_reuse.is_some(),
+        "reuse-settings разобран в xhttp_reuse"
+    );
+    let settings = spec
+        .xhttp_reuse
+        .clone()
+        .map(|boxed| *boxed)
+        .expect("настройки пула");
+
+    // Пул со СЧЁТЧИКОВОЙ фабрикой: нога — rustls-клиент той же
+    // конфигурационной дисциплины, что и сессионный путь (ALPN
+    // h2/http1.1 + SNI + таймаут 30 с).
+    let counter = Arc::new(AtomicUsize::new(0));
+    let maker: PoolMaker = {
+        let counter = Arc::clone(&counter);
+        let tls = Arc::clone(&tls_config);
+        Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let config = HttpClientConfig {
+                alpn: vec!["h2".to_owned(), "http/1.1".to_owned()],
+                server_name: Some("localhost".to_owned()),
+                timeout_secs: Some(30),
+                fingerprint: None,
+            };
+            Ok(PooledLeg::Rustls(Arc::new(
+                HttpClient::with_tls_config(config, (*tls).clone())
+                    .expect("http client из захваченных материалов"),
+            )))
+        })
+    };
+    let pool = Arc::new(XhttpPool::new(&settings, maker, None).expect("пул"));
+
+    // Две последовательные сессии через ОДИН пул (транзиентные
+    // ретраи лупбэка — документированный класс флаков; аренда
+    // освобождается дропом сессии, запись пула остаётся — бюджет
+    // не исчерпан).
+    let transport = default_transport().expect("default transport");
+    let payload = b"hello via aeris-connect xhttp pool 4a";
+    for round in 0..2u32 {
+        let mut session = None;
+        let mut last_err: Option<String> = None;
+        for attempt in 0..3 {
+            match timeout(
+                Duration::from_secs(30),
+                connect_node(
+                    &spec,
+                    &transport,
+                    Arc::clone(&tls_config),
+                    None,
+                    Some(Arc::clone(&pool)),
+                ),
+            )
+            .await
+            {
+                Ok(Ok(s)) => {
+                    session = Some(s);
+                    break;
+                }
+                Ok(Err(err)) => {
+                    eprintln!("round {round} attempt {attempt} failed: {err:?}; retrying");
+                    last_err = Some(format!("{err:?}"));
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                Err(_) => {
+                    last_err = Some("connect_node timeout".to_owned());
+                }
+            }
+        }
+        let mut session = session.unwrap_or_else(|| {
+            panic!(
+                "round {round}: connect_node failed: {}",
+                last_err.unwrap_or_default()
+            )
+        });
+        // Uplink + эхо (дисциплина сессионных интероп-фикстур).
+        let mut sent = 0;
+        while sent < payload.len() {
+            let n = timeout(Duration::from_secs(20), session.write(&payload[sent..]))
+                .await
+                .expect("write within timeout")
+                .expect("write payload");
+            sent += n;
+        }
+        let mut echoed = Vec::new();
+        let mut tmp = [0u8; 256];
+        while echoed.len() < payload.len() {
+            let n = timeout(Duration::from_secs(20), session.read(&mut tmp))
+                .await
+                .expect("read within timeout")
+                .expect("read echo");
+            assert!(n > 0, "unexpected EOF before full echo");
+            echoed.extend_from_slice(&tmp[..n]);
+        }
+        assert_eq!(
+            echoed, payload,
+            "round {round}: echo mismatch: {echoed:02x?} vs {payload:02x?}"
+        );
+        // Дроп сессии = release аренды (запись остаётся в пуле).
+    }
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        1,
+        "вторая сессия обязана переиспользовать запись пула (фабрика — ОДИН вызов)"
     );
 
     echo_task.abort();

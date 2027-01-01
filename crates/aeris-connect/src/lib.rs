@@ -182,13 +182,24 @@ pub use xhttp_session::{XhttpSession, connect_xhttp_session};
 /// XHTTP `download-settings` — download-стриминг (паритет-фоллоу-аут
 /// 2а): разбор блока (семантический слой: типы/дефолты/гейты границ) +
 /// резолв дефолтов от родителя для сессии
-/// ([`xhttp_session::connect_xhttp_session`]). Границы (честные) —
-/// док модуля: вложенный `reuse-settings` (XMUX-развилка — решение
-/// владельца 01.01) и security-аддоны (парсеров на download-уровне
-/// нет) — `Unsupported` на разборе; `tls: false` — на конструкторе
-/// сессии (прод-путь TLS-only).
+/// ([`xhttp_session::connect_xhttp_session`]). Вложенный
+/// `reuse-settings` разобран (паритет-фоллоу-аут 4а — ВТОРОЕ ядро
+/// пула, [`xhttp_pool`]); security-аддоны (парсеров на
+/// download-уровне нет) — `Unsupported` на разборе; `tls: false` — на
+/// конструкторе сессии (прод-путь TLS-only).
 pub mod xhttp_download;
 pub use xhttp_download::XHttpDownloadBlock;
+
+/// XMUX `reuse-settings` — пул ног с персистентными соединениями
+/// (паритет-фоллоу-аут 4а — решение владельца 01.01 «A — полный
+/// паритет»): разбор блока + пул-ядро семантики mihomo `ReuseManager`
+/// (`transport/xhttp/reuse.go`). Владение — вызывающая сторона (TUN-
+/// мост держит пер-нодовый пул); сессия берёт аренду на время жизни.
+/// Границы и промежуточное состояние (4а: reality-учёт без
+/// сохранённого туннеля; `h-keep-alive-period` дормантен; edge-
+/// разрешение вложенного блока) — док модуля.
+pub mod xhttp_pool;
+pub use xhttp_pool::{PoolGuard, PoolMaker, PooledLeg, XhttpPool, XmuxSettings};
 
 /// The destination requested through the proxy node (what the proxy forwards
 /// traffic to). Mirrors [`aeris_vless::client::VlessTarget`] but kept as a
@@ -849,10 +860,10 @@ pub struct NodeSpec {
     /// `aeris-xhttp`); `None` → значения по умолчанию.
     /// Используется только при `network == XHttp` (инертность —
     /// семантика mihomo: поле структуры используется только своей
-    /// веткой dispatch). Блок `reuse-settings` — XMUX-развилка
-    /// (решение владельца 01.01 «2а сейчас, развилка позже») →
-    /// честный `Unsupported` на разборе; `download-settings` —
-    /// разобран в [`Self::xhttp_download`] (паритет-фоллоу-аут 2а).
+    /// веткой dispatch). Блок `reuse-settings` — разобран в
+    /// [`Self::xhttp_reuse`] (паритет-фоллоу-аут 4а);
+    /// `download-settings` — разобран в [`Self::xhttp_download`]
+    /// (паритет-фоллоу-аут 2а).
     pub xhttp_opts: Option<Box<aeris_xhttp::XHttpOptions>>,
     /// `xhttp-opts.download-settings` (паритет-фоллоу-аут 2а): блок
     /// download-стриминга (mihomo `XHTTPDownloadSettings` @
@@ -863,11 +874,27 @@ pub struct NodeSpec {
     /// НЕ задан (диал инертен, нулевая форма D-66 п.1). Инертен вне
     /// `network == XHttp` (семантика mihomo: поле структуры
     /// используется только своей веткой dispatch); вложенный
-    /// `reuse-settings` (XMUX-развилка — решение владельца 01.01) и
-    /// security-аддоны (парсеров на download-уровне нет) — честный
-    /// `Unsupported` на разборе. Границы и консумпция — док модуля
-    /// [`xhttp_download`] и [`xhttp_session::connect_xhttp_session`].
+    /// `reuse-settings` разобран в [`Self::xhttp_reuse`] (паритет-
+    /// фоллоу-аут 4а — ВТОРОЕ ядро пула); security-аддоны (парсеров
+    /// на download-уровне нет) — честный `Unsupported` на разборе.
+    /// Границы и консумпция — док модуля [`xhttp_download`] и
+    /// [`xhttp_session::connect_xhttp_session`].
     pub xhttp_download: Option<Box<xhttp_download::XHttpDownloadBlock>>,
+    /// `xhttp-opts.reuse-settings` (паритет-фоллоу-аут 4а — решение
+    /// владельца 01.01 «A — полный паритет»): настройки пула ног
+    /// (mihomo `ReuseConfig` @ `transport/xhttp/config.go:62-68`) —
+    /// пул персистентных исполнителей ноды (`reuse.go` `ReuseManager`
+    /// семантика). `None` → пул НЕ запрошен (ноги сессии — свежие
+    /// исполнители, дисциплина прежняя). Инертен вне `network ==
+    /// XHttp` (семантика mihomo: поле структуры используется только
+    /// своей веткой dispatch; парсится НЕЗАВИСИМО от сети — прецедент
+    /// `xhttp_opts`/`xhttp_download`). Владение пулом — вызывающая
+    /// сторона (TUN-мост, пер-нодовый): [`crate::xhttp_pool_for_node`];
+    /// вложенный `reuse-settings` download-блока — ВТОРОЕ ядро пула
+    /// (паритет `downloadManager` @ `client.go:288`), консумпция —
+    /// [`xhttp_session::connect_xhttp_session`]. Границы/промежуточное
+    /// состояние (4а) — док модуля [`xhttp_pool`].
+    pub xhttp_reuse: Option<Box<XmuxSettings>>,
     /// Нодный `alpn` (Mihomo `ALPN []string`): `None` → поле отсутствовало
     /// (протокольный дефолт / профиль вызывающей стороны); `Some(vec![])` →
     /// присутствует, но пусто (ALPN-расширение не отправляется — mihomo
@@ -1264,6 +1291,17 @@ impl NodeSpec {
         // слой разбора ([`xhttp_download`]); инертность — та же, что у
         // `xhttp_opts` (блок консумируется только XHttp-ветвью).
         let xhttp_download = xhttp_download::parse_download_settings(obj)?;
+        // Паритет-фоллоу-аут 4а: корневой `reuse-settings` — настройки
+        // пула ног ([`xhttp_pool`]); инертность — та же дисциплина
+        // (блок консумируется XHttp-ветвью; пул строит вызывающая
+        // сторона — [`crate::xhttp_pool_for_node`]).
+        let xhttp_reuse = xhttp_pool::parse_xmux_block(
+            obj.get("xhttp-opts")
+                .and_then(|v| v.as_object())
+                .and_then(|m| m.get("reuse-settings")),
+            "proxies[].xhttp-opts.reuse-settings",
+        )?
+        .map(Box::new);
         let alpn = optional_str_array(obj, "alpn", "proxies[].alpn")?;
         // C7 12-40c: нодный BasicOption (пять ключей диал-опций — слабые
         // формы эталона; матрица консумпции — [`basic_dial`]).
@@ -1292,6 +1330,7 @@ impl NodeSpec {
             mkcp_opts,
             xhttp_opts,
             xhttp_download,
+            xhttp_reuse,
             alpn,
             dial,
             smux,
@@ -2122,10 +2161,10 @@ pub(crate) fn parse_xhttp_opts(
         .as_object()
         .ok_or(ConnectError::InvalidField(PREFIX))?;
     // Неизвестные ключи отклоняются (прецедент aeris-config: отклонять, а
-    // не молча игнорировать); блоки-фичи: `reuse-settings` — запрос фичи
-    // → Unsupported (прецедент контент-гейта restls/jls: XMUX-развилка —
-    // решение владельца 01.01 «2а сейчас, развилка позже» — молчаливый
-    // игнор солгал бы о поведении); `download-settings` — разобран
+    // не молча игнорировать); блоки-фичи: `reuse-settings` — разобран
+    // семантическим слоем ([`crate::xhttp_pool::parse_xmux_block`] —
+    // паритет-фоллоу-аут 4а, вызов из `from_proxy_json`; здесь ключ
+    // известён), `download-settings` — разобран
     // [`crate::xhttp_download::parse_download_settings`] (паритет-
     // фоллоу-аут 2а), здесь — известен (нулевая форма терпима).
     for key in opts.keys() {
@@ -2133,11 +2172,6 @@ pub(crate) fn parse_xhttp_opts(
         if name == "reuse-settings" {
             // Явный null = НЕ задан (D-66 п.1 — шейп-гейт aeris-config
             // фильтрует null: нулевая форма терпима).
-            if !matches!(opts.get(name), Some(serde_json::Value::Null)) {
-                return Err(ConnectError::Unsupported(
-                    "xhttp-opts reuse-settings (XMUX fork — deferred, owner 01.01)",
-                ));
-            }
             continue;
         }
         if name == "download-settings" {
@@ -2864,6 +2898,162 @@ pub(crate) async fn apply_node_encryption(
     }
 }
 
+// ===================== XMUX-пул ноды (паритет-фоллоу-аут 4а) =====================
+
+/// Конфигурация rustls-ноги основной стороны сессии (единый
+/// источник: пул-фабрика И сессионный путь без пула — дисциплина
+/// сессии паритета `connect_xhttp`: alpn/fingerprint/SNI, таймаут
+/// 30 с).
+pub(crate) fn xhttp_upload_http_config(spec: &NodeSpec) -> aeris_xhttp_transport::HttpClientConfig {
+    aeris_xhttp_transport::HttpClientConfig {
+        alpn: vec!["h2".to_owned(), "http/1.1".to_owned()],
+        server_name: spec.server_name.clone(),
+        timeout_secs: Some(30),
+        fingerprint: spec.fingerprint.clone(),
+    }
+}
+
+/// TLS-конфиг download-стороны (композиция ECH/shadow-tls +
+/// download trust-полей — паритет `vless.go:743-756`: родитель —
+/// дефолт; вложенные аддоны — `Unsupported` на разборе). Единый
+/// источник: пул-фабрика И сессионный путь без пула.
+pub(crate) async fn xhttp_download_tls_config(
+    spec: &NodeSpec,
+    ds: &xhttp_download::XHttpDownloadBlock,
+) -> Result<Arc<ClientConfig>, ConnectError> {
+    let trust = crate::xhttp_download::download_trust(ds, spec);
+    let download_sni = crate::xhttp_download::download_servername(ds, spec);
+    let fallback = download_sni
+        .clone()
+        .unwrap_or_else(|| crate::xhttp_download::download_server(ds, spec).to_owned());
+    crate::addon_client_tls(
+        spec.ech.as_ref(),
+        spec.shadow_tls.as_ref(),
+        &trust,
+        &fallback,
+        None,
+        false,
+    )
+    .await
+}
+
+/// Конфигурация rustls-ноги download-стороны сессии (единый
+/// источник: пул-фабрика И сессионный путь без пула — дисциплина
+/// конструктора сессии: ALPN из блока (дефолт — хардкод сессионного
+/// пути), SNI — download-servername (дефолт от родителя),
+/// client-fingerprint — из блока (дефолт от родителя; конвенция A1:
+/// `"none"`/пусто = отсутствие)).
+pub(crate) fn xhttp_download_http_config(
+    spec: &NodeSpec,
+    ds: &xhttp_download::XHttpDownloadBlock,
+) -> aeris_xhttp_transport::HttpClientConfig {
+    aeris_xhttp_transport::HttpClientConfig {
+        alpn: ds
+            .alpn
+            .clone()
+            .unwrap_or_else(|| vec!["h2".to_owned(), "http/1.1".to_owned()]),
+        server_name: crate::xhttp_download::download_servername(ds, spec),
+        timeout_secs: Some(30),
+        fingerprint: ds
+            .client_fingerprint
+            .clone()
+            .or_else(|| spec.fingerprint.clone()),
+    }
+}
+
+/// Собрать пул ног ноды (паритет-фоллоу-аут 4а — mihomo `NewClient`
+/// @ `vless.go:923`: клиент на outbound держит upload-менеджер и
+/// опционально download-менеджер). `None` → пул НЕ запрошен
+/// (`xhttp-opts.reuse-settings` отсутствует — ноги сессии свежие,
+/// дисциплина прежняя).
+///
+/// Владение — вызывающая сторона (решение владельца 01.01
+/// «владелец-вызывающий»): TUN-мост держит пер-нодовый пул
+/// ([`crate`]: `aeris-core::tun_bridge`) и передаёт его в сессию
+/// опциональным параметром ([`xhttp_session::connect_xhttp_session`]
+/// через [`connect_node`]-семейство).
+///
+/// Фабрики записей — та же конфигурация ног, что и сессионного пути
+/// (хелперы модуля — единый источник): upload — [`xhttp_upload_http_config`] +
+/// [`vless_dial_plan`]-конфиг TLS (единый ALPN-источник);
+/// download-ядро — ТОЛЬКО при вложенном `reuse-settings` блока
+/// (паритет `downloadManager` @ `client.go:288`; иначе download-
+/// сторона едет на upload-аренде — `onlyRoundTripper`-семантика
+/// `getTransport` @ `client.go:336`, разрешение — док модуля
+/// [`xhttp_pool`]). REALITY-нога (4а — промежуточное состояние):
+/// записи пула — УЧЁТ (лимиты/счётчики/TTL — ТОЧНО эталон), туннель
+/// свежий на операцию (сохранение + h2-мультиплексия — срез 4б).
+///
+/// # Errors
+/// [`ConnectError::InvalidField`] / [`ConnectError::Unsupported`] —
+/// план диала (SNI-семантика); [`ConnectError::XHttp`] — CSPRNG/
+/// диапазоны пула; отказ TLS-композиции download-стороны.
+pub async fn xhttp_pool_for_node(
+    spec: &NodeSpec,
+    tls: &Arc<ClientConfig>,
+) -> Result<Option<Arc<XhttpPool>>, ConnectError> {
+    let Some(reuse) = spec.xhttp_reuse.as_deref() else {
+        return Ok(None);
+    };
+    // TLS-нога — та же конфигурация, что и сессионного пути: план
+    // диала (ALPN-матрица + композиция) — единый источник.
+    let VlessDialPlan { tls_cfg, .. } = vless_dial_plan(spec, tls)?;
+    // Upload-фабрика: REALITY-нога — учёт без исполнителя (4а);
+    // иначе — rustls-клиент из захваченных материалов (построение
+    // синхронно — сети нет; материалы — ОДИН раз на ноду).
+    let upload_maker: PoolMaker = if spec.reality.is_some() {
+        Arc::new(|| Ok(PooledLeg::Reality))
+    } else {
+        let upload_config = xhttp_upload_http_config(spec);
+        let upload_tls = Arc::clone(&tls_cfg);
+        Arc::new(move || {
+            Ok(PooledLeg::Rustls(Arc::new(
+                aeris_xhttp_transport::HttpClient::with_tls_config(
+                    upload_config.clone(),
+                    (*upload_tls).clone(),
+                )
+                .map_err(ConnectError::XHttp)?,
+            )))
+        })
+    };
+    // Download-ядро (ВТОРОЕ ядро — паритет `downloadManager`):
+    // только при вложенном `reuse-settings`.
+    let download = match spec
+        .xhttp_download
+        .as_deref()
+        .and_then(|ds| ds.reuse.as_deref())
+    {
+        None => None,
+        Some(d_reuse) => {
+            let ds = spec
+                .xhttp_download
+                .as_deref()
+                .expect("download block checked above");
+            let maker: PoolMaker = if spec.reality.is_some() {
+                Arc::new(|| Ok(PooledLeg::Reality))
+            } else {
+                let download_tls = xhttp_download_tls_config(spec, ds).await?;
+                let download_config = xhttp_download_http_config(spec, ds);
+                Arc::new(move || {
+                    Ok(PooledLeg::Rustls(Arc::new(
+                        aeris_xhttp_transport::HttpClient::with_tls_config(
+                            download_config.clone(),
+                            (*download_tls).clone(),
+                        )
+                        .map_err(ConnectError::XHttp)?,
+                    )))
+                })
+            };
+            Some((d_reuse, maker))
+        }
+    };
+    Ok(Some(Arc::new(XhttpPool::new(
+        reuse,
+        upload_maker,
+        download,
+    )?)))
+}
+
 /// Establish a VLESS connection to `spec` over its transport network (TCP+TLS,
 /// WebSocket/HTTPUpgrade, or plain HTTP) using `transport`, with the
 /// caller-supplied TLS configuration `tls`.
@@ -2873,15 +3063,23 @@ pub(crate) async fn apply_node_encryption(
 /// exchange ([`connect_over`]). The VLESS response header is consumed lazily
 /// by the first [`aeris_vless::client::VlessSession::read`], so this function
 /// returns as soon as the request header is sent.
+///
+/// `pool` — пул ног ноды (паритет-фоллоу-аут 4а — mihomo
+/// `NewClient` @ `vless.go:923`): консумируется ТОЛЬКО XHTTP-сетью
+/// (`network == XHttp` — сессия берёт аренду на время жизни; дроп
+/// сессии = release). `None` → пул не запрошен (дисциплина прежняя:
+/// свежие исполнители). Прочие сети пул игнорируют (инертность —
+/// семантика mihomo: `reuse-settings` — поле XHTTP-клиента).
 pub async fn connect_node(
     spec: &NodeSpec,
     transport: &Transport,
     tls: Arc<ClientConfig>,
     node_resolver: Option<&NodeResolver>,
+    pool: Option<Arc<XhttpPool>>,
 ) -> Result<aeris_vless::client::VlessSession<TransportStream>, ConnectError> {
     let account_id = parse_account_id(&spec.uuid)?;
     let address = target_address(&spec.target.host)?;
-    let stream = dial_node_stream(spec, transport, &tls, node_resolver).await?;
+    let stream = dial_node_stream(spec, transport, &tls, node_resolver, pool).await?;
     // 12-49C P5: шифрование ПОВЕРХ результата транспорта (порядок
     // паритета — до VLESS-обмена).
     let stream = apply_node_encryption(spec, stream).await?;
@@ -2954,6 +3152,7 @@ pub async fn connect_node_udp(
     transport: &Transport,
     tls: Arc<ClientConfig>,
     node_resolver: Option<&NodeResolver>,
+    pool: Option<Arc<XhttpPool>>,
 ) -> Result<aeris_vless::client::VlessUdpSession<TransportStream>, ConnectError> {
     // 12-43 P1: !udp → отказ ДО любого диала (прецедент trojan.rs:969-973 /
     // shadowsocks2022.rs:594-598 — гейт первое утверждение UDP-пути).
@@ -2964,7 +3163,7 @@ pub async fn connect_node_udp(
     }
     let account_id = parse_account_id(&spec.uuid)?;
     let address = target_address(&spec.target.host)?;
-    let stream = dial_node_stream(spec, transport, &tls, node_resolver).await?;
+    let stream = dial_node_stream(spec, transport, &tls, node_resolver, pool).await?;
     // 12-49C P5: шифрование ПОВЕРХ результата транспорта (единый путь
     // TCP/UDP — паритет `streamConnContext`).
     let stream = apply_node_encryption(spec, stream).await?;
@@ -3008,6 +3207,7 @@ pub async fn connect_node_xudp(
     transport: &Transport,
     tls: Arc<ClientConfig>,
     node_resolver: Option<&NodeResolver>,
+    pool: Option<Arc<XhttpPool>>,
 ) -> Result<vless_xudp::VlessXudpSession<TransportStream>, ConnectError> {
     if !spec.udp {
         return Err(ConnectError::Unsupported(
@@ -3024,7 +3224,7 @@ pub async fn connect_node_xudp(
     }
     let account_id = parse_account_id(&spec.uuid)?;
     let address = target_address(&spec.target.host)?;
-    let stream = dial_node_stream(spec, transport, &tls, node_resolver).await?;
+    let stream = dial_node_stream(spec, transport, &tls, node_resolver, pool).await?;
     // 12-49C P5: шифрование ПОВЕРХ результата транспорта (XUDP-сессия —
     // консумент; паритет `streamConnContext`).
     let stream = apply_node_encryption(spec, stream).await?;
@@ -3127,6 +3327,7 @@ async fn dial_node_stream(
     transport: &Transport,
     tls: &Arc<ClientConfig>,
     node_resolver: Option<&NodeResolver>,
+    pool: Option<Arc<XhttpPool>>,
 ) -> Result<TransportStream, ConnectError> {
     // Destructure: `tls_sni`/`tls_cfg` уходят в диал, опции апгрейда —
     // в `TransportUpgrade` (VLESS kcp-ветку не имеет — `network ==
@@ -3164,7 +3365,8 @@ async fn dial_node_stream(
             .map(|boxed| *boxed)
             .unwrap_or_default();
         let session =
-            xhttp_session::connect_xhttp_session(spec, tls_cfg, &options, node_resolver).await?;
+            xhttp_session::connect_xhttp_session(spec, tls_cfg, &options, node_resolver, pool)
+                .await?;
         return Ok(TransportStream::XHttp(Box::new(session)));
     }
     dial_transport(
@@ -4187,7 +4389,7 @@ mod tests {
         let (transport, tls) = inert_transport_and_tls();
         // Fail-closed: the uuid parse precedes any dial — the inert
         // transport/TLS above can never be touched.
-        let err = match connect_node_udp(&spec, &transport, tls, None).await {
+        let err = match connect_node_udp(&spec, &transport, tls, None, None).await {
             Err(err) => err,
             Ok(_) => panic!("malformed uuid must fail closed"),
         };
@@ -4212,7 +4414,7 @@ mod tests {
         // UDP, тест продолжает проверять порядок target-парсинга.
         spec.udp = true;
         let (transport, tls) = inert_transport_and_tls();
-        let err = match connect_node_udp(&spec, &transport, tls, None).await {
+        let err = match connect_node_udp(&spec, &transport, tls, None, None).await {
             Err(err) => err,
             Ok(_) => panic!("empty target host must fail closed"),
         };
@@ -4302,7 +4504,7 @@ mod tests {
             .expect("minimal vless spec");
         let (transport, tls) = inert_transport_and_tls();
         // 1) !udp → отказ.
-        let err = match connect_node_xudp(&spec, &transport, tls.clone(), None).await {
+        let err = match connect_node_xudp(&spec, &transport, tls.clone(), None, None).await {
             Err(err) => err,
             Ok(_) => panic!("!udp must fail closed"),
         };
@@ -4310,7 +4512,7 @@ mod tests {
         // 2) udp + packet-addr → packet-addr-гейт (отдельный трек).
         spec.udp = true;
         spec.packet_addr = true;
-        let err = match connect_node_xudp(&spec, &transport, tls.clone(), None).await {
+        let err = match connect_node_xudp(&spec, &transport, tls.clone(), None, None).await {
             Err(err) => err,
             Ok(_) => panic!("packet-addr must fail closed"),
         };
@@ -4321,7 +4523,7 @@ mod tests {
         // 3) udp + !xudp → xudp-гейт.
         spec.packet_addr = false;
         spec.xudp = false;
-        let err = match connect_node_xudp(&spec, &transport, tls, None).await {
+        let err = match connect_node_xudp(&spec, &transport, tls, None, None).await {
             Err(err) => err,
             Ok(_) => panic!("!xudp must fail closed"),
         };
@@ -4354,7 +4556,7 @@ mod tests {
         ] {
             let spec = NodeSpec::from_proxy_json(&proxy_json(card), target()).expect("vless spec");
             let (transport, tls) = inert_transport_and_tls();
-            let err = match connect_node_udp(&spec, &transport, tls, None).await {
+            let err = match connect_node_udp(&spec, &transport, tls, None, None).await {
                 Err(err) => err,
                 Ok(_) => panic!("нода без udp:true должна отклоняться"),
             };
@@ -4411,6 +4613,7 @@ mod tests {
             mkcp_opts: None,
             xhttp_opts: None,
             xhttp_download: None,
+            xhttp_reuse: None,
             alpn: None,
             dial: basic_dial::DialOptions::default(),
             smux: None,
@@ -4754,37 +4957,65 @@ mod tests {
     }
 
     #[test]
-    fn xhttp_opts_reuse_settings_unsupported_download_parsed() {
-        // `reuse-settings` — XMUX-развилка (решение владельца 01.01
-        // «2а сейчас, развилка позже») → Unsupported на разборе
-        // (молчаливый игнор солгал бы о поведении — прецедент
-        // контент-гейта restls/jls).
+    fn xhttp_opts_reuse_settings_parsed_and_download_parsed() {
+        // `reuse-settings` — паритет-фоллоу-аут 4а (решение владельца
+        // 01.01 «A — полный паритет»): блок разобран в `xhttp_reuse`
+        // (настройки пула ног; консумпция — вызывающая сторона,
+        // [`crate::xhttp_pool_for_node`]).
+        use aeris_xhttp::range::Range;
+        let card = vless_with_xhttp_opts(serde_json::json!({
+            "reuse-settings": {
+                "max-concurrency": "4",
+                "max-connections": "2-8",
+                "c-max-reuse-times": "3",
+                "h-max-request-times": "100",
+                "h-max-reusable-secs": "60",
+                "h-keep-alive-period": 30
+            }
+        }));
+        let spec = NodeSpec::from_proxy_json(&proxy_json(card), target()).expect("спека");
+        let reuse = spec.xhttp_reuse.as_deref().expect("reuse-блок разобран");
+        assert_eq!(reuse.max_concurrency, Range { from: 4, to: 4 });
+        assert_eq!(reuse.max_connections, Range { from: 2, to: 8 });
+        assert_eq!(reuse.c_max_reuse_times, Range { from: 3, to: 3 });
+        assert_eq!(reuse.h_max_request_times, Range { from: 100, to: 100 });
+        assert_eq!(reuse.h_max_reusable_secs, Range { from: 60, to: 60 });
+        assert_eq!(reuse.h_keep_alive_period, 30);
+        // Пустой блок — все дефолты (`"0"` = не ограничен — паритет
+        // `ParseRange(field, value, "0")` @ `config.go:361-399`).
         let card = vless_with_xhttp_opts(serde_json::json!({ "reuse-settings": {} }));
-        let err = match NodeSpec::from_proxy_json(&proxy_json(card), target()) {
-            Err(err) => err,
-            Ok(_) => panic!("reuse-settings должен отклоняться"),
-        };
-        assert!(matches!(err, ConnectError::Unsupported(_)), "{err}");
+        let spec = NodeSpec::from_proxy_json(&proxy_json(card), target()).expect("спека");
+        let reuse = spec.xhttp_reuse.as_deref().expect("пустой блок разобран");
+        assert_eq!(reuse.max_concurrency, Range { from: 0, to: 0 });
+        assert_eq!(reuse.h_keep_alive_period, 0);
+        // Мусор блока — отказ (диапазон/ключ — fail-closed).
+        let card = vless_with_xhttp_opts(
+            serde_json::json!({ "reuse-settings": { "max-concurrency": "10-5" } }),
+        );
+        assert!(NodeSpec::from_proxy_json(&proxy_json(card), target()).is_err());
+        let card =
+            vless_with_xhttp_opts(serde_json::json!({ "reuse-settings": { "max-conn": "4" } }));
+        assert!(NodeSpec::from_proxy_json(&proxy_json(card), target()).is_err());
         // Явный null = НЕ задан (нулевая форма — D-66 п.1).
         let card = vless_with_xhttp_opts(serde_json::json!({ "reuse-settings": null }));
         let spec = NodeSpec::from_proxy_json(&proxy_json(card), target()).expect("нулевая форма");
-        assert!(spec.xhttp_opts.is_some(), "null-блок инертен");
-        // `download-settings` — разобран (паритет-фоллоу-аут 2а):
-        // блок в `xhttp_download`; основной блок — инертен.
+        assert!(spec.xhttp_reuse.is_none(), "null-блок инертен");
+        // Вложенный `reuse-settings` download-блока — ВТОРОЕ ядро
+        // пула (паритет `downloadManager` @ `client.go:288`).
         let card = vless_with_xhttp_opts(serde_json::json!({
-            "path": "/main",
-            "download-settings": { "path": "/dl" },
+            "download-settings": {
+                "path": "/dl",
+                "reuse-settings": { "max-connections": "2" }
+            }
         }));
         let spec = NodeSpec::from_proxy_json(&proxy_json(card), target()).expect("спека");
-        assert_eq!(
-            spec.xhttp_opts.as_deref().map(|o| o.path.as_str()),
-            Some("/main")
-        );
         let ds = spec
             .xhttp_download
             .as_deref()
             .expect("download-блок разобран");
         assert_eq!(ds.path.as_deref(), Some("/dl"));
+        let nested = ds.reuse.as_deref().expect("вложенный блок разобран");
+        assert_eq!(nested.max_connections, Range { from: 2, to: 2 });
         // Явный null download-settings = НЕ задан (D-66 п.1).
         let card = vless_with_xhttp_opts(serde_json::json!({ "download-settings": null }));
         let spec = NodeSpec::from_proxy_json(&proxy_json(card), target()).expect("нулевая форма");
@@ -4819,7 +5050,7 @@ mod tests {
         // `Unsupported("xhttp (dial path)")` — устранена XHTTP-3).
         let (transport, tls) = inert_transport_and_tls();
         let spec = xhttp_dispatch_spec("aeris-xhttp3-dispatch.invalid");
-        let err = match dial_node_stream(&spec, &transport, &tls, None).await {
+        let err = match dial_node_stream(&spec, &transport, &tls, None, None).await {
             Ok(_) => panic!("резолв обязан пасть"),
             Err(err) => err,
         };
@@ -4836,7 +5067,7 @@ mod tests {
             aeris_shadowtls_core::Version::V2,
             "test-password",
         ));
-        let err = match dial_node_stream(&spec, &transport, &tls, None).await {
+        let err = match dial_node_stream(&spec, &transport, &tls, None, None).await {
             Ok(_) => panic!("V2-граница отклоняет"),
             Err(err) => err,
         };
@@ -4855,7 +5086,7 @@ mod tests {
             public_key: [0u8; 32],
             short_id: [0u8; 8],
         });
-        let err = match dial_node_stream(&spec, &transport, &tls, None).await {
+        let err = match dial_node_stream(&spec, &transport, &tls, None, None).await {
             Ok(_) => panic!("резолв обязан пасть"),
             Err(err) => err,
         };
@@ -4872,7 +5103,7 @@ mod tests {
             mode: "bogus".to_owned(),
             ..Default::default()
         }));
-        let err = match dial_node_stream(&spec, &transport, &tls, None).await {
+        let err = match dial_node_stream(&spec, &transport, &tls, None, None).await {
             Ok(_) => panic!("валидация опций отклоняет"),
             Err(err) => err,
         };

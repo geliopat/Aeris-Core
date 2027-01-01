@@ -1,0 +1,831 @@
+//! XMUX `reuse-settings`: пул ног с персистентными соединениями —
+//! паритет-фоллоу-аут 4а (решение владельца 01.01: «A — полный
+//! паритет», владение — «владелец-вызывающий», темп — «4а сейчас +
+//! 4б позже»).
+//!
+//! ## Семантика эталона (mihomo `af0c8cd6`, `transport/xhttp/reuse.go`)
+//!
+//! `ReuseManager` — пул **целых исполнителей** (не мультиплексор
+//! фреймов): клиент (@ `vless.go:923` — один `xhttp.Client` на
+//! outbound) держит upload-менеджер (корневой `reuse-settings`) и
+//! опционально download-менеджер (вложенный `download-settings.
+//! reuse-settings`; `client.go:278-294`). Каждый диал стрима
+//! (@ `client.go:334-341` `getTransport`) берёт транспорт из пула:
+//!
+//! - `GetTransport` (@ `reuse.go:196-225`): cleanup (закрыть
+//!   исчерпанные/просроченные записи) → создать новую запись, если
+//!   пул пуст ИЛИ не полон (`max-connections`); ИНАЧЕ — выбрать
+//!   наименее загруженную допустимую запись (`pickLocked`: не выше
+//!   пер-записевого `max-concurrency`, не выше `c-max-reuse-times`,
+//!   не выше `h-max-request-times`, не просрочена по TTL); если
+//!   выбрать некого — создать новую (запись) в'LЮБОМ случае;
+//! - `release` при закрытии стрима (@ `reuse.go:122-140`): NOT
+//!   close — возврат записи; если последний арендатор И лимиты
+//!   выбраны — запись закрывается;
+//! - счётчики записи: `open_usage` (активные арендаторы),
+//!   `left_requests` (остаток бюджета `h-max-request-times`),
+//!   `reuse_count` (число повторных аренд), `unreusable_at` (TTL);
+//! - значения лимитов — СЛУЧАЙНЫЙ ВЫБОР из диапазона
+//!   (`Range.Rand()` @ `config.go:361-399`: дефолт `"0"` =
+//!   не ограничен; `ParseRange`: `"v"` → `{v,v}`, `"a-b"` → `{a,b}`,
+//!   инверсия/негатив — отказ); менеджерский выбор — ОДИН раз на
+//!   менеджер, пер-записевой — НА каждую запись.
+//!
+//! ## Маппинг на стек Aeris (решение владельца, узел 2)
+//!
+//! - **Rustls-нога**: пулируемая единица = `HttpClient` (hyper сам
+//!   мультиплексит h2-стримы по пулу соединений — механика эталона
+//!   на уровне транспорта);
+//! - **Reality-нога (4а — промежуточное состояние)**: пул — УЧЁТ
+//!   (лимиты/счётчики/TTL применяются ТОЧНО как эталон), но каждая
+//!   аренда = свежий рекорд-туннель (сохранение туннеля +
+//!   h2-мультиплексия — срез 4б);
+//! - **Владение**: пул принадлежит вызывающей стороне (TUN-мост —
+//!   пер-нодовый, ключ — имя ноды; решение владельца «владелец-
+//!   вызывающий»); сессия берёт аренду на время жизни сессии
+//!   (дроп сессии = release).
+//!
+//! ## Границы 4а (задокументированы честно)
+//!
+//! - `h-keep-alive-period` — РАЗОБРАН И ВАЛИДИРОВАН, но ДОРМАНТЕН
+//!   в рантайме: семантика эталона (Xray `splithttp/dialer.go:183-207`
+//!   — h2 `ReadIdleTimeout`/PING-период) не имеет экспорта в нашем
+//!   h2-стекe (hyper-клиент + кастомный h2-драйвер без PING-idle);
+//!   кандидат 4б/отдельного среза с проверкой поверхности (молчаливая
+//!   инертность недопустима — фиксация здесь).
+//! - Edge-разрешение эталона: корневой блок ПРИСУТСТВУЕТ, download-
+//!   блок есть, вложенного `reuse-settings` НЕТ — эталон
+//!   (@ `client.go:288-292`) подставляет `NewReuseManager(nil, …)` →
+//!   `(nil, nil)` и берёт метод-значение у nil-менеджера (латентный
+//!   паник-шел при первом диале). Наше разрешение — согласованное
+//!   НЕпаникующее прочтение: download-сторона едет на UPLOAD-аренде
+//!   (`onlyRoundTripper`-семантика `getTransport` @ `client.go:336` —
+//!   общий транспорт без права закрытия).
+//! - Примитив `aeris-xhttp-transport::xmux::XmuxManager` (иной шов —
+//!   Xray-сторона `splithttp/dialer.go`) НЕ консумируется и НЕ
+//!   меняется: семантика этого среза — клиентская (mihomo).
+//!
+//! ## TUN-путь владения
+//!
+//! Пул строится [`crate::xhttp_pool_for_node`] (одна функция —
+//! материалы клиента не дублируются с конструктором сессии) и
+//! владеется TUN-мостом (`aeris-core::tun_bridge`, пер-нодовый
+//! HashMap). Прочие точки вызова `connect_node`-семейства в 4а
+//! передают `None` (промежуточное состояние: в эталоне пул
+//! разделяется ВСЕМИ потребителями outbound — фиксация честная).
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use aeris_xhttp::SystemRng;
+use aeris_xhttp::range::Range;
+use aeris_xhttp_transport::HttpClient;
+
+use crate::ConnectError;
+
+// ===================== настройки (разбор) =====================
+
+/// Разобранный блок `reuse-settings` (семантический слой — парсинг
+/// на загрузке конфига: «мусор конфига не долбит сервер»; прецедент
+/// [`crate::xhttp_download::XHttpDownloadBlock`]).
+///
+/// Поля — паритет mihomo `ReuseConfig` @ `config.go:62-68` (5
+/// Range-полей, дефолт `"0"` = не ограничен — паритет
+/// `ParseRange(field, value, "0")` @ `config.go:361-399`) +
+/// `h-keep-alive-period` (шейп `aeris-config` `XMUX_INT_FIELDS`;
+/// Xray-поле — в mihomo аналога нет).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XmuxSettings {
+    /// `max-concurrency` — пер-записевой лимит одновременных аренд.
+    pub max_concurrency: Range,
+    /// `max-connections` — размер пула (0 = пул не растёт дальше
+    /// первой записи — семантика `shouldCreateLocked`).
+    pub max_connections: Range,
+    /// `c-max-reuse-times` — лимит повторных аренд записи.
+    pub c_max_reuse_times: Range,
+    /// `h-max-request-times` — бюджет запросов записи.
+    pub h_max_request_times: Range,
+    /// `h-max-reusable-secs` — TTL записи (секунды).
+    pub h_max_reusable_secs: Range,
+    /// `h-keep-alive-period` — h2 keep-alive период (секунды;
+    /// ДОРМАНТЕН в 4а — док модуля).
+    pub h_keep_alive_period: i64,
+}
+
+/// Ключи блока (зеркало `aeris-config` `check_xmux`:
+/// `XMUX_STRING_FIELDS` + `XMUX_INT_FIELDS`).
+const XMUX_RANGE_KEYS: [&str; 5] = [
+    "max-concurrency",
+    "max-connections",
+    "c-max-reuse-times",
+    "h-max-request-times",
+    "h-max-reusable-secs",
+];
+const XMUX_KEEP_ALIVE_KEY: &str = "h-keep-alive-period";
+
+/// Разобрать блок `reuse-settings` (значение — как есть: блок или
+/// null). Absent/null блока → `None` (нулевая форма терпима — D-66
+/// п.1; вызывающая сторона фильтрует null — прецедент шейп-гейта
+/// `aeris-config`). Присутствующий блок → fail-closed: неизвестные
+/// ключи отклоняются, типы строгие, диапазоны — паритет `ParseRange`
+/// (`"v"`/`"a-b"`/дефолт `"0"`; инверсия/негатив/мусор — отказ).
+///
+/// # Errors
+/// [`ConnectError::InvalidField`] — неизвестный ключ/тип/диапазон
+/// (путь — `prefix`, константа); [`ConnectError::XHttp`] — отказ
+/// парсера диапазонов ([`aeris_xhttp::Error::InvalidRange`]).
+pub(crate) fn parse_xmux_block(
+    value: Option<&Value>,
+    prefix: &'static str,
+) -> Result<Option<XmuxSettings>, ConnectError> {
+    let value = match value {
+        None | Some(Value::Null) => return Ok(None),
+        Some(v) => v,
+    };
+    let block = value
+        .as_object()
+        .ok_or(ConnectError::InvalidField(prefix))?;
+    for key in block.keys() {
+        let name = key.as_str();
+        if !XMUX_RANGE_KEYS.contains(&name) && name != XMUX_KEEP_ALIVE_KEY {
+            return Err(ConnectError::InvalidField(prefix));
+        }
+    }
+    let mut ranges = [Range { from: 0, to: 0 }; XMUX_RANGE_KEYS.len()];
+    for (slot, key) in XMUX_RANGE_KEYS.iter().enumerate() {
+        let raw = match block.get(*key) {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(s)) => s.clone(),
+            Some(_) => return Err(ConnectError::InvalidField(prefix)),
+        };
+        ranges[slot] = Range::parse(key, &raw, "0").map_err(ConnectError::XHttp)?;
+    }
+    let h_keep_alive_period = match block.get(XMUX_KEEP_ALIVE_KEY) {
+        None | Some(Value::Null) => 0,
+        Some(Value::Number(n)) => n.as_i64().ok_or(ConnectError::InvalidField(prefix))?,
+        Some(_) => return Err(ConnectError::InvalidField(prefix)),
+    };
+    Ok(Some(XmuxSettings {
+        max_concurrency: ranges[0],
+        max_connections: ranges[1],
+        c_max_reuse_times: ranges[2],
+        h_max_request_times: ranges[3],
+        h_max_reusable_secs: ranges[4],
+        h_keep_alive_period,
+    }))
+}
+
+// ===================== пул-ядро (семантика `ReuseManager`) =====================
+
+/// Пулируемая нога сессии (исполнитель).
+#[derive(Clone)]
+pub enum PooledLeg {
+    /// Rustls-нога: общий `HttpClient` (hyper-пул соединений +
+    /// h2-мультиплексия — механика переиспользования эталона).
+    Rustls(Arc<HttpClient>),
+    /// Reality-нога (4а — промежуточное состояние): УЧЁТ без
+    /// сохранённого туннеля (каждая операция — свежий рекорд-
+    /// туннель; сохранение + h2-мультиплексия — срез 4б).
+    Reality,
+}
+
+/// Фабрика записей пула (материалы захвачены вызывающей стороной —
+/// материалы клиента строятся ОДИН раз на ноду — [`crate::xhttp_pool_for_node`]).
+pub type PoolMaker = Arc<dyn Fn() -> Result<PooledLeg, ConnectError> + Send + Sync>;
+
+/// Запись пула (паритет `reuseEntry` @ `reuse.go:13-23`).
+struct PoolEntry {
+    id: u64,
+    leg: PooledLeg,
+    /// Активные арендаторы (паритет `openUsage`).
+    open_usage: usize,
+    /// Остаток бюджета запросов (паритет `leftRequests`; `<= 0` —
+    /// запись не выбирается).
+    left_requests: i64,
+    /// Число повторных аренд (паритет `reuseCount`).
+    reuse_count: usize,
+    /// Лимит повторных аренд записи (0 = без лимита; выбор из
+    /// диапазона НА запись — паритет `newEntryLocked`).
+    max_reuse_times: usize,
+    /// Момент неизменяемости (TTL; `None` — без TTL).
+    unreusable_at: Option<Instant>,
+}
+
+/// Состояние пула (всё под ОДНИМ мьютексом — единый порядок
+/// блокировок; пулы малы — размер ограничен `max-connections`).
+struct PoolState {
+    entries: Vec<PoolEntry>,
+    next_id: u64,
+}
+
+/// Ядро пула (один `ReuseManager`-экземпляр: upload ИЛИ download —
+/// [`XhttpPool`] держит до двух ядер — паритет `client.go:278-294`).
+struct PoolCore {
+    maker: PoolMaker,
+    /// Менеджерский выбор (ОДИН раз — паритет `NewReuseManager`:
+    /// `concurrency.Rand()`, `connections.Rand()`).
+    max_concurrency: u32,
+    max_connections: u32,
+    /// Пер-записевые диапазоны (выбор НА каждую запись — паритет
+    /// `newEntryLocked`).
+    entry_ranges: EntryRanges,
+    state: Mutex<PoolState>,
+}
+
+/// Пер-записевые диапазоны лимитов.
+struct EntryRanges {
+    c_max_reuse_times: Range,
+    h_max_request_times: Range,
+    h_max_reusable_secs: Range,
+}
+
+/// Аренда записи пула (паритет `ReuseTransport`: `Close` =
+/// `release`, НЕ закрытие транспорта — `reuse.go:45-51`). Дроп
+/// гварда = release записи.
+pub struct PoolGuard {
+    pool: Arc<XhttpPool>,
+    download: bool,
+    id: u64,
+    /// Клон ноги (гвард держит исполнителя живым до своего дропа —
+    /// паритет: `CloseTransport` закрывает idle-соединения, активные
+    /// запросы живут).
+    leg: PooledLeg,
+}
+
+impl PoolGuard {
+    /// Пулируемая нога аренды.
+    #[must_use]
+    pub fn leg(&self) -> &PooledLeg {
+        &self.leg
+    }
+}
+
+impl Drop for PoolGuard {
+    fn drop(&mut self) {
+        self.pool.release(self.download, self.id);
+    }
+}
+
+impl PoolCore {
+    fn new(settings: &XmuxSettings, maker: PoolMaker) -> Result<Self, ConnectError> {
+        let mut rng = SystemRng;
+        // Менеджерский выбор — ОДИН раз (паритет `NewReuseManager`).
+        let max_concurrency = settings
+            .max_concurrency
+            .rand(&mut rng)
+            .map_err(ConnectError::XHttp)?;
+        let max_connections = settings
+            .max_connections
+            .rand(&mut rng)
+            .map_err(ConnectError::XHttp)?;
+        Ok(Self {
+            maker,
+            max_concurrency,
+            max_connections,
+            entry_ranges: EntryRanges {
+                c_max_reuse_times: settings.c_max_reuse_times,
+                h_max_request_times: settings.h_max_request_times,
+                h_max_reusable_secs: settings.h_max_reusable_secs,
+            },
+            state: Mutex::new(PoolState {
+                entries: Vec::new(),
+                next_id: 0,
+            }),
+        })
+    }
+
+    /// `GetTransport`-паритет (@ `reuse.go:196-225`).
+    fn acquire(&self) -> Result<(u64, PooledLeg), ConnectError> {
+        let now = Instant::now();
+        let mut state = self.lock_state();
+        Self::cleanup(&mut state, now);
+        // shouldCreateLocked (@ `reuse.go:167-175`): пул пуст ИЛИ
+        // не полон (`max_connections > 0` — иначе НЕ создавать).
+        let mut chosen = None;
+        let should_create = state.entries.is_empty()
+            || (self.max_connections > 0 && state.entries.len() < self.max_connections as usize);
+        if !should_create {
+            chosen = Self::pick(&mut state, now, self.max_concurrency);
+        }
+        let reused = chosen.is_some();
+        let id = match chosen {
+            Some(id) => id,
+            None => {
+                // Фабрика — под блокировкой (паритет: `m.maker()`
+                // внутри `mu` @ `reuse.go:211`); построение клиента —
+                // не сетевой I/O.
+                let leg = (self.maker)()?;
+                self.create_entry(&mut state, leg, now)?
+            }
+        };
+        // Счётчики аренды (паритет :215-222).
+        let entry = state
+            .entries
+            .iter_mut()
+            .find(|e| e.id == id)
+            .expect("entry id from this scope");
+        if reused {
+            entry.reuse_count += 1;
+        }
+        entry.open_usage += 1;
+        if entry.left_requests > 0 {
+            entry.left_requests -= 1;
+        }
+        let leg = entry.leg.clone();
+        Ok((id, leg))
+    }
+
+    /// `release`-паритет (@ `reuse.go:122-140`): возврат записи;
+    /// если последний арендатор И лимиты выбраны — закрытие.
+    fn release(&self, id: u64) {
+        let now = Instant::now();
+        let mut state = self.lock_state();
+        let Some(pos) = state.entries.iter().position(|e| e.id == id) else {
+            return;
+        };
+        let entry = &mut state.entries[pos];
+        entry.open_usage = entry.open_usage.saturating_sub(1);
+        if entry.open_usage == 0
+            && (entry.left_requests <= 0
+                || (entry.max_reuse_times > 0 && entry.reuse_count >= entry.max_reuse_times)
+                || entry.unreusable_at.is_some_and(|at| now > at))
+        {
+            state.entries.remove(pos);
+        }
+    }
+
+    /// `cleanupLocked`-паритет (@ `reuse.go:103-120`): исчерпанные
+    /// (при нуле аренд) и просроченные (при нуле аренд) записи —
+    /// закрыть (удалить; дроп ноги = закрытие соединений).
+    fn cleanup(state: &mut PoolState, now: Instant) {
+        state.entries.retain(|e| {
+            if e.open_usage != 0 {
+                return true;
+            }
+            if e.left_requests <= 0 {
+                return false;
+            }
+            !e.unreusable_at.is_some_and(|at| now > at)
+        });
+    }
+
+    /// `pickLocked`-паритет (@ `reuse.go:142-165`): наименее
+    /// загруженная допустимая запись.
+    fn pick(state: &mut PoolState, now: Instant, max_concurrency: u32) -> Option<u64> {
+        let mut best: Option<(u64, usize)> = None;
+        for entry in state.entries.iter_mut() {
+            if entry.left_requests <= 0 {
+                continue;
+            }
+            if entry.max_reuse_times > 0 && entry.reuse_count >= entry.max_reuse_times {
+                continue;
+            }
+            if entry.unreusable_at.is_some_and(|at| now > at) {
+                continue;
+            }
+            if max_concurrency > 0 && entry.open_usage >= max_concurrency as usize {
+                continue;
+            }
+            match best {
+                Some((_, usage)) if usage <= entry.open_usage => {}
+                _ => best = Some((entry.id, entry.open_usage)),
+            }
+        }
+        best.map(|(id, _)| id)
+    }
+
+    /// `newEntryLocked`-паритет (@ `reuse.go:177-194`): пер-записевые
+    /// выборы диапазонов (дефолты: бюджет `1<<30-1`, без TTL, без
+    /// лимита повторных).
+    fn create_entry(
+        &self,
+        state: &mut PoolState,
+        leg: PooledLeg,
+        now: Instant,
+    ) -> Result<u64, ConnectError> {
+        let mut rng = SystemRng;
+        let left_requests = if self.entry_ranges.h_max_request_times.to > 0 {
+            i64::from(
+                self.entry_ranges
+                    .h_max_request_times
+                    .rand(&mut rng)
+                    .map_err(ConnectError::XHttp)?,
+            )
+        } else {
+            (1_i64 << 30) - 1
+        };
+        let unreusable_at = if self.entry_ranges.h_max_reusable_secs.to > 0 {
+            let secs = self
+                .entry_ranges
+                .h_max_reusable_secs
+                .rand(&mut rng)
+                .map_err(ConnectError::XHttp)?;
+            Some(now + Duration::from_secs(u64::from(secs)))
+        } else {
+            None
+        };
+        let max_reuse_times = if self.entry_ranges.c_max_reuse_times.to > 0 {
+            self.entry_ranges
+                .c_max_reuse_times
+                .rand(&mut rng)
+                .map_err(ConnectError::XHttp)? as usize
+        } else {
+            0
+        };
+        let id = state.next_id;
+        state.next_id += 1;
+        state.entries.push(PoolEntry {
+            id,
+            leg,
+            open_usage: 0,
+            left_requests,
+            reuse_count: 0,
+            max_reuse_times,
+            unreusable_at,
+        });
+        Ok(id)
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, PoolState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Размер пула (тесты/диагностика).
+    #[cfg(test)]
+    fn pool_len(&self) -> usize {
+        self.lock_state().entries.len()
+    }
+}
+
+/// Пул ног ноды: upload-ядро + опциональное download-ядро (паритет
+/// `uploadManager`/`downloadManager` @ `client.go:242-243`).
+///
+/// Владение — вызывающая сторона (решение владельца «владелец-
+/// вызывающий»): TUN-мост держит пер-нодовый `Arc<XhttpPool>`;
+/// сессия берёт аренду на время жизни.
+pub struct XhttpPool {
+    upload: PoolCore,
+    download: Option<PoolCore>,
+}
+
+impl XhttpPool {
+    /// Собрать пул ноды (менеджерские выборы — ОДИН раз — паритет
+    /// `NewReuseManager`).
+    ///
+    /// # Errors
+    /// [`ConnectError::XHttp`] — отказ CSPRNG/диапазонов.
+    pub fn new(
+        settings: &XmuxSettings,
+        upload_maker: PoolMaker,
+        download: Option<(&XmuxSettings, PoolMaker)>,
+    ) -> Result<Self, ConnectError> {
+        let upload = PoolCore::new(settings, upload_maker)?;
+        let download = match download {
+            Some((dsettings, dmaker)) => Some(PoolCore::new(dsettings, dmaker)?),
+            None => None,
+        };
+        Ok(Self { upload, download })
+    }
+
+    /// Аренда upload-ноги (паритет `client.makeTransport =
+    /// uploadManager.GetTransport` @ `client.go:283`).
+    ///
+    /// # Errors
+    /// Ошибки фабрики записей / CSPRNG.
+    pub fn acquire_upload(pool: &Arc<Self>) -> Result<PoolGuard, ConnectError> {
+        let (id, leg) = pool.upload.acquire()?;
+        Ok(PoolGuard {
+            pool: Arc::clone(pool),
+            download: false,
+            id,
+            leg,
+        })
+    }
+
+    /// Аренда download-ноги: `None` — вложенного пула НЕТ (download-
+    /// сторона едет на upload-аренде — `onlyRoundTripper`-семантика
+    /// `getTransport` @ `client.go:336`; edge-разрешение — док модуля).
+    ///
+    /// # Errors
+    /// Ошибки фабрики записей / CSPRNG.
+    pub fn acquire_download(pool: &Arc<Self>) -> Result<Option<PoolGuard>, ConnectError> {
+        let Some(core) = pool.download.as_ref() else {
+            return Ok(None);
+        };
+        let (id, leg) = core.acquire()?;
+        Ok(Some(PoolGuard {
+            pool: Arc::clone(pool),
+            download: true,
+            id,
+            leg,
+        }))
+    }
+
+    fn release(&self, download: bool, id: u64) {
+        // Гвард download-стороны создаётся ТОЛЬКО при наличии ядра
+        // (`acquire_download` → `Ok(None)` иначе) — ветка `None`
+        // защитная (нечего releases-ить).
+        let core: &PoolCore = if download {
+            match self.download.as_ref() {
+                Some(core) => core,
+                None => return,
+            }
+        } else {
+            &self.upload
+        };
+        core.release(id);
+    }
+}
+
+impl Drop for XhttpPool {
+    fn drop(&mut self) {
+        // Close-паритет (`Client.Close` → `manager.Close` → закрытие
+        // записей @ `reuse.go:89-101`): дроп записей = закрытие
+        // соединений (HttpClient drop).
+        self.upload
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .clear();
+        if let Some(download) = self.download.as_mut() {
+            download
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .clear();
+        }
+    }
+}
+
+// ===================== тесты =====================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings() -> XmuxSettings {
+        XmuxSettings {
+            max_concurrency: Range { from: 0, to: 0 },
+            max_connections: Range { from: 0, to: 0 },
+            c_max_reuse_times: Range { from: 0, to: 0 },
+            h_max_request_times: Range { from: 0, to: 0 },
+            h_max_reusable_secs: Range { from: 0, to: 0 },
+            h_keep_alive_period: 0,
+        }
+    }
+
+    fn fixed(from: u32, to: u32) -> Range {
+        Range { from, to }
+    }
+
+    /// Фабрика-заглушка (реальность — учёт без исполнителя).
+    fn reality_maker() -> PoolMaker {
+        Arc::new(|| Ok(PooledLeg::Reality))
+    }
+
+    fn pool(settings: &XmuxSettings) -> Arc<XhttpPool> {
+        Arc::new(XhttpPool::new(settings, reality_maker(), None).expect("pool"))
+    }
+
+    // ---- разбор блока ----
+
+    #[test]
+    fn parse_absent_and_null_forms() {
+        assert_eq!(
+            parse_xmux_block(None, "p").expect("none"),
+            None,
+            "absent = не задан"
+        );
+        assert_eq!(
+            parse_xmux_block(Some(&Value::Null), "p").expect("null"),
+            None,
+            "явный null = НЕ задан (D-66 п.1)"
+        );
+    }
+
+    #[test]
+    fn parse_empty_block_all_defaults() {
+        let block = serde_json::json!({});
+        let parsed = parse_xmux_block(Some(&block), "p")
+            .expect("empty block")
+            .expect("some");
+        assert_eq!(parsed.max_concurrency, fixed(0, 0));
+        assert_eq!(parsed.max_connections, fixed(0, 0));
+        assert_eq!(parsed.c_max_reuse_times, fixed(0, 0));
+        assert_eq!(parsed.h_max_request_times, fixed(0, 0));
+        assert_eq!(parsed.h_max_reusable_secs, fixed(0, 0));
+        assert_eq!(parsed.h_keep_alive_period, 0);
+    }
+
+    #[test]
+    fn parse_single_and_range_values() {
+        let block = serde_json::json!({
+            "max-concurrency": "4",
+            "max-connections": "2-8",
+            "c-max-reuse-times": "3",
+            "h-max-request-times": "0",
+            "h-max-reusable-secs": "60",
+            "h-keep-alive-period": 30
+        });
+        let parsed = parse_xmux_block(Some(&block), "p")
+            .expect("block")
+            .expect("some");
+        assert_eq!(parsed.max_concurrency, fixed(4, 4));
+        assert_eq!(parsed.max_connections, fixed(2, 8));
+        assert_eq!(parsed.c_max_reuse_times, fixed(3, 3));
+        assert_eq!(parsed.h_max_request_times, fixed(0, 0));
+        assert_eq!(parsed.h_max_reusable_secs, fixed(60, 60));
+        assert_eq!(parsed.h_keep_alive_period, 30);
+    }
+
+    #[test]
+    fn parse_null_fields_are_defaults() {
+        let block = serde_json::json!({
+            "max-concurrency": null,
+            "h-keep-alive-period": null
+        });
+        let parsed = parse_xmux_block(Some(&block), "p")
+            .expect("block")
+            .expect("some");
+        assert_eq!(parsed.max_concurrency, fixed(0, 0));
+        assert_eq!(parsed.h_keep_alive_period, 0);
+    }
+
+    #[test]
+    fn parse_rejects_unknown_keys_and_types() {
+        let unknown = serde_json::json!({ "max-conn": "4" });
+        assert!(parse_xmux_block(Some(&unknown), "p").is_err());
+        let wrong_type = serde_json::json!({ "max-concurrency": 4 });
+        assert!(parse_xmux_block(Some(&wrong_type), "p").is_err());
+        let wrong_keep_alive = serde_json::json!({ "h-keep-alive-period": "30" });
+        assert!(parse_xmux_block(Some(&wrong_keep_alive), "p").is_err());
+        let not_a_block = serde_json::json!("x");
+        assert!(parse_xmux_block(Some(&not_a_block), "p").is_err());
+    }
+
+    #[test]
+    fn parse_rejects_malformed_ranges() {
+        for bad in ["1-2-3", "a", "-5", "10-5", "4294967296"] {
+            let block = serde_json::json!({ "max-concurrency": bad });
+            assert!(
+                parse_xmux_block(Some(&block), "p").is_err(),
+                "range {bad:?} должен отклоняться (паритет ParseRange)"
+            );
+        }
+    }
+
+    // ---- пул-семантика (зеркало `reuse_test.go`) ----
+
+    #[test]
+    fn pool_reuses_entry_when_capacity_allows() {
+        // max_connections=0 → shouldCreate: только при пустом пуле;
+        // вторая аренда — ПОВТОРНОЕ использование записи (паритет
+        // reuse_test.go «same transport to be reused»).
+        let p = pool(&settings());
+        let g1 = XhttpPool::acquire_upload(&p).expect("acquire 1");
+        let id1 = g1.id;
+        drop(g1);
+        let g2 = XhttpPool::acquire_upload(&p).expect("acquire 2");
+        assert_eq!(g2.id, id1, "вторая аренда — та же запись");
+        drop(g2);
+    }
+
+    #[test]
+    fn pool_respects_c_max_reuse_times() {
+        // Лимит повторных аренд = 2: записи уходят после 2
+        // повторных использований (паритет «new transport after
+        // c-max-reuse-times limit»).
+        let mut s = settings();
+        s.c_max_reuse_times = fixed(2, 2);
+        let p = pool(&s);
+        let g1 = XhttpPool::acquire_upload(&p).expect("a1");
+        let id1 = g1.id;
+        drop(g1); // release: reuse_count=0 → запись остаётся
+        let g2 = XhttpPool::acquire_upload(&p).expect("a2");
+        assert_eq!(g2.id, id1);
+        drop(g2); // reuse_count=1 → остаётся (1 < 2)
+        let g3 = XhttpPool::acquire_upload(&p).expect("a3");
+        assert_eq!(g3.id, id1);
+        drop(g3); // reuse_count=2 → лимит выбран → ЗАКРЫТИЕ
+        assert_eq!(p.upload.pool_len(), 0, "запись закрыта при release");
+        let g4 = XhttpPool::acquire_upload(&p).expect("a4");
+        assert_ne!(g4.id, id1, "после лимита — новая запись");
+        drop(g4);
+    }
+
+    #[test]
+    fn pool_respects_h_max_request_times_budget() {
+        // Бюджет запросов = 1: после аренды запись исчерпана
+        // (left_requests=0) → при release ЗАКРЫТИЕ (последний
+        // арендатор + left<=0).
+        let mut s = settings();
+        s.h_max_request_times = fixed(1, 1);
+        let p = pool(&s);
+        let g1 = XhttpPool::acquire_upload(&p).expect("a1");
+        let id1 = g1.id;
+        drop(g1);
+        assert_eq!(p.upload.pool_len(), 0, "исчерпанная запись закрыта");
+        let g2 = XhttpPool::acquire_upload(&p).expect("a2");
+        assert_ne!(g2.id, id1);
+        drop(g2);
+    }
+
+    #[test]
+    fn pool_entry_ttl_expiry() {
+        // TTL = 1с: запись просрочена → cleanup закрывает её при
+        // нуле аренд.
+        let mut s = settings();
+        s.h_max_reusable_secs = fixed(1, 1);
+        let p = pool(&s);
+        let g1 = XhttpPool::acquire_upload(&p).expect("a1");
+        let id1 = g1.id;
+        drop(g1);
+        std::thread::sleep(Duration::from_millis(1100));
+        let g2 = XhttpPool::acquire_upload(&p).expect("a2");
+        assert_ne!(g2.id, id1, "просроченная запись не выбирается");
+        drop(g2);
+    }
+
+    #[test]
+    fn pool_max_connections_grows_then_reuses() {
+        // max_connections=2: первые две аренды — НОВЫЕ записи
+        // (shouldCreate: пул не полон); третья — ПОВТОРНОЕ
+        // использование (наименее загруженная допустимая).
+        let mut s = settings();
+        s.max_connections = fixed(2, 2);
+        let p = pool(&s);
+        let g1 = XhttpPool::acquire_upload(&p).expect("a1");
+        let g2 = XhttpPool::acquire_upload(&p).expect("a2");
+        assert_ne!(g1.id, g2.id, "пул растёт до max_connections");
+        assert_eq!(p.upload.pool_len(), 2);
+        let id1 = g1.id;
+        drop(g1);
+        let g3 = XhttpPool::acquire_upload(&p).expect("a3");
+        assert!(
+            g3.id == id1 || g3.id == g2.id,
+            "третья аренда — переиспользование"
+        );
+        drop((g2, g3));
+    }
+
+    #[test]
+    fn pool_per_entry_concurrency_forces_new_entry() {
+        // max_concurrency=1: занятая запись не выбирается → новая
+        // запись (паритет pickLocked: openUsage >= maxConcurrency
+        // → skip).
+        let mut s = settings();
+        s.max_concurrency = fixed(1, 1);
+        let p = pool(&s);
+        let g1 = XhttpPool::acquire_upload(&p).expect("a1");
+        let g2 = XhttpPool::acquire_upload(&p).expect("a2");
+        assert_ne!(g1.id, g2.id, "занятая запись не переиспользуется");
+        drop((g1, g2));
+    }
+
+    #[test]
+    fn pool_guard_outliving_local_handle_is_safe() {
+        // Close-паритет (`Client.Close` → `manager.Close` @
+        // `reuse.go:89-101`): дроп пула закрывает записи. Гвард
+        // держит `Arc<XhttpPool>` — пул жив до дропа гварда;
+        // порядок «локальный хендл → гвард» безопасен (записи
+        // закрываются последним дропом; гонки блокировок нет).
+        let p = pool(&settings());
+        let g1 = XhttpPool::acquire_upload(&p).expect("a1");
+        assert_eq!(p.upload.pool_len(), 1);
+        drop(p); // локальный хендл отпущен — пул жив (гвард)
+        drop(g1); // последний Arc — Drop пула закрывает записи
+    }
+
+    #[test]
+    fn pool_download_core_independent() {
+        // Два ядра (upload/download — паритет двух менеджеров):
+        // аренды независимы.
+        let s = settings();
+        let p = Arc::new(
+            XhttpPool::new(&s, reality_maker(), Some((&s, reality_maker()))).expect("pool"),
+        );
+        let up = XhttpPool::acquire_upload(&p).expect("up");
+        let down = XhttpPool::acquire_download(&p)
+            .expect("down")
+            .expect("download core");
+        assert_eq!(p.upload.pool_len(), 1);
+        assert_eq!(p.download.as_ref().expect("core").pool_len(), 1);
+        drop((up, down));
+        // Без download-ядра — честный None (onlyRoundTripper-семантика).
+        let p2 = pool(&s);
+        assert!(XhttpPool::acquire_download(&p2).expect("none").is_none());
+    }
+
+    #[test]
+    fn pool_pooled_leg_reality_variant() {
+        // Reality-нога (4а): учёт без исполнителя — нога без данных.
+        let p = pool(&settings());
+        let g = XhttpPool::acquire_upload(&p).expect("acquire");
+        assert!(matches!(g.leg(), PooledLeg::Reality));
+        drop(g);
+    }
+}

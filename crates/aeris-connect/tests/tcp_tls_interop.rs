@@ -228,6 +228,7 @@ async fn connect_node_vless_over_tls_against_real_xray() {
         mkcp_opts: None,
         xhttp_opts: None,
         xhttp_download: None,
+        xhttp_reuse: None,
         alpn: None,
         dial: aeris_connect::DialOptions::default(),
         smux: None,
@@ -242,7 +243,7 @@ async fn connect_node_vless_over_tls_against_real_xray() {
 
     let mut session = tokio::time::timeout(
         Duration::from_secs(30),
-        connect_node(&spec, &transport, tls_config, None),
+        connect_node(&spec, &transport, tls_config, None, None),
     )
     .await
     .expect("connect_node within timeout")
@@ -416,7 +417,7 @@ async fn connect_from_config_file_against_real_xray() {
     let transport = default_transport().expect("default transport");
     let mut session = tokio::time::timeout(
         Duration::from_secs(30),
-        connect_node(&spec, &transport, tls_config, None),
+        connect_node(&spec, &transport, tls_config, None, None),
     )
     .await
     .expect("connect_node within timeout")
@@ -586,6 +587,7 @@ async fn connect_with_grease_client_hello_against_real_xray() {
         mkcp_opts: None,
         xhttp_opts: None,
         xhttp_download: None,
+        xhttp_reuse: None,
         alpn: None,
         dial: aeris_connect::DialOptions::default(),
         smux: None,
@@ -601,7 +603,7 @@ async fn connect_with_grease_client_hello_against_real_xray() {
     let payload = b"hello via grease profile";
     let mut session = tokio::time::timeout(
         Duration::from_secs(30),
-        connect_node(&spec, &transport, tls_config, None),
+        connect_node(&spec, &transport, tls_config, None, None),
     )
     .await
     .expect("connect_node within timeout")

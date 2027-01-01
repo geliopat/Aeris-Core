@@ -598,9 +598,14 @@ impl SmuxDialer {
                     // Дедлайн паритета TCPTimeout на весь диал
                     // underlying-сессии (транспорт + VLESS-заголовок).
                     let session = tokio::time::timeout(deadline, async {
-                        let stream = dial_node_stream(&spec, &transport, &tls, resolver.as_ref())
-                            .await
-                            .map_err(|err| io::Error::other(err.to_string()))?;
+                        // 4а: XMUX-пул ноды в underlying-фабрику
+                        // smux НЕ протакивается (промежуточное
+                        // состояние — док [`crate::xhttp_pool`];
+                        // снятие — отдельный подрез).
+                        let stream =
+                            dial_node_stream(&spec, &transport, &tls, resolver.as_ref(), None)
+                                .await
+                                .map_err(|err| io::Error::other(err.to_string()))?;
                         // 12-49C P5: шифрование ПОВЕРХ результата
                         // транспорта (порядок паритета — до VLESS-
                         // обмена; underlying-диал ноды).
@@ -733,10 +738,18 @@ impl SmuxDialer {
                     let stream = tokio::time::timeout(deadline, async {
                         // 1. PLAIN-диал несущего (стек ноды-несущего;
                         //    таргет = эндпоинт внешней ноды — запечён).
-                        let carrier_session =
-                            connect_node(&carrier_spec, &transport, tls_carrier, resolver.as_ref())
-                                .await
-                                .map_err(|err| io::Error::other(err.to_string()))?;
+                        //    4а: XMUX-пул в underlying-фабрику smux
+                        //    НЕ протакивается (промежуточное
+                        //    состояние — док [`crate::xhttp_pool`]).
+                        let carrier_session = connect_node(
+                            &carrier_spec,
+                            &transport,
+                            tls_carrier,
+                            resolver.as_ref(),
+                            None,
+                        )
+                        .await
+                        .map_err(|err| io::Error::other(err.to_string()))?;
                         // 2. Сессия несущего как CarriedStream (мостовой
                         //    адаптер — Why-мост док-модуля: многошаговые
                         //    будущие VLESS-половин).

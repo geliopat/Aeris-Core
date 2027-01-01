@@ -381,7 +381,7 @@ async fn connect_with_retry(
     while session.is_none() && Instant::now() < deadline {
         match timeout(
             Duration::from_secs(20),
-            connect_node(spec, &transport, Arc::clone(&tls), None),
+            connect_node(spec, &transport, Arc::clone(&tls), None, None),
         )
         .await
         {

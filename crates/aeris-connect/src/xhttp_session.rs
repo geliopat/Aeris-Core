@@ -40,10 +40,20 @@
 //!   хендла. Профиль h2 — текущая дисциплина сессионного пути
 //!   (`with_tls_config` → профиль не резолвится; расхождение с
 //!   single-exchange формами — существующее, вне scope среза).
-//! - XMUX `reuse-settings` — XMUX-развилка (решение владельца 01.01
-//!   «2а сейчас, развилка позже»): блок отклоняется на разборе
-//!   `parse_xhttp_opts` (честный — молчаливый игнор солгал бы о
-//!   поведении).
+//! - XMUX `reuse-settings` — проведён (паритет-фоллоу-аут 4а —
+//!   решение владельца 01.01 «A — полный паритет»): пул ног ноды
+//!   ([`crate::xhttp_pool`], семантика mihomo `ReuseManager`)
+//!   передаётся в сессию опциональным параметром (владение —
+//!   вызывающая сторона; TUN-мост — пер-нодовый). Аренда ноги — на
+//!   время жизни сессии (дроп сессии = release записи — паритет
+//!   `ReuseTransport.Close` @ `reuse.go:45-51`: возврат, НЕ
+//!   закрытие). Промежуточное состояние 4а (честная фиксация — док
+//!   [`crate::xhttp_pool`]): REALITY-нога — аренда через УЧЁТ
+//!   (лимиты/счётчики/TTL — ТОЧНО эталон), туннель свежий на
+//!   операцию (сохранение + h2-мультиплексия — срез 4б);
+//!   `h-keep-alive-period` дормантен; при отсутствии вложенного
+//!   `reuse-settings` download-сторона едет на upload-аренде
+//!   (`onlyRoundTripper`-семантика @ `client.go:336`).
 //! - Download-стриминг (`download-settings`) — ВОТКНУТ (паритет-
 //!   фоллоу-аут 2а): нисходящий GET сессии уходит на download-адрес,
 //!   аплинк (POST stream-up / POST-цикл packet-up) — на основной
@@ -81,14 +91,15 @@ use aeris_xhttp::request::{
     prepare_download_request, prepare_packet_request, prepare_stream_request,
 };
 use aeris_xhttp::{PreparedRequest, RequestTarget, SystemRng, XHttpOptions, XHttpSettings};
+use aeris_xhttp_transport::HttpClient;
 use aeris_xhttp_transport::client::build_h2_request;
 use aeris_xhttp_transport::h2_chromium::{
     H2Downlink, h2_exchange_with_profile, h2_open_with_profile,
     h2_uplink_fire_and_forget_with_profile, prepared_body,
 };
 use aeris_xhttp_transport::stream::UplinkGuard;
-use aeris_xhttp_transport::{HttpClient, HttpClientConfig};
 
+use crate::xhttp_pool::{PoolGuard, PooledLeg, XhttpPool};
 use crate::{ConnectError, NodeResolver, NodeSpec};
 
 /// Дедлайн открытия сессии (ответ-заголовки) — паритет
@@ -122,6 +133,15 @@ pub struct XhttpSession {
     /// Задачи-помпы/POST-цикл (дроп сессии — abort: паритет
     /// `Conn.Close` = отмена запросов).
     tasks: Vec<JoinHandle<()>>,
+    /// Пул-аренда основной ноги (паритет-фоллоу-аут 4а): дроп
+    /// сессии = release записи ([`PoolGuard`]; возврат, НЕ
+    /// закрытие — `ReuseTransport.Close` @ `reuse.go:45-51`).
+    /// `None` — пул не запрошен (дисциплина прежняя).
+    _pool_guard: Option<PoolGuard>,
+    /// Пул-аренда download-ядра (4а): `None` — вложенного пула нет
+    /// (download-сторона на upload-аренде — отдельной аренды нет;
+    /// `onlyRoundTripper`-семантика @ `client.go:336`).
+    _download_guard: Option<PoolGuard>,
 }
 
 impl XhttpSession {
@@ -435,12 +455,12 @@ impl PacketUpAccumulator {
 /// вызывающей стороной. Профиль h2 — `None` (дисциплина сессионного
 /// пути: `with_tls_config` профиль не резолвится — расхождение с
 /// single-exchange формами существующее, вне scope среза).
-/// `Rustls` — в боксе: `HttpClient` крупен (гипер-клиент + rustls-
-/// конфиг), а исполнителей в сессии не более ДВУХ (основная и
-/// download-стороны); бокс снимает паразитную разницу размеров
-/// вариантов, индукция же дешёва (ноги строятся РАЗ-ДВА на сессию).
+/// `Rustls` — в `Arc`: пулируемая нога (паритет-фоллоу-аут 4а) —
+/// запись пула держит `Arc<HttpClient>`; сессия/POST-цикл клонируют
+/// ссылку (аренда пула — до дропа сессии; гонка «освободили запись,
+/// а клиент ещё жив» безопасна: `Arc` держит исполнителя).
 enum LegBackend {
-    Rustls(Box<HttpClient>),
+    Rustls(Arc<HttpClient>),
     Reality(aeris_reality::RealityConfig),
 }
 
@@ -775,18 +795,34 @@ fn build_session_id(mode: Mode, settings: &XHttpSettings) -> Result<String, Conn
 /// отдельный таргет/настройки/исполнитель для нисходящего GET;
 /// аплинк — на основной стороне (топологии — док модуля).
 ///
+/// `pool` — пул ног ноды (паритет-фоллоу-аут 4а — mihomo
+/// `NewClient` @ `vless.go:923`): сессия берёт АРЕНДУ записи на
+/// время жизни (дроп сессии = release — паритет
+/// `ReuseTransport.Close` @ `reuse.go:45-51`). Rustls-нога —
+/// `HttpClient` из записи пула (переиспользование соединений
+/// между сессиями — механика hyper-пула); REALITY-нога (4а —
+/// промежуточное состояние): аренда через УЧЁТ, туннель свежий на
+/// операцию (сохранение + h2-мультиплексия — срез 4б; док модуля
+/// [`crate::xhttp_pool`]). Download-сторона: вложенное ядро пула —
+/// отдельная аренда; ИНАЧЕ — разделение upload-аренды без права
+/// закрытия (`onlyRoundTripper`-семантика `getTransport` @
+/// `client.go:336`). `None` — пул не запрошен (дисциплина прежняя:
+/// свежие исполнители).
+///
 /// # Errors
 /// [`ConnectError::XHttp`] — валидация опций/wire-формат/открытие
 /// обмена; [`ConnectError::Unsupported`] — stream-one+download,
 /// download `tls: false`; [`ConnectError::Resolve`] — резолв
 /// сервера (шов/система, семья — `prefer.select`);
 /// [`ConnectError::Reality`] — хендшейк рекорд-ноги (паритет-
-/// фоллоу-аут 3).
+/// фоллоу-аут 3); [`ConnectError::XHttp`] — фабрика записей пула
+/// (паритет-фоллоу-аут 4а).
 pub async fn connect_xhttp_session(
     spec: &NodeSpec,
     tls: Arc<ClientConfig>,
     options: &XHttpOptions,
     node_resolver: Option<&NodeResolver>,
+    pool: Option<Arc<XhttpPool>>,
 ) -> Result<XhttpSession, ConnectError> {
     // 1. Валидация опций ДО сети (мусор конфига не долбит сервер).
     let settings = XHttpSettings::try_new(options).map_err(ConnectError::XHttp)?;
@@ -853,27 +889,67 @@ pub async fn connect_xhttp_session(
         scheme: "https".to_owned(),
         host: addr.to_string(),
     };
-    // 8. Исполнитель основной стороны. REALITY (паритет-фоллоу-аут 3):
-    //    рекорд-памп — КАЖДАЯ нога поднимает НОВОЕ TCP-соединение к
+    // 8. Исполнитель основной стороны. Пул-аренда (паритет-
+    //    фоллоу-аут 4а): запись пула — на время жизни сессии
+    //    (дроп = release — паритет `ReuseTransport.Close` @
+    //    `reuse.go:45-51`). REALITY (паритет-фоллоу-аут 3): рекорд-
+    //    памп — КАЖДАЯ нога поднимает НОВОЕ TCP-соединение к
     //    таргету и оборачивает туннелем рекорд-слоя (паритет обёртки
     //    на уровне соединения эталона); rustls-клиент НЕ строится —
     //    ноги его не используют (честная ресурсная дисциплина;
     //    публичная сигнатура не меняется — `tls` инертен для reality-
-    //    сессий). Иначе — текущая дисциплина сессии (паритет
-    //    `connect_xhttp`: alpn/fingerprint/SNI).
+    //    сессий). Пул (4а — промежуточное состояние): аренда через
+    //    УЧЁТ (лимиты/счётчики/TTL — ТОЧНО эталон), туннель свежий
+    //    на операцию (сохранение + h2-мультиплексия — срез 4б; док
+    //    [`crate::xhttp_pool`]). Иначе — текущая дисциплина сессии
+    //    (паритет `connect_xhttp`: alpn/fingerprint/SNI); пул —
+    //    аренда rustls-ноги из записи (гипер мультиплексит h2-стримы
+    //    по пулу соединений — механика переиспользования эталона).
+    let mut pool_guard: Option<PoolGuard> = None;
+    // Клиент rustls-основной ноги (если нога — rustls): источник
+    // РАЗДЕЛЯЕМОЙ аренды download-стороны (`onlyRoundTripper` @
+    // `client.go:336` — тот же исполнитель без права закрытия).
+    let mut upload_client: Option<Arc<HttpClient>> = None;
     let backend = match reality_config.as_ref() {
-        Some(config) => LegBackend::Reality(config.clone()),
-        None => {
-            let config = HttpClientConfig {
-                alpn: vec!["h2".to_owned(), "http/1.1".to_owned()],
-                server_name: spec.server_name.clone(),
-                timeout_secs: Some(30),
-                fingerprint: spec.fingerprint.clone(),
-            };
-            LegBackend::Rustls(Box::new(
-                HttpClient::with_tls_config(config, (*tls).clone()).map_err(ConnectError::XHttp)?,
-            ))
+        Some(config) => {
+            if let Some(p) = pool.as_ref() {
+                pool_guard = Some(XhttpPool::acquire_upload(p)?);
+            }
+            LegBackend::Reality(config.clone())
         }
+        None => match pool.as_ref() {
+            Some(p) => {
+                let guard = XhttpPool::acquire_upload(p)?;
+                match guard.leg() {
+                    PooledLeg::Rustls(client) => {
+                        // Клон — ДО передачи гварда в сессию
+                        // (аренда держится гвардом; клиент живёт
+                        // на `Arc` до его дропа).
+                        let client = Arc::clone(client);
+                        upload_client = Some(Arc::clone(&client));
+                        pool_guard = Some(guard);
+                        LegBackend::Rustls(client)
+                    }
+                    // Пул строится ИЗ ТОЙ ЖЕ спеки
+                    // (`xhttp_pool_for_node`): reality-флаг совпадает
+                    // — ветка недостижима (защитная — fail-closed).
+                    PooledLeg::Reality => {
+                        return Err(ConnectError::InvalidField(
+                            "xhttp pool leg type (pool built from the same node spec)",
+                        ));
+                    }
+                }
+            }
+            None => {
+                let config = crate::xhttp_upload_http_config(spec);
+                let client = Arc::new(
+                    HttpClient::with_tls_config(config, (*tls).clone())
+                        .map_err(ConnectError::XHttp)?,
+                );
+                upload_client = Some(Arc::clone(&client));
+                LegBackend::Rustls(client)
+            }
+        },
     };
     // 9. Download-сторона (2а): таргет + настройки + исполнитель —
     //    `None` → обе стороны на основном адресе (форма прежняя).
@@ -882,6 +958,8 @@ pub async fn connect_xhttp_session(
     //    `vless.go:771`); rustls-клиент download-стороны НЕ строится
     //    (ноги — рекорд-памп; trust-поля/SNI — поверхность
     //    rustls-хендшейка, рекорд-хендшейк их не использует).
+    //    Пул-аренда вложенного ядра (4а) — до дропа сессии.
+    let mut download_guard: Option<PoolGuard> = None;
     let download = match ds {
         None => None,
         Some(ds) => {
@@ -918,55 +996,67 @@ pub async fn connect_xhttp_session(
             };
             let download_settings =
                 XHttpSettings::try_new(&download_opts).map_err(ConnectError::XHttp)?;
-            // Исполнитель: REALITY — РОДИТЕЛЬСКАЯ конфигурация рекорда
-            // (см. шаг 9); иначе — текущая дисциплина (TLS: композиция
-            // родительских ECH/shadow-tls, паритет `vless.go:743-756`:
-            // родитель — дефолт; вложенные аддоны — Unsupported на
-            // разборе + download trust-поля, пер-поле дефолты от
-            // родителя, паритет `vless.go:736-740`. Профиль-резолв
-            // пропускается (прецедент: прод-вызывающий
-            // `vless_client_tls(spec, None, false)`; `with_tls_config`
-            // profile=None — док сессии).
-            let download_backend = match reality_config.as_ref() {
-                Some(config) => LegBackend::Reality(config.clone()),
-                None => {
-                    let trust = crate::xhttp_download::download_trust(ds, spec);
-                    let download_sni = crate::xhttp_download::download_servername(ds, spec);
-                    let fallback = download_sni.clone().unwrap_or_else(|| {
-                        crate::xhttp_download::download_server(ds, spec).to_owned()
-                    });
-                    let download_tls = crate::addon_client_tls(
-                        spec.ech.as_ref(),
-                        spec.shadow_tls.as_ref(),
-                        &trust,
-                        &fallback,
-                        None,
-                        false,
-                    )
-                    .await?;
-                    // Клиент: ALPN из блока (дефолт — текущий хардкод
-                    // сессионного пути: нодный alpn в сессионном пути
-                    // дормантен); SNI — download-servername (дефолт от
-                    // родителя); client-fingerprint — из блока (дефолт
-                    // от родителя; конвенция A1: `"none"`/пусто =
-                    // отсутствие).
-                    let download_config = HttpClientConfig {
-                        alpn: ds
-                            .alpn
-                            .clone()
-                            .unwrap_or_else(|| vec!["h2".to_owned(), "http/1.1".to_owned()]),
-                        server_name: download_sni,
-                        timeout_secs: Some(30),
-                        fingerprint: ds
-                            .client_fingerprint
-                            .clone()
-                            .or_else(|| spec.fingerprint.clone()),
-                    };
-                    LegBackend::Rustls(Box::new(
-                        HttpClient::with_tls_config(download_config, (*download_tls).clone())
-                            .map_err(ConnectError::XHttp)?,
-                    ))
-                }
+            // Исполнитель: пул (паритет-фоллоу-аут 4а) — аренда
+            // вложенного ядра download-стороны, ИНАЧЕ разделение
+            // upload-аренды (`onlyRoundTripper`-семантика
+            // `getTransport` @ `client.go:336`: при отсутствии
+            // downloadManager download-сторона едет на (upload)-
+            // транспорте БЕЗ права закрытия — разрешение эталонного
+            // edge-кейса, док [`crate::xhttp_pool`]). Пул НЕ
+            // запрошен — текущая дисциплина: REALITY — РОДИТЕЛЬСКАЯ
+            // конфигурация рекорда (паритет `downloadRealityCfg :=
+            // v.realityConfig` @ `vless.go:771`); иначе — композиция
+            // родительских ECH/shadow-tls + download trust-полей
+            // (паритет `vless.go:743-756`: родитель — дефолт;
+            // вложенные аддоны — Unsupported на разборе, пер-поле
+            // дефолты от родителя, паритет `vless.go:736-740`;
+            // профиль-резолв пропускается — прецедент прод-
+            // вызывающего `vless_client_tls(spec, None, false)`;
+            // `with_tls_config` profile=None — док сессии).
+            let download_backend = match pool.as_ref() {
+                Some(p) => match XhttpPool::acquire_download(p)? {
+                    Some(g) => {
+                        // Вложенное ядро: нога — из записи пула.
+                        let backend = match (g.leg(), reality_config.as_ref()) {
+                            (PooledLeg::Rustls(client), None) => {
+                                LegBackend::Rustls(Arc::clone(client))
+                            }
+                            (_, Some(config)) => LegBackend::Reality(config.clone()),
+                            (PooledLeg::Reality, None) => {
+                                return Err(ConnectError::InvalidField(
+                                    "xhttp pool leg type (pool built from the same node spec)",
+                                ));
+                            }
+                        };
+                        download_guard = Some(g);
+                        backend
+                    }
+                    None => {
+                        // Вложенного пула НЕТ — download-сторона на
+                        // upload-аренде (тот же исполнитель, что у
+                        // основной стороны; отдельной аренды нет).
+                        match (upload_client.as_ref(), reality_config.as_ref()) {
+                            (Some(client), None) => LegBackend::Rustls(Arc::clone(client)),
+                            (None, Some(config)) => LegBackend::Reality(config.clone()),
+                            _ => {
+                                return Err(ConnectError::InvalidField(
+                                    "xhttp pool upload leg (pool built from the same node spec)",
+                                ));
+                            }
+                        }
+                    }
+                },
+                None => match reality_config.as_ref() {
+                    Some(config) => LegBackend::Reality(config.clone()),
+                    None => {
+                        let download_tls = crate::xhttp_download_tls_config(spec, ds).await?;
+                        let download_config = crate::xhttp_download_http_config(spec, ds);
+                        LegBackend::Rustls(Arc::new(
+                            HttpClient::with_tls_config(download_config, (*download_tls).clone())
+                                .map_err(ConnectError::XHttp)?,
+                        ))
+                    }
+                },
             };
             Some((download_target, download_settings, download_backend))
         }
@@ -1094,6 +1184,8 @@ pub async fn connect_xhttp_session(
         writer,
         _uplink_guard: stream_up,
         tasks,
+        _pool_guard: pool_guard,
+        _download_guard: download_guard,
     })
 }
 
@@ -1255,6 +1347,7 @@ mod tests {
             inert_tls(),
             &XHttpOptions::default(),
             None,
+            None,
         )
         .await
         {
@@ -1262,6 +1355,43 @@ mod tests {
             Err(err) => err,
         };
         assert!(matches!(err, ConnectError::Resolve(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn pool_factory_error_propagates_before_network() {
+        // Пул-аренда на сессионном пути (паритет-фоллоу-аут 4а):
+        // literal-адрес — резолв short-circuit (шаг 7); АРЕНДА (шаг
+        // 8) — ДО открытия обмена (шаг 10); отказ фабрики записей —
+        // честная проводка (до сети дело не доходит).
+        let spec = plain_spec();
+        let settings = crate::xhttp_pool::XmuxSettings {
+            max_concurrency: Range { from: 0, to: 0 },
+            max_connections: Range { from: 0, to: 0 },
+            c_max_reuse_times: Range { from: 0, to: 0 },
+            h_max_request_times: Range { from: 0, to: 0 },
+            h_max_reusable_secs: Range { from: 0, to: 0 },
+            h_keep_alive_period: 0,
+        };
+        let maker: crate::xhttp_pool::PoolMaker =
+            Arc::new(|| Err(ConnectError::InvalidField("pool factory probe")));
+        let pool =
+            Arc::new(crate::xhttp_pool::XhttpPool::new(&settings, maker, None).expect("пул"));
+        let err = match connect_xhttp_session(
+            &spec,
+            inert_tls(),
+            &XHttpOptions::default(),
+            None,
+            Some(pool),
+        )
+        .await
+        {
+            Ok(_) => panic!("отказ фабрики пула должен всплыть"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, ConnectError::InvalidField("pool factory probe")),
+            "{err}"
+        );
     }
 
     #[tokio::test]
@@ -1282,7 +1412,7 @@ mod tests {
             mode: "stream-one".to_owned(),
             ..Default::default()
         };
-        let err = match connect_xhttp_session(&spec, inert_tls(), &opts, None).await {
+        let err = match connect_xhttp_session(&spec, inert_tls(), &opts, None, None).await {
             Ok(_) => panic!("stream-one + download отклоняется"),
             Err(err) => err,
         };
@@ -1304,7 +1434,9 @@ mod tests {
             short_id: [0u8; 8],
         });
         let err =
-            match connect_xhttp_session(&spec, inert_tls(), &XHttpOptions::default(), None).await {
+            match connect_xhttp_session(&spec, inert_tls(), &XHttpOptions::default(), None, None)
+                .await
+            {
                 Ok(_) => panic!("несуществующий хост отклоняется"),
                 Err(err) => err,
             };
@@ -1321,7 +1453,7 @@ mod tests {
             mode: "bogus".to_owned(),
             ..Default::default()
         };
-        let err = match connect_xhttp_session(&spec, inert_tls(), &opts, None).await {
+        let err = match connect_xhttp_session(&spec, inert_tls(), &opts, None, None).await {
             Ok(_) => panic!("валидация опций отклоняет"),
             Err(err) => err,
         };
@@ -1364,7 +1496,7 @@ mod tests {
             mode: "stream-one".to_owned(),
             ..Default::default()
         };
-        let err = match connect_xhttp_session(&spec, inert_tls(), &opts, None).await {
+        let err = match connect_xhttp_session(&spec, inert_tls(), &opts, None, None).await {
             Ok(_) => panic!("stream-one + download отклоняется"),
             Err(err) => err,
         };
@@ -1382,7 +1514,9 @@ mod tests {
         }));
         spec.server = "aeris-xhttp2-dl.invalid".to_owned();
         let err =
-            match connect_xhttp_session(&spec, inert_tls(), &XHttpOptions::default(), None).await {
+            match connect_xhttp_session(&spec, inert_tls(), &XHttpOptions::default(), None, None)
+                .await
+            {
                 Ok(_) => panic!("download tls=false отклоняется"),
                 Err(err) => err,
             };
@@ -1401,7 +1535,9 @@ mod tests {
         }));
         spec.server = "aeris-xhttp2-dl.invalid".to_owned();
         let err =
-            match connect_xhttp_session(&spec, inert_tls(), &XHttpOptions::default(), None).await {
+            match connect_xhttp_session(&spec, inert_tls(), &XHttpOptions::default(), None, None)
+                .await
+            {
                 Ok(_) => panic!("несуществующий хост отклоняется"),
                 Err(err) => err,
             };

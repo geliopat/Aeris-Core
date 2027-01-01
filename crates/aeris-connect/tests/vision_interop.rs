@@ -216,7 +216,7 @@ async fn connect_vision_against_real_xray() {
     let transport = default_transport().expect("default transport");
     let mut session = tokio::time::timeout(
         Duration::from_secs(30),
-        connect_node(&spec, &transport, tls_config, None),
+        connect_node(&spec, &transport, tls_config, None, None),
     )
     .await
     .expect("connect_node within timeout")

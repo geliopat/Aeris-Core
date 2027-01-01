@@ -216,8 +216,10 @@ impl FetchDialer for CompositionFetchDialer {
             // The node session (C.7d4b: connect → split → pump).
             // Фетч-шов нодного резолвера (находка-фикс M-15б-2в):
             // резолв СЕРВЕРА ноды — политика-цепь документа; `None` —
-            // системный путь (форма прежняя).
-            let session = connect_node(&spec, &transport, tls, node_resolver.as_ref())
+            // системный путь (форма прежняя). 4а: XMUX-пул в фетч-
+            // путь НЕ протакивается (промежуточное состояние — док
+            // [`aeris_connect::xhttp_pool`]).
+            let session = connect_node(&spec, &transport, tls, node_resolver.as_ref(), None)
                 .await
                 .map_err(|err| io::Error::other(err.to_string()))?;
             let (reader, writer) = session.split();
@@ -313,6 +315,7 @@ mod tests {
             mkcp_opts: None,
             xhttp_opts: None,
             xhttp_download: None,
+            xhttp_reuse: None,
             alpn: None,
             dial: Default::default(),
             smux: None,

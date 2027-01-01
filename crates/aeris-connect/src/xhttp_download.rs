@@ -16,10 +16,13 @@
 //! XHTTP-2, флаг подключён на диспатче).
 //!
 //! Границы (честные, задокументированные):
-//! - вложенные `reuse-settings` и корневой `reuse-settings` — XMUX-
-//!   развилка (решение владельца 01.01 «2а сейчас, развилка позже»):
-//!   честный `Unsupported` на разборе (молчаливый игнор солгал бы о
-//!   поведении — прецедент XHTTP-1);
+//! - вложенный `reuse-settings` — разобран (паритет-фоллоу-аут 4а —
+//!   решение владельца 01.01 «A — полный паритет»): ВТОРОЕ ядро пула
+//!   ([`crate::xhttp_pool`], паритет `downloadManager` @
+//!   `client.go:288`); отсутствие блока → download-сторона едет на
+//!   upload-аренде (`onlyRoundTripper`-семантика @ `client.go:336`);
+//!   корневой `reuse-settings` — ПЕРВОЕ ядро (разбор —
+//!   [`crate::xhttp_pool::parse_xmux_block`]);
 //! - вложенные security-блоки (`ech-opts`/`shadow-tls-opts`/
 //!   `restls-opts`/`jls-opts`/`reality-opts`) — парсеров на
 //!   download-уровне НЕТ (эталон консумирует их: `vless.go:744-777` —
@@ -43,7 +46,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
-use crate::{ConnectError, NodeSpec};
+use crate::{ConnectError, NodeSpec, XmuxSettings};
 
 /// Путь ошибки полей блока (диагностика — пути, никогда значения —
 /// AGENTS §2 / конвенция `aeris-config`). `InvalidField` — `&'static str`
@@ -107,6 +110,14 @@ pub struct XHttpDownloadBlock {
     /// парсера A1 — задокументированное ужесточение
     /// `lo.FromPtrOr`-указателя эталона).
     pub client_fingerprint: Option<String>,
+    /// `reuse-settings` (паритет-фоллоу-аут 4а): настройки ВТОРОГО
+    /// ядра пула download-стороны (mihomo `DownloadConfig.ReuseConfig`
+    /// @ `client.go:288` — `downloadManager`); `None` → вложенного
+    /// пула НЕТ: download-сторона едет на upload-аренде
+    /// (`onlyRoundTripper`-семантика `getTransport` @ `client.go:336` —
+    /// общий транспорт без права закрытия; edge-разрешение эталона —
+    /// док [`crate::xhttp_pool`]).
+    pub reuse: Option<Box<XmuxSettings>>,
 }
 
 impl std::fmt::Debug for XHttpDownloadBlock {
@@ -131,6 +142,7 @@ impl std::fmt::Debug for XHttpDownloadBlock {
             .field("client_pair_set", &self.client_pair.is_some())
             .field("servername", &self.servername)
             .field("client_fingerprint", &self.client_fingerprint)
+            .field("reuse_set", &self.reuse.is_some())
             .finish()
     }
 }
@@ -204,12 +216,12 @@ pub(crate) fn parse_download_settings(
         }
     }
 
-    // Границы (честный отказ ДО сети): вложенный `reuse-settings` —
-    // XMUX-развилка (решение владельца 01.01); security-аддоны — без
+    // Границы (честный отказ ДО сети): security-аддоны — без
     // парсера на download-уровне (эталон консумирует — долг паритета
-    // зафиксирован). Явный null = НЕ задан (D-66 п.1).
+    // зафиксирован). Явный null = НЕ задан (D-66 п.1). Вложенный
+    // `reuse-settings` — разобран (паритет-фоллоу-аут 4а — ВТОРОЕ
+    // ядро пула, [`crate::xhttp_pool`]).
     for key in [
-        "reuse-settings",
         "ech-opts",
         "shadow-tls-opts",
         "restls-opts",
@@ -217,14 +229,21 @@ pub(crate) fn parse_download_settings(
         "reality-opts",
     ] {
         if !matches!(block.get(key), None | Some(Value::Null)) {
-            let detail = if key == "reuse-settings" {
-                "xhttp download-settings reuse-settings (XMUX fork — deferred, owner 01.01)"
-            } else {
-                "xhttp download-settings security add-ons (no parser at the download level)"
-            };
-            return Err(ConnectError::Unsupported(detail));
+            return Err(ConnectError::Unsupported(
+                "xhttp download-settings security add-ons (no parser at the download level)",
+            ));
         }
     }
+
+    // Вложенный `reuse-settings` (паритет-фоллоу-аут 4а): настройки
+    // ВТОРОГО ядра пула (mihomo `downloadManager` @ `client.go:288`);
+    // нулевая форма терпима (D-66 п.1 — `None` → download-сторона на
+    // upload-аренде, `onlyRoundTripper`-семантика).
+    let reuse = crate::xhttp_pool::parse_xmux_block(
+        block.get("reuse-settings"),
+        "proxies[].xhttp-opts.download-settings.reuse-settings",
+    )?
+    .map(Box::new);
 
     // Строки: `null`/отсутствие/пустая строка → `None` (дефолт от
     // родителя при резолве; паритет `lo.FromPtrOr` — пустая POINTER-
@@ -336,6 +355,7 @@ pub(crate) fn parse_download_settings(
         client_pair,
         servername,
         client_fingerprint,
+        reuse,
     })))
 }
 
@@ -512,22 +532,38 @@ mod tests {
     // -- гейты границ ----------------------------------------------------
 
     #[test]
-    fn nested_reuse_is_unsupported() {
-        // XMUX-развилка (решение владельца 01.01 «2а сейчас, развилка
-        // позже») — честный отказ ДО сети.
-        for block in [
-            serde_json::json!({ "reuse-settings": { "max-connections": "4" } }),
-            serde_json::json!({ "path": "/dl", "reuse-settings": {} }),
-        ] {
-            let err = match NodeSpec::from_proxy_json(&card_with(block), target()) {
-                Err(err) => err,
-                Ok(_) => panic!("вложенный reuse-settings отклоняется"),
-            };
-            assert!(matches!(err, ConnectError::Unsupported(_)), "{err}");
-        }
-        // Явный null вложенного reuse-settings — НЕ задан (D-66 п.1).
+    fn nested_reuse_is_parsed() {
+        // Паритет-фоллоу-аут 4а (решение владельца 01.01 «A — полный
+        // паритет»): вложенный `reuse-settings` — ВТОРОЕ ядро пула
+        // (паритет `downloadManager` @ `client.go:288`): блок
+        // разобран в `ds.reuse`.
+        let spec = spec_with(serde_json::json!({
+            "path": "/dl",
+            "reuse-settings": { "max-connections": "4" }
+        }));
+        let ds = spec.xhttp_download.as_deref().expect("блок разобран");
+        let reuse = ds.reuse.as_deref().expect("вложенный блок разобран");
+        assert_eq!(
+            reuse.max_connections,
+            aeris_xhttp::range::Range { from: 4, to: 4 }
+        );
+        // Пустой вложенный блок — все дефолты (`"0"` = не ограничен).
+        let spec = spec_with(serde_json::json!({ "reuse-settings": {} }));
+        let ds = spec.xhttp_download.as_deref().expect("блок разобран");
+        let reuse = ds.reuse.as_deref().expect("пустой блок разобран");
+        assert_eq!(
+            reuse.max_connections,
+            aeris_xhttp::range::Range { from: 0, to: 0 }
+        );
+        // Мусор вложенного блока — отказ (fail-closed).
+        let err_card = card_with(serde_json::json!({ "reuse-settings": { "max-conn": "4" } }));
+        assert!(NodeSpec::from_proxy_json(&err_card, target()).is_err());
+        // Явный null вложенного reuse-settings — НЕ задан (D-66 п.1):
+        // download-сторона едет на upload-аренде
+        // (`onlyRoundTripper`-семантика @ `client.go:336`).
         let spec = spec_with(serde_json::json!({ "path": "/dl", "reuse-settings": null }));
-        assert!(spec.xhttp_download.is_some());
+        let ds = spec.xhttp_download.as_deref().expect("блок разобран");
+        assert!(ds.reuse.is_none(), "null-блок инертен");
     }
 
     #[test]

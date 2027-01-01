@@ -256,7 +256,7 @@ async fn vless_ws_against_real_xray() {
 
     let mut session = tokio::time::timeout(
         Duration::from_secs(30),
-        connect_node(&spec, &transport, tls, None),
+        connect_node(&spec, &transport, tls, None, None),
     )
     .await
     .expect("connect timeout")
@@ -346,7 +346,7 @@ async fn vless_httpupgrade_against_real_xray() {
 
     let mut session = tokio::time::timeout(
         Duration::from_secs(30),
-        connect_node(&spec, &transport, tls, None),
+        connect_node(&spec, &transport, tls, None, None),
     )
     .await
     .expect("connect timeout")
@@ -687,7 +687,7 @@ async fn vless_http_plain_mock_server() {
 
     let mut session = tokio::time::timeout(
         Duration::from_secs(30),
-        connect_node(&spec, &transport, tls, None),
+        connect_node(&spec, &transport, tls, None, None),
     )
     .await
     .expect("connect timeout")

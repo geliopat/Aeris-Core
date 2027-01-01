@@ -354,7 +354,8 @@ pub fn run_connect(
                 tokio::time::timeout(
                     std::time::Duration::from_secs(30),
                     // M-15б-2б: диагностический зонд — системный путь (шов не ставится).
-                    aeris_connect::connect_node(&spec, &transport, tls, None),
+                    // 4а: XMUX-пул зонду НЕ передаётся (дисциплина прежняя).
+                    aeris_connect::connect_node(&spec, &transport, tls, None, None),
                 )
                 .await
                 .map(|res| res.map(|_session| ()))
