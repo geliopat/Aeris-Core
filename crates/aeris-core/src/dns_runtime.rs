@@ -171,7 +171,11 @@ impl std::error::Error for ResolverBuildError {}
 /// The policy rejection → value-free reason mapping (the variant
 /// class identity only — the endpoint/pattern/mode text stays inside
 /// the aeris-dns layer that owns its diagnostics).
-fn policy_rejection(error: PolicyError) -> ResolverBuildError {
+///
+/// `pub(crate)` (AUD-T2-16): переиспользуется apply-валидацией
+/// [`RuntimeHost::apply_config`](crate::runtime_host::RuntimeHost::apply_config)
+/// — тот же беззначковый маппинг на BOTH-точках отказа политики.
+pub(crate) fn policy_rejection(error: PolicyError) -> ResolverBuildError {
     let reason = match error {
         PolicyError::BadEndpoint(_) => "a resolver endpoint entry is malformed",
         PolicyError::BadDomainPattern(_) => "a nameserver-policy pattern is malformed",

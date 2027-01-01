@@ -270,6 +270,81 @@ pub struct DnsMapping {
 }
 
 // ---------------------------------------------------------------------------
+// apply-валидация (AUD-T2-16)
+// ---------------------------------------------------------------------------
+
+/// AUD-T2-16: чисто-семантическая валидация DNS-поверхности ДО своп-а
+/// снимка (паритет CFG-03 «last-good on error»: [`RuntimeHost::
+/// apply_config`](crate::runtime_host::RuntimeHost::apply_config)
+/// консумирует этот вердикт — семантический отказ поколения НЕ должен
+/// обнаруживаться уже ПОСЛЕ остановки живой сессии режиссёром).
+///
+/// Цепочка — три ЧИСТЫХ слоя без I/O и без значений в вердикте
+/// (DIAGNOSTICS-дисциплина):
+/// 1. [`map_from_document`] — маппинг `dns:`/`hosts:`-секций
+///    (enable+пустой nameserver, пустой default-nameserver,
+///    грамматика эндпоинтов, кросс-гейты — всё на месте);
+/// 2. [`map_bootstrap_servers`](crate::dns_bundle::map_bootstrap_servers)
+///    — экспрессивность bootstrap-записей (маппер НЕ проверяет
+///    класс вида: `system`/`tcp`/зашифрованные формы проходят
+///    маппинг и отваливаются только здесь);
+/// 3. `DnsPolicy::from_config` — слой политики (STRICT CIDR
+///    fallback-filter, паттерны nameserver-policy, enhanced-mode —
+///    маппер грамматику НЕ консумирует).
+///
+/// `lan_addresses` — ИНЪЕКЦИЯ вызывающей стороны (D-54: проба
+/// интерфейсов живёт в [`probe_lan_addresses`](crate::dns_bundle::
+/// probe_lan_addresses); apply-путь пробует УСЛОВНО — только при
+/// наличии hosts-секции, провал пробы деградирует в пустой
+/// список, и вердикт маппинга честен: `lan`-маркер при пустом
+/// списке отказывает «the lan marker requires an injected LAN
+/// address», без маркера инжект не нужен).
+///
+/// Вердикт — `Result<(), [`ApplyDnsError`]>` (беззначковый: путь
+/// ключа + статическая лексика причины — безопасен для IPC-
+/// конверта).
+pub fn validate_dns_semantics(
+    doc: &ConfigDocument,
+    lan_addresses: &[IpAddr],
+) -> Result<(), ApplyDnsError> {
+    let mapping = map_from_document(doc, lan_addresses).map_err(ApplyDnsError::Mapping)?;
+    crate::dns_bundle::map_bootstrap_servers(&mapping.raw.default_nameserver)
+        .map_err(ApplyDnsError::Bootstrap)?;
+    aeris_dns::DnsPolicy::from_config(&mapping.raw)
+        .map_err(|error| ApplyDnsError::Policy(crate::dns_runtime::policy_rejection(error)))?;
+    Ok(())
+}
+
+/// Apply-вердикт DNS-семантики (AUD-T2-16): типизированный и
+/// БЕЗЗНАЧКОВЫЙ — вариант несёт только путь ключа/структурную
+/// лексику причины, НИКОГДА значения профиля (дисциплина
+/// `DnsConfigError`/`ResolverBundleError`/`ResolverBuildError` —
+/// безопасен для IPC-конверта в `service_mode`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApplyDnsError {
+    /// Отказ маппинга `dns:`/`hosts:`-секций (путь ключа + позиции
+    /// списка — структурная лексика).
+    Mapping(DnsConfigError),
+    /// Bootstrap-запись невыразима как plain-сокетная цепь /
+    /// неисправна (позиция + класс вида — структурная лексика).
+    Bootstrap(crate::dns_bundle::ResolverBundleError),
+    /// Слой политики отказал (статическая лексика причины).
+    Policy(crate::dns_runtime::ResolverBuildError),
+}
+
+impl fmt::Display for ApplyDnsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Mapping(error) => write!(f, "the dns semantics: {error}"),
+            Self::Bootstrap(error) => write!(f, "the dns semantics: {error}"),
+            Self::Policy(error) => write!(f, "the dns semantics: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ApplyDnsError {}
+
+// ---------------------------------------------------------------------------
 // the entry points
 // ---------------------------------------------------------------------------
 
