@@ -64,7 +64,8 @@ pub mod dial_policy;
 pub mod smux;
 pub use smux::{
     BrutalOpts, SmuxDialer, SmuxOptions, SmuxProtocol, SmuxTcpReadHalf, SmuxTcpStream,
-    SmuxTcpWriteHalf, SmuxUdpReadHalf, SmuxUdpStream, SmuxUdpWriteHalf, placeholder_target,
+    SmuxTcpWriteHalf, SmuxUdpReadHalf, SmuxUdpStream, SmuxUdpWriteHalf, VlessByteStream,
+    bridge_vless_session, placeholder_target,
 };
 
 /// WireGuard/AmneziaWG connect slice (PROTO-03, stage 6).

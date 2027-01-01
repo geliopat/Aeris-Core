@@ -495,6 +495,9 @@ async fn fetch_dials_share_the_registry_pool() {
         inert_tls(),
         None,
         Arc::clone(&pools),
+        // AUD-T3A-02: карта несущих — пуста (нода без `dialer-proxy`;
+        // форма прежняя).
+        HashMap::new(),
     );
 
     // Диал 1: строит пул ЛЕНИВО (реестр: промах → сборка → кэш).

@@ -240,6 +240,9 @@ fn default_global_ua() -> String {
 /// Граница носителя: WG-ноги и отложенные протоколы в состав нод НЕ
 /// входят (`compose_nodes` носители — vless) — имя резолвится только в
 /// vless-нодах, остальные дают «неизвестное имя» на диале (журнал 12-46).
+/// AUD-T3A-02: каскад `dialer-proxy` консумируется ТОЖЕ (карта
+/// `vless_carriers` — в фетч-диалер наравне с TUN-диалерами); несущее
+/// вне vless-состава (WG-нога) — честный отказ по имени на диале.
 ///
 /// 5б: `pools` — ОБЩИЙ реестр XMUX-пулов генерации (решения владельца
 /// 01.01 узлы 5/6 — фетч консумирует пул ноды из ТОГО ЖЕ реестра,
@@ -276,8 +279,19 @@ pub fn fetch_dialer_from_document(
     // Фетч-шов нодного резолвера (находка-фикс M-15б-2в): сбой
     // сборки = ЧЕСТНЫЙ ПРОПУСК шва (системный путь — форма прежняя).
     let node_seam = build_fetch_node_seam(doc);
+    // AUD-T3A-02: карта несущих `dialer-proxy` — фетч консумирует
+    // каскад распознанной ноды наравне с TUN-диалерами генерации
+    // (`tun_direction` → `CarrierDialer`; та же карта композиции —
+    // паритет mihomo base.go:212-215: `DialerProxy` консумируется
+    // ВСЕМИ адаптерами, включая провайдерские vehicles).
+    let vless_carriers = composition.vless_carriers().clone();
     Some(Arc::new(CompositionFetchDialer::new(
-        nodes, transport, tls, node_seam, pools,
+        nodes,
+        transport,
+        tls,
+        node_seam,
+        pools,
+        vless_carriers,
     )))
 }
 

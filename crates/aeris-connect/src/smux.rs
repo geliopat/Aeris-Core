@@ -23,9 +23,11 @@
 //! # Механика underlying-моста (дом-реализация)
 //!
 //! [`VlessByteStream`] — мостовой адаптер VLESS-сессии в
-//! `AsyncRead + AsyncWrite` пула: сессия Split-ится на половины, две
-//! мостовые задачи гоняют байты через ограниченные duplex-каналы
-//! ([`tokio::io::duplex`]). Why-мост: опрос VLESS-половин
+//! `AsyncRead + AsyncWrite` пула (AUD-T3A-02: та же форма —
+//! [`CarriedStream`](crate::CarriedStream) — консумируется
+//! каскадным фетч-путём `aeris_core::fetch_dialer`): сессия
+//! Split-ится на половины, две мостовые задачи гоняют байты через
+//! ограниченные duplex-каналы ([`tokio::io::duplex`]). Why-мост: опрос VLESS-половин
 //! (`VlessSession::read`/`write`) — многошаговые будущие (ленивый
 //! заголовок ответа — серия `read_exact`; Vision-запись — `write_all`
 //! кадра), а `poll_*`-дисциплина пула допустимо дропает Future на
@@ -451,10 +453,18 @@ fn to_mux_address(host: &str) -> io::Result<Address> {
 /// Stream`): мост через ограниченные duplex-каналы — мостовые задачи
 /// дожимают каждый `read`/`write` VLESS-половины до конца (устойчивость
 /// к `Pending`-дропу пула — док модуля).
-pub(crate) struct VlessByteStream {
-    /// Приём: пул ЧИТАЕТ отсюда (мост-задача пишет данные сессии).
+///
+/// AUD-T3A-02: форма ПОКРЫВАЕТ и [`CarriedStream`](crate::CarriedStream)
+/// blanket-импл (`AsyncRead + AsyncWrite + Unpin + Send + 'static`) —
+/// тот же мост консумируется каскадным фетч-путём
+/// (`aeris_core::fetch_dialer`: сессия несущего `dialer-proxy` как
+/// стрим для [`connect_node_carried`](crate::connect_node_carried) —
+/// одна механика, два потребителя; дублирование моста отклонено).
+pub struct VlessByteStream {
+    /// Приём: потребитель ЧИТАЕТ отсюда (мост-задача пишет данные
+    /// сессии).
     read_end: tokio::io::DuplexStream,
-    /// Отправка: пул ПИШЕТ сюда (мост-задача гонит в сессию).
+    /// Отправка: потребитель ПИШЕТ сюда (мост-задача гонит в сессию).
     write_end: tokio::io::DuplexStream,
 }
 
@@ -487,11 +497,16 @@ impl AsyncWrite for VlessByteStream {
 }
 
 /// Собрать мостовой адаптер установленной VLESS-сессии: split → две
-/// мостовые задачи (приём: сессия → пул; отправка: пул → сессия).
+/// мостовые задачи (приём: сессия → потребитель; отправка:
+/// потребитель → сессия).
+///
+/// AUD-T3A-02: потребитель — пул sing-mux (underlying-сессии) ИЛИ
+/// каскадный фетч-путь (`aeris_core::fetch_dialer` — сессия несущего
+/// `dialer-proxy` под [`connect_node_carried`](crate::connect_node_carried)).
 ///
 /// Задачи отцепляются: вытеснение — дроп адаптера (концы пула падают →
 /// мостовые записи/чтения получают EOF/ошибку → задачи выходят).
-fn bridge_vless_session(session: VlessSession<TransportStream>) -> VlessByteStream {
+pub fn bridge_vless_session(session: VlessSession<TransportStream>) -> VlessByteStream {
     let (mut read_half, mut write_half) = session.split();
     let (pool_read, mut bridge_write) = tokio::io::duplex(BRIDGE_BUFFER);
     let (mut bridge_read, pool_write) = tokio::io::duplex(BRIDGE_BUFFER);

@@ -51,12 +51,40 @@
 //!   консюмера свой» СНЯТА (пер-генерационная пересборка —
 //!   ReCreate: реестр — на generation, дроп последнего поколения
 //!   потребителей закрывает пулы).
+//! - Каскад `dialer-proxy` (AUD-T3A-02; паритет mihomo
+//!   `adapter/outbound/base.go:212-215`: `DialerProxy != ""` ⇒ нижний
+//!   `net.Conn` из `proxydialer.NewByName`, протокольный стек внешней
+//!   ноды — ПОВЕРХ сессии несущего; `tunnel/tunnel.go:324-331` —
+//!   маршрутизация имени провайдера НЕ различает источник ноды).
+//!   Карта несущих (`vless_carriers` композиции) консумируется ОБЕИМА
+//!   диалерами генерации: TUN (`tun_direction` → [`CarrierDialer`](
+//!   crate::carrier_dialer::CarrierDialer)) и фетч (этот модуль —
+//!   проводка `provider_wiring::fetch_dialer_from_document`).
+//!   Семантика — зеркало TUN-каскада (срез 12-40 C23c / 12-50B):
+//!   таргет сессии несущего = ЭНДПОИНТ ВНЕШНЕЙ ноды (сервер/порт
+//!   шаблона); внешний `smux` — каскадный пул
+//!   ([`SmuxDialer::new_cascade`](aeris_connect::SmuxDialer::new_cascade),
+//!   ключ реестра `cascade:{нода}`); без `smux` — PLAIN-сессия
+//!   несущего мостится ([`bridge_vless_session`](
+//!   aeris_connect::bridge_vless_session)) и стек внешней ноды ложится
+//!   на неё ([`connect_node_carried`](aeris_connect::connect_node_carried)).
 //!
-//! # Boundaries (журнал 12-46; 12-50A P6)
+//! # Boundaries (журнал 12-46; 12-50A P6; AUD-T3A-02)
 //!
 //! - WG-ноги и отложенные протоколы — «неизвестное имя» на диале:
 //!   носитель шва — vless-ноды композиции (последовательно границе
-//!   `VlessTunDialer`).
+//!   `VlessTunDialer`). Каскадный несущий — та же граница: WG-нога
+//!   во фетч-состав НЕ входит → «неизвестное имя несущего» (честный
+//!   отказ, зеркало [`CarrierDialer::resolve_carrier_stream`](
+//!   crate::carrier_dialer::CarrierDialer)).
+//! - Вложенный `smux` каскада (несущее СО своим активным `smux`-
+//!   блоком) — ЧЕСТНЫЙ отказ (граница C8, зеркало
+//!   `VlessTunDialer::dial_tcp_to_carrier`: вложенные пулы каскадной
+//!   фабрикой НЕ консумируются).
+//! - `xhttp`/`mkcp`-внешняя нода каскада — ЧЕСТНЫЙ отказ
+//!   ([`connect_node_carried`](aeris_connect::connect_node_carried):
+//!   поверхность HTTP-клиента над ВНЕШНИМ конном несущего не
+//!   заведена — паритет-вопрос к эталону, фоллоу-аут).
 //! - Per-node TLS rebuild happens PER DIAL (no cache): provider fetches
 //!   ride the refresh cadence — the rebuild frequency stays negligible;
 //!   the tun-bridge cache precedent (pump-thread sync) does not transfer.
@@ -76,7 +104,8 @@ use std::sync::{Arc, Mutex};
 use crate::node_pools::NodePoolRegistry;
 use crate::tun_bridge::{BridgeTcpReader, BridgeTcpWriter};
 use aeris_connect::{
-    NodeResolver, NodeSpec, SmuxDialer, TargetSpec, XhttpPool, connect_node, vless_client_tls,
+    NodeResolver, NodeSpec, SmuxDialer, TargetSpec, XhttpPool, bridge_vless_session, connect_node,
+    connect_node_carried, vless_client_tls,
 };
 use aeris_reload::{FetchDialer, FetchStream};
 use aeris_transport::Transport;
@@ -123,11 +152,21 @@ pub struct CompositionFetchDialer {
     /// `None` — системный путь (DNS выключен / сбой сборки шва —
     /// форма прежняя, честный пропуск наблюдателем).
     node_resolver: Option<NodeResolver>,
+    /// AUD-T3A-02: карта несущих `dialer-proxy` vless-записей
+    /// (`node_composition::vless_carriers`) — та же карта, что
+    /// TUN-диалеры генерации (`tun_direction` → [`CarrierDialer`](
+    /// crate::carrier_dialer::CarrierDialer)): фетч-путь НЕ
+    /// пропускает каскад распознанной ноды (паритет mihomo
+    /// `base.go:212-215` — `DialerProxy` консумируется ВСЕМИ
+    /// адаптерами, включая провайдерские vehicles).
+    vless_carriers: HashMap<String, String>,
 }
 
 impl CompositionFetchDialer {
     /// Build the dialer over the generation inputs. `pools` — общий
-    /// реестр XMUX-пулов генерации (5б — док модуля).
+    /// реестр XMUX-пулов генерации (5б — док модуля). `vless_carriers`
+    /// — карта несущих `dialer-proxy` (AUD-T3A-02 — каскад
+    /// консумируется фетч-путём наравне с TUN-диалерами).
     #[must_use]
     pub fn new(
         nodes: HashMap<String, NodeSpec>,
@@ -135,6 +174,7 @@ impl CompositionFetchDialer {
         tls: Arc<ClientConfig>,
         node_resolver: Option<NodeResolver>,
         pools: Arc<NodePoolRegistry>,
+        vless_carriers: HashMap<String, String>,
     ) -> Self {
         Self {
             nodes,
@@ -143,6 +183,7 @@ impl CompositionFetchDialer {
             node_resolver,
             smux_pools: Arc::new(Mutex::new(HashMap::new())),
             pools,
+            vless_carriers,
         }
     }
 }
@@ -180,6 +221,35 @@ impl FetchDialer for CompositionFetchDialer {
         // фетч-будущее (underlying-фабрика пула консумирует на диале).
         let node_resolver = self.node_resolver.clone();
         let label = proxy.to_owned();
+        // AUD-T3A-02: каскад `dialer-proxy` — карта несущих
+        // консумируется фетч-путём наравне с TUN-диалерами
+        // (паритет mihomo base.go:212-215 — `DialerProxy`
+        // консумируется ВСЕМИ адаптерами). Гейт имени — СИНХРОННО
+        // (зеркало CarrierDialer::resolve_carrier_stream: несущее
+        // вне носителей фетч-состава — честный отказ, тихих прямых
+        // фолбэков нет).
+        let carrier = self.vless_carriers.get(proxy).cloned();
+        let carrier_spec = match carrier.as_deref() {
+            Some(carrier) => {
+                let Some(carrier_template) = self.nodes.get(carrier) else {
+                    let message =
+                        format!("vless node '{proxy}': unknown dialer-proxy carrier '{carrier}'");
+                    return Box::pin(async move { Err(io::Error::other(message)) });
+                };
+                // Таргет сессии несущего = ЭНДПОИНТ ВНЕШНЕЙ ноды
+                // (паритет mihomo base.go:212-215 / vless.go:350 —
+                // сессия несущего туннелирует байты к серверу
+                // внешней ноды; зеркало
+                // `VlessTunDialer::dial_tcp_to_carrier`).
+                let mut carrier_spec = carrier_template.clone();
+                carrier_spec.target = TargetSpec {
+                    host: template.server.clone(),
+                    port: template.port,
+                };
+                Some(carrier_spec)
+            }
+            None => None,
+        };
         Box::pin(async move {
             // P6 12-50A (паритет `NewSingMux` parser.go:234-248): эталон
             // оборачивает адаптер ПОСЛЕ разбора — провайдерский фетч
@@ -195,8 +265,9 @@ impl FetchDialer for CompositionFetchDialer {
             // (12-43d P3/P4 семантика; AWAIT — дом-граница решения 7:
             // фетч-поток живёт на рантайме owner-потока). REALITY-
             // композиция ClientConfig НЕ принимает (прецедент C6).
-            // Общий для обоих путей (smux-ветка печёт конфиг в
-            // underlying-фабрику пула — док модуля).
+            // Общий для всех ветвей диала (smux/каскадные ветки
+            // пекут конфиг в underlying-фабрику пула — док модуля;
+            // несущее имеет СВОЮ пер-нода-перестройку — AUD-T3A-02).
             let tls = if spec.tls_overrides_active() {
                 vless_client_tls(&spec, None, false)
                     .await
@@ -204,6 +275,118 @@ impl FetchDialer for CompositionFetchDialer {
             } else {
                 Arc::clone(&shared_tls)
             };
+            // AUD-T3A-02: каскадный путь несущего (карта
+            // `dialer-proxy` — зеркало TUN-каскада 12-40 C23c /
+            // 12-50B, `CarrierDialer::dial_tcp`). Обе ветки
+            // RETURN — прежний путь ниже НЕ меняется (нулевое
+            // вмешательство в форму ноды без несущего).
+            if let (Some(carrier), Some(carrier_spec)) = (carrier, carrier_spec) {
+                // C8-граница (зеркало `VlessTunDialer::
+                // dial_tcp_to_carrier`): несущее СО своим
+                // активным `smux` — ЧЕСТНЫЙ отказ (вложенный пул
+                // НЕ консумируется — граница док-модуля
+                // `aeris_connect::smux`; тихая инертность
+                // недопустима).
+                if carrier_spec
+                    .smux
+                    .as_ref()
+                    .is_some_and(|options| options.enabled)
+                {
+                    return Err(io::Error::other(format!(
+                        "proxy {label}: the carrier '{carrier}' with its own smux block is not consumed by the fetch cascade (nested pools are a separate slice boundary)"
+                    )));
+                }
+                // 12-50B P6 паритет: ВНЕШНИЙ активный `smux` +
+                // несущее — каскадный пул (underlying-фабрика
+                // порождает НОВУЮ цепочку на каждую сессию —
+                // каждая mux-сессия = новый диал через цепочку;
+                // REAL-цель едет в `StreamRequest`).
+                if let Some(options) = smux_options {
+                    let dialer = {
+                        // TLS обеих нод — ДО лока реестра (дисциплина
+                        // C8: лок НЕ держится через точки
+                        // ожидания; зеркало
+                        // `VlessTunDialer::cascade_smux_dialer`).
+                        let tls_carrier = if carrier_spec.tls_overrides_active() {
+                            vless_client_tls(&carrier_spec, None, false)
+                                .await
+                                .map_err(|err| io::Error::other(err.to_string()))?
+                        } else {
+                            Arc::clone(&shared_tls)
+                        };
+                        // 5б: XMUX-пул НОДЫ-НЕСУЩЕГО (PLAIN-диал
+                        // несущего едет пулом ноды-несущего;
+                        // ВНЕШНЯЯ нода каскада пул НЕ консумирует —
+                        // док `SmuxDialer::new_cascade`).
+                        let pool_carrier =
+                            node_xhttp_pool(&pools, &carrier, &carrier_spec, &tls_carrier).await?;
+                        // Ключ реестра — `cascade:{нода}` (префикс:
+                        // имя ноды может нести и ПРЯМОЙ пул —
+                        // коллизий ключей нет; зеркало TUN-дисциплины
+                        // `VlessTunDialer::cascade_smux_dialer`).
+                        let key = format!("cascade:{label}");
+                        let mut guard = smux_pools.lock().map_err(|_| {
+                            io::Error::other("the fetch smux pool registry is poisoned")
+                        })?;
+                        if let Some(existing) = guard.get(&key) {
+                            Arc::clone(existing)
+                        } else {
+                            let built = Arc::new(
+                                SmuxDialer::new_cascade(
+                                    &spec,
+                                    &carrier_spec,
+                                    &transport,
+                                    &tls,
+                                    &tls_carrier,
+                                    &options,
+                                    node_resolver.as_ref(),
+                                    pool_carrier,
+                                )
+                                .map_err(|err| io::Error::other(err.to_string()))?,
+                            );
+                            // Дисциплина гонки: второй вставивший
+                            // сохраняет ПЕРВЫЙ.
+                            Arc::clone(guard.entry(key).or_insert(built))
+                        }
+                    };
+                    let stream = dialer.dial_tcp(&spec.target).await?;
+                    let (reader, writer) = stream.split();
+                    return Ok(fetch_pipe(reader, writer));
+                }
+                // Carried-ветка (внешний `smux` НЕ активен):
+                // PLAIN-сессия несущего → мостовой адаптер
+                // (`bridge_vless_session` — та же механика, что
+                // underlying пула) → стек ВНЕШНЕЙ ноды поверх
+                // (`connect_node_carried` — паритет
+                // `base.go:212-215`: TLS + апгрейд + VLESS-
+                // заголовок ложатся ПОВЕРХ нет-сокета несущего).
+                let tls_carrier = if carrier_spec.tls_overrides_active() {
+                    vless_client_tls(&carrier_spec, None, false)
+                        .await
+                        .map_err(|err| io::Error::other(err.to_string()))?
+                } else {
+                    Arc::clone(&shared_tls)
+                };
+                // 5б: XMUX-пул НОДЫ-НЕСУЩЕГО (зеркало TUN-пути
+                // `VlessTunDialer::dial_tcp_to_carrier`).
+                let pool_carrier =
+                    node_xhttp_pool(&pools, &carrier, &carrier_spec, &tls_carrier).await?;
+                let carrier_session = connect_node(
+                    &carrier_spec,
+                    &transport,
+                    tls_carrier,
+                    node_resolver.as_ref(),
+                    pool_carrier,
+                )
+                .await
+                .map_err(|err| io::Error::other(err.to_string()))?;
+                let carrier_stream = bridge_vless_session(carrier_session);
+                let session = connect_node_carried(&spec, carrier_stream, Arc::clone(&tls))
+                    .await
+                    .map_err(|err| io::Error::other(err.to_string()))?;
+                let (reader, writer) = session.split();
+                return Ok(fetch_pipe(reader, writer));
+            }
             // 5б: XMUX-пул ноды (при активном `xhttp_reuse`) — из
             // ОБЩЕГО реестра генерации (решения владельца узлы 5/6:
             // фетч консумирует бюджет переиспользования рабочего
@@ -412,12 +595,33 @@ mod tests {
         // конструируют диалер напрямую с записывающим швом.
         // 5б: реестр пулов — тестовый экземпляр (шва-тесты ниже
         // делят ОДИН реестр на диалер).
+        // AUD-T3A-02: карта несущих — пуста (форма ноды без
+        // `dialer-proxy` — прежнее поведение).
         CompositionFetchDialer::new(
             nodes,
             transport,
             tls,
             None,
             Arc::new(NodePoolRegistry::new()),
+            HashMap::new(),
+        )
+    }
+
+    /// AUD-T3A-02: диалер с картой несущих и записывающим швом
+    /// (кассовые тесты каскада).
+    fn dialer_with_carriers(
+        nodes: HashMap<String, NodeSpec>,
+        vless_carriers: HashMap<String, String>,
+        calls: &Arc<Mutex<Vec<(String, u16)>>>,
+    ) -> CompositionFetchDialer {
+        let (transport, tls) = inert_transport_and_tls();
+        CompositionFetchDialer::new(
+            nodes,
+            transport,
+            tls,
+            Some(recording_seam(calls)),
+            Arc::new(NodePoolRegistry::new()),
+            vless_carriers,
         )
     }
 
@@ -454,6 +658,7 @@ mod tests {
             tls,
             Some(recording_seam(&calls)),
             Arc::new(NodePoolRegistry::new()),
+            HashMap::new(),
         );
         // Диал падает честно (TCP-отказ резолвнутого адреса — порт 1
         // закрыт), НО шов получил координаты ноды.
@@ -484,6 +689,7 @@ mod tests {
             tls,
             Some(recording_seam(&calls)),
             Arc::new(NodePoolRegistry::new()),
+            HashMap::new(),
         );
         let _ = dialer.dial("p", "example.com", 443).await;
         // Фабрика исполняется на диале → шов звался координатами ноды
@@ -639,5 +845,134 @@ mod tests {
         // Неактивный smux — реестр НЕ заселяется (нулевое
         // изменение поведения нулевой формы).
         assert!(dialer.smux_pools.lock().unwrap().is_empty());
+    }
+
+    /// AUD-T3A-02 регрессия 1: несущее ВНЕ носителей фетч-состава —
+    /// честный отказ по имени (зеркало
+    /// [`CarrierDialer::resolve_carrier_stream`](
+    /// crate::carrier_dialer::CarrierDialer): WG-ноги во фетч-состав
+    /// НЕ входят — тихих прямых фолбэков нет).
+    #[tokio::test]
+    async fn carrier_unknown_to_the_inventory_refuses_the_dial() {
+        let mut nodes = HashMap::new();
+        nodes.insert("outer".to_owned(), node_spec("127.0.0.1", 1));
+        let mut carriers = HashMap::new();
+        carriers.insert("outer".to_owned(), "missing".to_owned());
+        let calls: Arc<Mutex<Vec<(String, u16)>>> = Arc::new(Mutex::new(Vec::new()));
+        let dialer = dialer_with_carriers(nodes, carriers, &calls);
+        let err = dialer.dial("outer", "example.com", 443).await.unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("unknown dialer-proxy carrier 'missing'"),
+            "{text}"
+        );
+        // Отказ ДО диала: шов НЕ звался (тихого прямого фолбэка нет).
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    /// AUD-T3A-02 регрессия 2: вложенный `smux` каскада (несущее СО
+    /// своим активным `smux`-блоком) — честный отказ (граница C8,
+    /// зеркало `VlessTunDialer::dial_tcp_to_carrier`: вложенные пулы
+    /// каскадной фабрикой НЕ консумируются).
+    #[tokio::test]
+    async fn carrier_with_its_own_smux_is_refused() {
+        let mut outer = node_spec("127.0.0.1", 1);
+        outer.smux = Some(aeris_connect::SmuxOptions {
+            enabled: true,
+            ..Default::default()
+        });
+        let mut carrier = node_spec("127.0.0.1", 2);
+        carrier.smux = Some(aeris_connect::SmuxOptions {
+            enabled: true,
+            ..Default::default()
+        });
+        let mut nodes = HashMap::new();
+        nodes.insert("outer".to_owned(), outer);
+        nodes.insert("carrier".to_owned(), carrier);
+        let mut carriers = HashMap::new();
+        carriers.insert("outer".to_owned(), "carrier".to_owned());
+        let calls: Arc<Mutex<Vec<(String, u16)>>> = Arc::new(Mutex::new(Vec::new()));
+        let dialer = dialer_with_carriers(nodes, carriers, &calls);
+        let err = dialer.dial("outer", "example.com", 443).await.unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("smux block is not consumed"), "{text}");
+        // Отказ ДО потребления несущего: шов НЕ звался.
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    /// AUD-T3A-02 регрессия 3 (офлайн-трасса матрицы): провайдерская
+    /// загрузка через распознанную VLESS-ноду с `dialer-proxy`
+    /// консумирует КАСКАД — шов резолвит СЕРВЕР НЕСУЩЕГО (НЕ внешней
+    /// ноды): нижний диал несущего едет на эндпоинт внешней ноды
+    /// (таргет сессии несущего), а стек внешней ноды ложится ПОВЕРХ
+    /// сессии несущего (`connect_node_carried`). ДО фикса: фетч-путь
+    /// терял карту несущих — обычный диал внешней ноды (шов получил
+    /// БЫ сервер внешней ноды).
+    #[tokio::test]
+    async fn carried_cascade_resolves_the_carrier_server_through_the_seam() {
+        let mut nodes = HashMap::new();
+        nodes.insert(
+            "outer".to_owned(),
+            node_spec("aeris-fetch-outer.invalid", 8443),
+        );
+        nodes.insert(
+            "carrier".to_owned(),
+            node_spec("aeris-fetch-carrier.invalid", 443),
+        );
+        let mut carriers = HashMap::new();
+        carriers.insert("outer".to_owned(), "carrier".to_owned());
+        let calls: Arc<Mutex<Vec<(String, u16)>>> = Arc::new(Mutex::new(Vec::new()));
+        let dialer = dialer_with_carriers(nodes, carriers, &calls);
+        // Диал падает честно (резолв швом → 127.0.0.1:1 — TCP-отказ),
+        // НО шов получил координаты НЕСУЩЕГО.
+        let err = dialer.dial("outer", "example.com", 443).await.unwrap_err();
+        let text = err.to_string();
+        assert!(!text.contains("unknown dialer-proxy carrier"), "{text}");
+        let calls = calls.lock().unwrap();
+        assert!(
+            calls
+                .iter()
+                .any(|(host, port)| host == "aeris-fetch-carrier.invalid" && *port == 443),
+            "каскад: шов резолвит сервер несущего: {calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|(host, _)| host == "aeris-fetch-outer.invalid"),
+            "каскад: сервер ВНЕШНЕЙ ноды НЕ диалится напрямую: {calls:?}"
+        );
+    }
+
+    /// AUD-T3A-02 регрессия 4: внешний `smux` + несущее — каскадный
+    /// пул (паритет 12-50B P6 / `dial_tcp_cascade_smux`: ключ реестра
+    /// `cascade:{нода}` — коллизий с прямым ключом нет; пул строится
+    /// ДО исполняемой underlying-фабрики).
+    #[tokio::test]
+    async fn cascade_smux_pool_is_built_for_the_carrying_pair() {
+        let mut outer = node_spec("127.0.0.1", 1);
+        outer.smux = Some(aeris_connect::SmuxOptions {
+            enabled: true,
+            ..Default::default()
+        });
+        let mut nodes = HashMap::new();
+        nodes.insert("outer".to_owned(), outer);
+        nodes.insert("carrier".to_owned(), node_spec("127.0.0.1", 2));
+        let mut carriers = HashMap::new();
+        carriers.insert("outer".to_owned(), "carrier".to_owned());
+        let calls: Arc<Mutex<Vec<(String, u16)>>> = Arc::new(Mutex::new(Vec::new()));
+        let dialer = dialer_with_carriers(nodes, carriers, &calls);
+        // Диал падает честно (инертный транспорт — underlying-цепочка
+        // отказывает), НО каскадный пул построен.
+        let _ = dialer.dial("outer", "example.com", 443).await;
+        let pools = dialer.smux_pools.lock().unwrap();
+        assert!(
+            pools.contains_key("cascade:outer"),
+            "каскадный пул в реестре: {:?}",
+            pools.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !pools.contains_key("outer"),
+            "прямой ключ НЕ заселён (внешняя нода едет каскадом)"
+        );
     }
 }
