@@ -140,8 +140,13 @@ impl<S: AsyncRead + Unpin> AsyncRead for PaddedStream<S> {
                 }
                 return Poll::Ready(Ok(()));
             }
-            // 2. Прозрачный путь: лимит кадров исчерпан.
-            if this.read_padding >= FIRST_PADDINGS {
+            // 2. Прозрачный путь: лимит кадров исчерпан И машинка
+            //    кадров СВОБОДНА (AUD-T3B-04: фаза Header/Body —
+            //    это тело УЖЕ собранного кадра; прежняя проверка
+            //    срабатывала сразу после инкремента счётчика в
+            //    заголовке 16-го кадра → тело (данные + PAD-нули)
+            //    уходило в декодер мультиплексора как есть).
+            if this.read_padding >= FIRST_PADDINGS && this.phase == Phase::Idle {
                 return Pin::new(&mut this.inner).poll_read(cx, buf);
             }
             // 3. Машинка кадра паддинга.

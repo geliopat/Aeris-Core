@@ -346,6 +346,42 @@ async fn padding_frames_round_trip() {
     assert_eq!(&out, b"data");
 }
 
+/// AUD-T3B-04 регрессия (офлайн-модель аудита): 16 кадров
+/// `00 01 01 00 41` + 256 нулей, буфер вызывающего 3 байта.
+/// ЛИМИТ паддинга исчерпывается на ЗАГОЛОВКЕ 16-го кадра —
+/// прежняя проверка прозрачного пути срабатывала ДО чтения тела
+/// 16-го кадра: данные + PAD-нули уходили в декодер мультиплексора
+/// (кадр 16 → `[65,0,0]` вместо `[65]`). Каждый кадр обязан
+/// отдать РОВНО свой байт данных; после лимита — честный
+/// прозрачный путь.
+#[tokio::test]
+async fn padding_limit_never_leaks_sixteenth_frame_body() {
+    let mut wire: Vec<u8> = Vec::new();
+    for _ in 0..16 {
+        // data_len=1, pad_len=256, данные 'A' (0x41).
+        wire.extend_from_slice(&[0x00, 0x01, 0x01, 0x00, 0x41]);
+        wire.extend(std::iter::repeat_n(0u8, 256)); // pad-нули
+    }
+    // Прозрачный хвост после лимита (проверяет, что путь НЕ
+    // блокируется после 16-го кадра).
+    wire.extend_from_slice(b"RAW!");
+    let (mut writer, reader) = tokio::io::duplex(DUPLEX);
+    writer.write_all(&wire).await.expect("wire");
+    drop(writer); // EOF после хвоста.
+
+    let mut reader = PaddedStream::new(reader);
+    let mut buf = [0u8; 3];
+    for frame in 1..=16 {
+        let n = reader.read(&mut buf).await.expect("frame read");
+        assert_eq!(n, 1, "кадр {frame}: ровно 1 байт данных (PAD не утекает)");
+        assert_eq!(buf[0], 0x41, "кадр {frame}: байт данных 'A'");
+    }
+    // Прозрачный путь после лимита: хвост идёт как есть.
+    let mut tail = [0u8; 8];
+    let n = reader.read(&mut tail).await.expect("transparent tail");
+    assert_eq!(&tail[..n], b"RAW!", "после лимита — прозрачный путь");
+}
+
 #[tokio::test]
 async fn negotiation_header_prefixes_first_write() {
     let (a, b) = tokio::io::duplex(DUPLEX);
