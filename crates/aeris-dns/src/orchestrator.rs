@@ -40,6 +40,29 @@ fn query_id() -> Result<u16, String> {
     crate::client::rand_id().map_err(|e| e.to_string())
 }
 
+/// AUD-T2-12 (RFC 9250 §4.2.1, mihomo `dns/doq.go:94-106`): DNS
+/// message id the DoQ wire carries. A QUIC stream preserves ordering
+/// and integrity and the exchange is identified by the stream itself
+/// — the normative DoQ wire id is ZERO (mihomo: «the DNS Message ID
+/// MUST be set to zero»); the server echoes it back, и
+/// [`restore_transaction_id`] возвращает исходный id в разобранном
+/// ответе. Прочие kinds держат CSPRNG id с обеих сторон.
+fn wire_id_for(kind: &EndpointKind, qid: u16) -> u16 {
+    match kind {
+        EndpointKind::Doq => 0,
+        _ => qid,
+    }
+}
+
+/// AUD-T2-12 (паритет defer'а mihomo `dns/doq.go:100-106` — «Restore
+/// the original ID to not break compatibility with proxies»): после
+/// сверки с wire-id (для DoQ — нормативного нуля) вернуть исходный
+/// transaction id в разобранном ответе, чтобы downstream-потребители
+/// видели его. Для не-DoQ kinds — no-op (wire id == qid).
+fn restore_transaction_id(resp: &mut DnsResponse, qid: u16) {
+    resp.id = qid;
+}
+
 /// TLS config provider for encrypted endpoints (system roots in prod).
 pub type TlsConfigProvider =
     Arc<dyn Fn() -> Result<Arc<rustls::ClientConfig>, String> + Send + Sync>;
@@ -688,6 +711,7 @@ impl OrchestratedResolver {
         // DNSSEC on: request RRSIGs in-band (DO bit); otherwise the
         // reference no-EDNS encoding (mihomo encrypted queries).
         // DNS-SEC-1: fresh CSPRNG id per query, verified on arrival.
+        // AUD-T2-12: DoQ-провод несёт нормативный нулевой id.
         let qid = match query_id() {
             Ok(id) => id,
             Err(e) => {
@@ -695,10 +719,11 @@ impl OrchestratedResolver {
                 return None;
             }
         };
+        let wire_id = wire_id_for(&ep.kind, qid);
         let wire = match if self.dnssec {
-            wire::encode_query_do(qid, name, qtype)
+            wire::encode_query_do(wire_id, name, qtype)
         } else {
-            wire::encode_query(qid, name, qtype)
+            wire::encode_query(wire_id, name, qtype)
         } {
             Ok(w) => w,
             Err(e) => {
@@ -707,7 +732,12 @@ impl OrchestratedResolver {
             }
         };
         let result = match transport.query(&wire) {
-            Ok(raw) => Self::parse_verified(&raw, &wire, name, qtype).map(|resp| (resp, raw)),
+            Ok(raw) => Self::parse_verified(&raw, &wire, name, qtype).map(|mut resp| {
+                // AUD-T2-12: исходный transaction id — обратно в ответ
+                // (для DoQ сверка шла с нормативным нулём).
+                restore_transaction_id(&mut resp, qid);
+                (resp, raw)
+            }),
             Err(e) => Err(e.to_string()),
         };
         match result {
@@ -754,6 +784,7 @@ impl OrchestratedResolver {
         };
         // DNS-SEC-1: fresh CSPRNG id; the TC retry reuses the same
         // wire (and therefore the same id) — both legs verify against it.
+        // AUD-T2-12: DoQ-провод несёт нормативный нулевой id.
         let qid = match query_id() {
             Ok(id) => id,
             Err(e) => {
@@ -761,12 +792,13 @@ impl OrchestratedResolver {
                 return None;
             }
         };
+        let wire_id = wire_id_for(&ep.kind, qid);
         let wire = match if self.dnssec {
-            wire::encode_query_do(qid, name, qtype)
+            wire::encode_query_do(wire_id, name, qtype)
         } else if ep.kind == EndpointKind::Plain || ep.kind == EndpointKind::Tcp {
-            wire::encode_query_plain(qid, name, qtype)
+            wire::encode_query_plain(wire_id, name, qtype)
         } else {
-            wire::encode_query(qid, name, qtype)
+            wire::encode_query(wire_id, name, qtype)
         } {
             Ok(w) => w,
             Err(e) => {
@@ -821,6 +853,10 @@ impl OrchestratedResolver {
                 }
             }
         }
+        // AUD-T2-12 (паритет defer'а mihomo doq.go): ответ DoQ прошёл
+        // сверку с нормативным нулём — восстановить исходный
+        // transaction id для downstream (для прочих kinds — no-op).
+        restore_transaction_id(&mut resp, qid);
         let fetcher = self.dnssec_fetcher(ep);
         let inputs = fetcher
             .as_ref()
@@ -1841,6 +1877,114 @@ mod tests {
         assert_eq!(resp.answers.len(), 1);
         let log = log.lock().expect("seam log");
         assert_eq!(log.as_slice(), &[("RU".to_owned(), EndpointKind::Plain)]);
+    }
+
+    // ----- AUD-T2-12: дисциплина DoQ id (RFC 9250 §4.2.1) ----------
+
+    #[test]
+    fn doq_wire_id_is_normative_zero_other_kinds_keep_qid() {
+        // mihomo dns/doq.go:94-106: «the DNS Message ID MUST be set
+        // to zero» поверх QUIC; прочие kinds держат CSPRNG id.
+        assert_eq!(wire_id_for(&EndpointKind::Doq, 0x1234), 0);
+        for kind in [
+            EndpointKind::Doh,
+            EndpointKind::Dot,
+            EndpointKind::Plain,
+            EndpointKind::Tcp,
+        ] {
+            assert_eq!(wire_id_for(&kind, 0x1234), 0x1234, "{kind:?} keeps qid");
+        }
+    }
+
+    #[test]
+    fn restore_transaction_id_puts_the_original_id_back() {
+        // Паритет defer'а mihomo: после сверки с нормативным нулём
+        // DoQ исходный transaction id возвращается в ответ
+        // (для не-DoQ kinds — no-op: wire id == qid).
+        let mut resp = DnsResponse {
+            id: 0,
+            rcode: 0,
+            truncated: false,
+            answers: vec![],
+        };
+        restore_transaction_id(&mut resp, 0x1234);
+        assert_eq!(resp.id, 0x1234);
+    }
+
+    /// Transport-приёмник (seam-мок): пишет каждый wire и отвечает
+    /// нормативным эхом сервера (`mock_a_response` эхо-ит полученный
+    /// id — для DoQ это ноль).
+    struct DoqCapturingTransport {
+        captured: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl DnsTransport for DoqCapturingTransport {
+        fn query(&self, wire: &[u8]) -> Result<Vec<u8>, crate::transports::DnsTransportError> {
+            self.captured
+                .lock()
+                .expect("doq capture")
+                .push(wire.to_vec());
+            Ok(mock_a_response(
+                wire,
+                None,
+                None,
+                std::net::Ipv4Addr::new(142, 250, 10, 1),
+            ))
+        }
+
+        fn describe(&self) -> String {
+            "doq-capture".to_owned()
+        }
+    }
+
+    struct DoqCapturingRouter {
+        captured: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl EndpointRouter for DoqCapturingRouter {
+        fn transport_for(
+            &self,
+            _ep: &ResolverEndpoint,
+            _target: &str,
+        ) -> Result<Arc<dyn DnsTransport>, String> {
+            Ok(Arc::new(DoqCapturingTransport {
+                captured: Arc::clone(&self.captured),
+            }))
+        }
+    }
+
+    #[test]
+    fn doq_over_seam_carries_zero_id_and_accepts_the_zero_echo() {
+        // AUD-T2-12: прежний код отправлял на DoQ-проводе исходный
+        // id, а нормативный нулевой ответ не проходил сверку;
+        // теперь: wire несёт ноль, нулевое эхо верифицируется,
+        // ответ проходит через accept.
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut res = dead_resolver().with_endpoint_router(Arc::new(DoqCapturingRouter {
+            captured: Arc::clone(&captured),
+        }));
+        let ep = ResolverEndpoint {
+            kind: EndpointKind::Doq,
+            host: "1.1.1.1".to_owned(),
+            port: Some(853),
+            group: Some("RU".to_owned()),
+            params: Default::default(),
+        };
+        let resp = res
+            .resolve(
+                &ResolutionPlan::Chain(vec![ep], vec![], FallbackPolicy::Never),
+                "www.example",
+                Qtype::A,
+            )
+            .expect("zero-id DoQ exchange verifies");
+        assert_eq!(resp.answers.len(), 1);
+        let wires = captured.lock().expect("doq capture");
+        assert_eq!(wires.len(), 1, "one query — one exchange");
+        assert_eq!(
+            &wires[0][0..2],
+            &[0x00, 0x00],
+            "the DoQ wire carries the normative zero id"
+        );
     }
 
     /// Plain-over-seam keeps the TC=1 → TCP retry rule THROUGH THE SAME

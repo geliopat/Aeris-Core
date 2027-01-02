@@ -24,6 +24,11 @@ pub struct DoqTransport {
 }
 
 /// RFC 9250 §4: prefix a DNS message with its 2-byte BE length.
+/// AUD-T2-12: фрейминг ID-независим — дисциплина DNS message id
+/// (RFC 9250 §4.2.1 / mihomo `dns/doq.go:94-106`: на DoQ- проводе
+/// MUST нулевой) применяется при построении запроса
+/// (orchestrator `wire_id_for`), а исходный id восстанавливается
+/// в разобранном ответе (`restore_transaction_id`).
 pub fn doq_frame(wire: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(wire.len() + 2);
     out.extend_from_slice(&(wire.len() as u16).to_be_bytes());
