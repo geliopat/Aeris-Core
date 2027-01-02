@@ -6,10 +6,20 @@
 //! | Fixture | SHA256 | Bytes | Source |
 //! |---|---|---|---|
 //! | zapret-lib.lua | e5a0e83ca363f8df8ff8e7460fa1dc5e3b4a930932be1048593a9465fffbd944 | 96738 | bol-van/zapret2@b2be05b == Flowseal@25e5ea9 |
-//! | zapret-antidpi.lua | 89f7185d50f9313fd0678ee71edfee96b1d5a88925226067824ee0396f2d9bee | 55907 | both upstreams |
+//! | zapret-antidpi.lua | cd02e6a420a86e713547f6a79ded8a7d12dcedf996da91368046717a30b1f69e | 58209 | both upstreams (pin¹); current bytes carry local diagnostic probes |
 //! | zapret-auto.lua | 9c38c9544ceb8d0914bbf4ef2d47ffee693c45f6d44017a2e533a972143425d6 | 23093 | bol-van/zapret2@b2be05b (absent in Flowseal@25e5ea9) |
-//! | blobs.lua | 86365d0896c20c97e04bcef9e229b84162a5aa0206116b534d57ff2d6c952a0f | 3368 | Flowseal@25e5ea9 ONLY (404 in zapret2@b2be05b) |
+//! | blobs.lua | 6894e66aa1814ee6808363b7eb6ae63c9261e90c4a655604c60ebe07ac735e0c | 3420 | Flowseal@25e5ea9 ONLY (404 in zapret2@b2be05b); current bytes add the tls_retext blob¹ |
 //! | wssize-retry.lua | e7741078ea28d4100c0ccf1c2e308a740ceb2c35494001a810179f8a27926200 | 3132 | Flowseal@25e5ea9 (strategy companion script) |
+//!
+//! ¹ AUD-T5-12: the pin-time upstream hashes (`89f7185d…`/55907 B for
+//! zapret-antidpi.lua, `86365d08…`/3368 B for blobs.lua) were
+//! byte-exact at Core `6bc0750`, but the fixtures were changed after
+//! the pin — antidpi: local diagnostic probes (commits `4223887`,
+//! `11a3bce`); blobs: the `tls_retext` blob from the reference
+//! distribution (commit `ebf1d43`). The table above records the
+//! CURRENT bytes (verified by
+//! `fixture_integrity_matches_recorded_provenance`); the pin-time
+//! upstream hashes live in docs/UPSTREAM-LICENSES.md as history.
 //!
 //! Per-artifact review (DEPENDENCY-POLICY rule 7): MIT on both
 //! upstreams, hashes pinned, surface scanned — compatibility test
@@ -399,4 +409,64 @@ fn auto_list_append_fixture_shape() {
     let text = std::fs::read_to_string(&list).unwrap();
     assert!(text.contains("appended.example"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// AUD-T5-12 регрессия: побайтовая целостность фикстур. Таблица
+/// provenance (заголовок этого файла + docs/UPSTREAM-LICENSES.md)
+/// закрепляет ТЕКУЩИЕ байты — дрейф без обновления таблицы =
+/// провал теста. `zapret-antidpi.lua` и `blobs.lua` намеренно
+/// отклонились от апстрим-пина (диагностические пробы `4223887`/
+/// `11a3bce`; блоб `tls_retext` `ebf1d43`) — апстрим-пины сохранены
+/// в UPSTREAM-LICENSES.md как исторические; возврат к побайтовой
+/// точности апстрима — отдельное решение с повторной скачкой.
+#[test]
+fn fixture_integrity_matches_recorded_provenance() {
+    use sha2::{Digest, Sha256};
+
+    // (имя, ожидаемый SHA-256 текущих байт, ожидаемый размер)
+    const EXPECTED: &[(&str, &str, u64)] = &[
+        (
+            "zapret-lib.lua",
+            "e5a0e83ca363f8df8ff8e7460fa1dc5e3b4a930932be1048593a9465fffbd944",
+            96738,
+        ),
+        (
+            "zapret-antidpi.lua",
+            "cd02e6a420a86e713547f6a79ded8a7d12dcedf996da91368046717a30b1f69e",
+            58209,
+        ),
+        (
+            "zapret-auto.lua",
+            "9c38c9544ceb8d0914bbf4ef2d47ffee693c45f6d44017a2e533a972143425d6",
+            23093,
+        ),
+        (
+            "blobs.lua",
+            "6894e66aa1814ee6808363b7eb6ae63c9261e90c4a655604c60ebe07ac735e0c",
+            3420,
+        ),
+        (
+            "wssize-retry.lua",
+            "e7741078ea28d4100c0ccf1c2e308a740ceb2c35494001a810179f8a27926200",
+            3132,
+        ),
+    ];
+
+    for (name, expected_hash, expected_len) in EXPECTED {
+        let path = fixtures_dir().join(name);
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| {
+            panic!("фикстура {name} недоступна ({e}) — побайтовая привязка нарушена")
+        });
+        assert_eq!(
+            bytes.len() as u64,
+            *expected_len,
+            "размер фикстуры {name} дрейфует — обновить таблицу provenance"
+        );
+        let digest = Sha256::digest(&bytes);
+        let actual: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            actual, *expected_hash,
+            "SHA-256 фикстуры {name} дрейфует — обновить таблицу provenance (и UPSTREAM-LICENSES.md)"
+        );
+    }
 }
