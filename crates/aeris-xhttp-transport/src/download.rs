@@ -67,6 +67,10 @@ impl DownloadOrchestrator {
                 // сессии проводиться через aeris-connect
                 // `xhttp_download_http_config`).
                 h2_keep_alive: None,
+                // AUD-T3B-06: окно приёма стрима — та же ДОРМАНТНАЯ
+                // поверхность (рабочий download-путь — aeris-connect
+                // `xhttp_download_http_config`, окно проводит там).
+                h2_stream_window: None,
             };
             let client = HttpClient::new(ds_config)?;
             let xmux = XmuxManager::new(ds.xmux_config.clone())?;

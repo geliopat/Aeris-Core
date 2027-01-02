@@ -2302,7 +2302,8 @@ pub(crate) fn parse_xhttp_opts(
         }
     }
     // Целое: `max-receive-buffer-per-stream` (Go `int` — отрицательные
-    // проходят шейп-гейта; рантайм-гейт диапазона — `XHttpSettings`).
+    // проходят шейп-гейта; рантайм-гейт диапазона 0…2147483647 —
+    // `XHttpSettings::try_new`, AUD-T3B-06: гейт реализован).
     let max_receive_buffer_per_stream = match opts.get("max-receive-buffer-per-stream") {
         None | Some(serde_json::Value::Null) => None,
         Some(v) => Some(v.as_i64().ok_or(ConnectError::InvalidField(
@@ -3017,6 +3018,20 @@ pub(crate) async fn apply_node_encryption(
 
 // ===================== XMUX-пул ноды (паритет-фоллоу-аут 4а) =====================
 
+/// AUD-T3B-06: резолв `max-receive-buffer-per-stream` в окно приёма
+/// h2-стрима (`SETTINGS_INITIAL_WINDOW_SIZE`). Семантика эталона
+/// (mihomo `vless.go:629-632` + `HTTP2Config.MaxReceiveBufferPerStream`
+/// @ `transport/xhttp/client.go:226`): диапазон 0…2147483647; `0` /
+/// отсутствие = дефолт (окно отпечатка). Фильтр защитный — значение
+/// может прийти из НЕпровалидированного источника (пул-фабрика
+/// строится ДО сессионной валидации `XHttpSettings::try_new`):
+/// вне диапазона → `None` (дефолт), fail-safe.
+pub(crate) fn xhttp_h2_stream_window(value: Option<i64>) -> Option<u32> {
+    value
+        .filter(|&v| (1..=2_147_483_647).contains(&v))
+        .and_then(|v| u32::try_from(v).ok())
+}
+
 /// Конфигурация rustls-ноги основной стороны сессии (единый
 /// источник: пул-фабрика И сессионный путь без пула — дисциплина
 /// сессии паритета `connect_xhttp`: alpn/fingerprint/SNI, таймаут
@@ -3035,6 +3050,13 @@ pub(crate) fn xhttp_upload_http_config(spec: &NodeSpec) -> aeris_xhttp_transport
         // PING-луп долгоживущих chromium-ног (5а — h-keep-alive-period):
         // период резолвится из блока ноды (дефолт 45s без блока).
         h2_keep_alive: crate::xhttp_pool::keepalive_period(spec.xhttp_reuse.as_deref()),
+        // AUD-T3B-06: окно приёма стрима из `max-receive-buffer-per-
+        // stream` ноды (дефолт/0 — окно отпечатка).
+        h2_stream_window: xhttp_h2_stream_window(
+            spec.xhttp_opts
+                .as_ref()
+                .and_then(|o| o.max_receive_buffer_per_stream),
+        ),
     }
 }
 
@@ -3093,6 +3115,15 @@ pub(crate) fn xhttp_download_http_config(
         h2_keep_alive: crate::xhttp_pool::keepalive_period(
             ds.reuse.as_deref().or(spec.xhttp_reuse.as_deref()),
         ),
+        // AUD-T3B-06: окно приёма стрима download-стороны —
+        // переопределение блока ПЕРЕКРЫВАЕТ значение ноды (паритет
+        // `downloadH2ReceiveWindow := lo.FromPtrOr(ds.MaxReceiveBufferPerStream,
+        // h2ReceiveWindow)` @ `vless.go:817`).
+        h2_stream_window: xhttp_h2_stream_window(ds.max_receive_buffer_per_stream.or_else(|| {
+            spec.xhttp_opts
+                .as_ref()
+                .and_then(|o| o.max_receive_buffer_per_stream)
+        })),
     }
 }
 
@@ -3151,9 +3182,20 @@ pub async fn xhttp_pool_for_node(
         // период резолвится ОДИН раз на ноду (блок ноды задан — пул
         // строится только из него).
         let upload_keepalive = crate::xhttp_pool::keepalive_period(Some(reuse));
+        // AUD-T3B-06: окно приёма стрима — ОДИН раз на ноду (значение
+        // ноды; download-ядро ниже переопределяет).
+        let upload_window = xhttp_h2_stream_window(
+            spec.xhttp_opts
+                .as_ref()
+                .and_then(|o| o.max_receive_buffer_per_stream),
+        );
         Arc::new(move || {
             Ok(PooledLeg::Reality(Arc::new(
-                crate::xhttp_pool::RealityLeg::new(reality_config.clone(), upload_keepalive),
+                crate::xhttp_pool::RealityLeg::new(
+                    reality_config.clone(),
+                    upload_keepalive,
+                    upload_window,
+                ),
             )))
         })
     } else {
@@ -3197,11 +3239,22 @@ pub async fn xhttp_pool_for_node(
                 // стороны (перекрывает родительский — паритет
                 // `downloadHKeepAlivePeriod` @ `vless.go:835`).
                 let download_keepalive = crate::xhttp_pool::keepalive_period(Some(d_reuse));
+                // AUD-T3B-06: окно приёма стрима download-ядра —
+                // переопределение блока ПЕРЕКРЫВАЕТ значение ноды
+                // (паритет `lo.FromPtrOr(ds.MaxReceiveBufferPerStream,
+                // h2ReceiveWindow)` @ `vless.go:817`).
+                let download_window =
+                    xhttp_h2_stream_window(ds.max_receive_buffer_per_stream.or_else(|| {
+                        spec.xhttp_opts
+                            .as_ref()
+                            .and_then(|o| o.max_receive_buffer_per_stream)
+                    }));
                 Arc::new(move || {
                     Ok(PooledLeg::Reality(Arc::new(
                         crate::xhttp_pool::RealityLeg::new(
                             reality_config.clone(),
                             download_keepalive,
+                            download_window,
                         ),
                     )))
                 })
@@ -3899,6 +3952,9 @@ pub async fn connect_xhttp(
         fingerprint: spec.fingerprint.clone(),
         // Тестовый контур packet-up: PING-луп не запрошен (5а).
         h2_keep_alive: None,
+        // AUD-T3B-06: окно приёма стрима (max-receive-buffer-per-stream;
+        // дефолт/0 — окно отпечатка).
+        h2_stream_window: xhttp_h2_stream_window(settings.max_receive_buffer_per_stream()),
     };
 
     // 4. GET downlink runs CONCURRENTLY with the POST loop (try_join). The
@@ -4202,6 +4258,9 @@ pub async fn connect_xhttp_reality(
     let profile =
         aeris_tls::fingerprints::resolve_for_connection(spec.fingerprint.as_deref().unwrap_or(""))
             .0;
+    // AUD-T3B-06: окно приёма стрима инлайн h2-ноги
+    // (max-receive-buffer-per-stream; дефолт/0 — окно отпечатка).
+    let stream_window = xhttp_h2_stream_window(settings.max_receive_buffer_per_stream());
 
     // 4. Resolve + dial; protocol failure on a reachable address is
     //    authoritative (no cross-family retry), matching connect_node.
@@ -4232,6 +4291,8 @@ pub async fn connect_xhttp_reality(
                     min_bytes,
                     std::time::Duration::from_secs(15),
                     profile,
+                    // AUD-T3B-06: окно приёма стрима.
+                    stream_window,
                 )
                 .await)
             })
@@ -4407,6 +4468,9 @@ async fn connect_xhttp_reality_split(
     let profile =
         aeris_tls::fingerprints::resolve_for_connection(spec.fingerprint.as_deref().unwrap_or(""))
             .0;
+    // AUD-T3B-06: окно приёма стрима для ОБОИХ инлайн h2-ног
+    // (max-receive-buffer-per-stream ноды; дефолт/0 — окно отпечатка).
+    let stream_window = xhttp_h2_stream_window(settings.max_receive_buffer_per_stream());
 
     let addrs = resolve_server(&spec.server, spec.port, spec.dial.ip_version).await?;
     // 12-43c N2: гонка/серийный диал (гейт `tcp-concurrent` —
@@ -4478,6 +4542,8 @@ async fn connect_xhttp_reality_split(
                         down_min,
                         std::time::Duration::from_secs(15),
                         profile,
+                        // AUD-T3B-06: окно приёма стрима.
+                        stream_window,
                     )
                     .await)
                 })
@@ -4508,6 +4574,8 @@ async fn connect_xhttp_reality_split(
                         upload_req,
                         upload_body,
                         profile,
+                        // AUD-T3B-06: окно приёма стрима.
+                        stream_window,
                     )
                     .await
                     .map_err(|_| aeris_reality::Error::Handshake)

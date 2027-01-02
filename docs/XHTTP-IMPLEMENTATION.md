@@ -156,10 +156,17 @@ Wire-peer Aeris — сервер Xray, поэтому при расхожден�
     Границы (честные, задокументированы в доке `xhttp_download`):
     security-аддоны — `Unsupported` на разборе; `tls: false` —
     `Unsupported` на конструкторе сессии (прод-путь TLS-only);
-    `host`/`max-receive-buffer-per-stream` — дормантны (как у
-    основного блока). `DownloadOrchestrator` (XMUX-оркестрация
-    транспортно-крейтового шва) в этой проводке НЕ используется —
-    семантика 4а — клиентская (mihomo `reuse.go`).
+    `host` — дормантен (цель — резолв-адрес).
+    `max-receive-buffer-per-stream` — ПРОВОЖЁН (AUD-T3B-06): окно
+    приёма h2-стрима (`SETTINGS_INITIAL_WINDOW_SIZE`) проводится во
+    все h2-ноги (rustls/reality/reality-pooled + download-сторона);
+    переопределение download-блока ПЕРЕКРЫВАЕТ значение ноды
+    (паритет `lo.FromPtrOr(ds.MaxReceiveBufferPerStream,
+    h2ReceiveWindow)` @ `vless.go:817`); диапазон 0…2147483647 —
+    гейт `XHttpSettings::try_new` (паритет `vless.go:629-632`);
+    `0`/отсутствие = окно отпечатка (дефолт). `DownloadOrchestrator`
+    (XMUX-оркестрация транспортно-крейтового шва) в этой проводке НЕ
+    используется — семантика 4а — клиентская (mihomo `reuse.go`).
 - **HTTP/3 транспорт**: реализовано (PR #34 — `h3.rs`: quinn `=0.11.12`
   без дефолтных фичей — ring исключён из runtime-дерева, инвариант D-30;
   `h3 =0.0.9` + `h3-quinn =0.0.12`; ALPN форсируется в `["h3"]`).

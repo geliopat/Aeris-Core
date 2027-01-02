@@ -152,6 +152,9 @@ async fn firefox_profile_collects_body_larger_than_stream_window() {
         TOTAL,
         Duration::from_secs(10),
         profile,
+        // AUD-T3B-06: окно отпечатка (дефолт) — тест проверяет flow-
+        // control при 16 KiB окне Firefox.
+        None,
     )
     .await
     .unwrap();
@@ -181,6 +184,8 @@ async fn firefox_profile_inline_collects_body_larger_than_stream_window() {
         TOTAL,
         Duration::from_secs(10),
         profile,
+        // AUD-T3B-06: окно отпечатка (дефолт).
+        None,
     )
     .await
     .unwrap();

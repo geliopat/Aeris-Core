@@ -566,7 +566,11 @@ impl PacketUpAccumulator {
 /// держит исполнителя).
 enum LegBackend {
     Rustls(Arc<HttpClient>),
-    Reality(aeris_reality::RealityConfig, Option<Duration>),
+    /// `(рекорд-материалы, PING-период, окно приёма стрима)`.
+    /// `stream_window` — AUD-T3B-06: проводка
+    /// `max-receive-buffer-per-stream` в h2-ноги рекорда (`None` —
+    /// окно отпечатка).
+    Reality(aeris_reality::RealityConfig, Option<Duration>, Option<u32>),
     RealityPooled(Arc<RealityLeg>),
 }
 
@@ -606,15 +610,24 @@ impl LegBackend {
                 .execute_stream_one_chromium(prepared, target, body_rx, deadline)
                 .await
                 .map_err(ConnectError::XHttp),
-            Self::Reality(config, keepalive) => {
+            Self::Reality(config, keepalive, stream_window) => {
                 let request = build_h2_request(prepared, target).map_err(ConnectError::XHttp)?;
                 let tunnel =
                     Self::reality_leg(target, config, std::time::Instant::now() + deadline).await?;
                 // PING-луп долгоживущего стрим-он-соединения (5а —
                 // h-keep-alive-period): луп привязан к downlink-у.
-                h2_open_with_profile(tunnel, request, Some(body_rx), deadline, None, *keepalive)
-                    .await
-                    .map_err(ConnectError::XHttp)
+                h2_open_with_profile(
+                    tunnel,
+                    request,
+                    Some(body_rx),
+                    deadline,
+                    None,
+                    *keepalive,
+                    // AUD-T3B-06: окно приёма стрима.
+                    *stream_window,
+                )
+                .await
+                .map_err(ConnectError::XHttp)
             }
             // 4б: стрим на ШАРОЙ персистентной сессии записи пула
             // (соединение — одно на все обмены сессии).
@@ -645,16 +658,24 @@ impl LegBackend {
                 .execute_downlink_open(prepared, target, deadline)
                 .await
                 .map_err(ConnectError::XHttp),
-            Self::Reality(config, keepalive) => {
+            Self::Reality(config, keepalive, stream_window) => {
                 let request = build_h2_request(prepared, target).map_err(ConnectError::XHttp)?;
                 let tunnel =
                     Self::reality_leg(target, config, std::time::Instant::now() + deadline).await?;
                 // PING-луп долгоживущего GET-даунлинка (5а —
                 // h-keep-alive-period): луп привязан к downlink-у.
-                let (status, downlink, _no_uplink) =
-                    h2_open_with_profile(tunnel, request, None, deadline, None, *keepalive)
-                        .await
-                        .map_err(ConnectError::XHttp)?;
+                let (status, downlink, _no_uplink) = h2_open_with_profile(
+                    tunnel,
+                    request,
+                    None,
+                    deadline,
+                    None,
+                    *keepalive,
+                    // AUD-T3B-06: окно приёма стрима.
+                    *stream_window,
+                )
+                .await
+                .map_err(ConnectError::XHttp)?;
                 Ok((status, downlink))
             }
             // 4б: GET-стрим на ШАРОЙ персистентной сессии записи.
@@ -728,12 +749,15 @@ impl LegBackend {
             Self::Rustls(client) => client
                 .spawn_uplink_fire_and_forget(prepared, target, body_rx)
                 .map_err(ConnectError::XHttp),
-            Self::Reality(config, keepalive) => {
+            Self::Reality(config, keepalive, stream_window) => {
                 let up_req = build_h2_request(prepared, target).map_err(ConnectError::XHttp)?;
                 let config = config.clone();
                 let target = target.clone();
                 // PING-период (5а) — значением (задача `move`).
                 let keepalive = *keepalive;
+                // AUD-T3B-06: окно приёма стрима — значением (задача
+                // `move`).
+                let stream_window = *stream_window;
                 // Дисциплина fire-and-forget — паритет
                 // `spawn_uplink_fire_and_forget` @ `client.rs:311-331`
                 // (задача глотает ошибки; хендшейк-дедлайн — бюджет
@@ -744,7 +768,12 @@ impl LegBackend {
                     let deadline = std::time::Instant::now() + SESSION_OPEN_DEADLINE;
                     if let Ok(tunnel) = Self::reality_leg(&target, &config, deadline).await {
                         let _ = h2_uplink_fire_and_forget_with_profile(
-                            tunnel, up_req, body_rx, None, keepalive,
+                            tunnel,
+                            up_req,
+                            body_rx,
+                            None,
+                            keepalive,
+                            stream_window,
                         )
                         .await;
                     }
@@ -791,14 +820,23 @@ impl LegBackend {
             // Короткоживущий буферизованный обмен (5а — решение
             // владельца, узел 3: время жизни < периода — PING-луп
             // не заводится).
-            Self::Reality(config, _) => {
+            Self::Reality(config, _, stream_window) => {
                 let request = build_h2_request(prepared, target).map_err(ConnectError::XHttp)?;
                 let body = prepared_body(prepared).map_err(ConnectError::XHttp)?;
                 let tunnel =
                     Self::reality_leg(target, config, std::time::Instant::now() + deadline).await?;
-                h2_exchange_with_profile(tunnel, request, body, min_bytes, deadline, None)
-                    .await
-                    .map_err(ConnectError::XHttp)?;
+                h2_exchange_with_profile(
+                    tunnel,
+                    request,
+                    body,
+                    min_bytes,
+                    deadline,
+                    None,
+                    // AUD-T3B-06: окно приёма стрима.
+                    *stream_window,
+                )
+                .await
+                .map_err(ConnectError::XHttp)?;
                 Ok(())
             }
             // 4б: POST — НОВЫЙ стрим на шаринг-персистентной сессии
@@ -1157,6 +1195,12 @@ pub async fn connect_xhttp_session(
     // блока ноды (дефолт 45s без блока — эталонный H2-транспорт
     // пингует ВСЕГДА, решение владельца 01.01, узел 4).
     let upload_keepalive = crate::xhttp_pool::keepalive_period(spec.xhttp_reuse.as_deref());
+    // AUD-T3B-06: окно приёма h2-стрима основной стороны (значение
+    // ноды `max-receive-buffer-per-stream`; дефолт/0 — окно
+    // отпечатка). Консумируется reality-ногой ниже (rustls-нога —
+    // через `xhttp_upload_http_config`).
+    let upload_stream_window =
+        crate::xhttp_h2_stream_window(settings.max_receive_buffer_per_stream());
     let backend = match reality_config.as_ref() {
         Some(config) => {
             if let Some(p) = pool.as_ref() {
@@ -1181,7 +1225,7 @@ pub async fn connect_xhttp_session(
                 pool_guard = Some(guard);
                 LegBackend::RealityPooled(leg)
             } else {
-                LegBackend::Reality(config.clone(), upload_keepalive)
+                LegBackend::Reality(config.clone(), upload_keepalive, upload_stream_window)
             }
         }
         None => match pool.as_ref() {
@@ -1275,8 +1319,12 @@ pub async fn connect_xhttp_session(
             // (паритет `vless.go:822-825`: Host/Path/Headers — ЗАМЕНА
             // целиком, не слияние — семантика `lo.FromPtrOr`; пустая
             // строка = отсутствие — задокументировано в доке модуля).
-            // `host`/`max-receive-buffer-per-stream` ДОРМАНТНЫ в
-            // сессионном пути (как у основного блока — док модуля).
+            // `host` ДОРМАНТЕН в сессионном пути (цель — резолв-адрес;
+            // док модуля). `max-receive-buffer-per-stream` — AUD-T3B-06:
+            // переопределение блока ПЕРЕКРЫВАЕТ значение ноды
+            // (паритет `downloadH2ReceiveWindow :=
+            // lo.FromPtrOr(ds.MaxReceiveBufferPerStream,
+            // h2ReceiveWindow)` @ `vless.go:817`).
             let download_opts = XHttpOptions {
                 path: ds.path.clone().unwrap_or_else(|| options.path.clone()),
                 host: ds.host.clone().unwrap_or_else(|| options.host.clone()),
@@ -1284,10 +1332,17 @@ pub async fn connect_xhttp_session(
                     .headers
                     .clone()
                     .unwrap_or_else(|| options.headers.clone()),
+                max_receive_buffer_per_stream: ds
+                    .max_receive_buffer_per_stream
+                    .or(options.max_receive_buffer_per_stream),
                 ..options.clone()
             };
             let download_settings =
                 XHttpSettings::try_new(&download_opts).map_err(ConnectError::XHttp)?;
+            // AUD-T3B-06: окно приёма h2-стрима download-стороны
+            // (переопределение уже применено в `download_opts`).
+            let download_stream_window =
+                crate::xhttp_h2_stream_window(download_settings.max_receive_buffer_per_stream());
             // Исполнитель: пул (паритет-фоллоу-аут 4а) — аренда
             // вложенного ядра download-стороны, ИНАЧЕ разделение
             // upload-аренды (`onlyRoundTripper`-семантика
@@ -1360,9 +1415,11 @@ pub async fn connect_xhttp_session(
                             (None, Some(leg), Some(_)) => {
                                 LegBackend::RealityPooled(Arc::clone(leg))
                             }
-                            (None, None, Some(config)) => {
-                                LegBackend::Reality(config.clone(), download_keepalive)
-                            }
+                            (None, None, Some(config)) => LegBackend::Reality(
+                                config.clone(),
+                                download_keepalive,
+                                download_stream_window,
+                            ),
                             _ => {
                                 return Err(ConnectError::InvalidField(
                                     "xhttp pool upload leg (pool built from the same node spec)",
@@ -1372,7 +1429,11 @@ pub async fn connect_xhttp_session(
                     }
                 },
                 None => match reality_config.as_ref() {
-                    Some(config) => LegBackend::Reality(config.clone(), download_keepalive),
+                    Some(config) => LegBackend::Reality(
+                        config.clone(),
+                        download_keepalive,
+                        download_stream_window,
+                    ),
                     None => {
                         let download_tls = crate::xhttp_download_tls_config(spec, ds).await?;
                         let download_config = crate::xhttp_download_http_config(spec, ds);

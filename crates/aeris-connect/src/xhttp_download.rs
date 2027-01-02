@@ -74,7 +74,10 @@ pub struct XHttpDownloadBlock {
     /// ЗАМЕНА целиком, не слияние — семантика `lo.FromPtrOr`).
     pub headers: Option<BTreeMap<String, String>>,
     /// `max-receive-buffer-per-stream` (паритет `vless.go:817`:
-    /// дефолт — значение родителя). ДОРМАНТНО (основное поле тоже).
+    /// дефолт — значение родителя). AUD-T3B-06: ПРОВОЖЁН в h2-ноги
+    /// download-стороны — переопределение блока ПЕРЕКРЫВАЕТ значение
+    /// ноды (`lo.FromPtrOr`); диапазон 0…2147483647 — гейт
+    /// `XHttpSettings::try_new` (общий с основным блоком).
     pub max_receive_buffer_per_stream: Option<i64>,
     // --- proxy-часть: download-адрес + TLS-конструкция ---
     /// `server` (паритет `vless.go:732`: дефолт — сервер родителя).

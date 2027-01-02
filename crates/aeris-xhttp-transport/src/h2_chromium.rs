@@ -95,13 +95,26 @@ pub fn firefox_h2_builder() -> h2::client::Builder {
 /// Chromium set — the interim policy of PARITY §3 (Chromium randomizes its
 /// wire shape per connection, so a fixed Chromium order is the sanctioned
 /// baseline).
+///
+/// `stream_window` — AUD-T3B-06: явное переопределение окна приёма
+/// стрима (`SETTINGS_INITIAL_WINDOW_SIZE`; паритет mihomo
+/// `HTTP2Config.MaxReceiveBufferPerStream` @ `transport/xhttp/client.go:226`).
+/// `Some(w)` перекрывает окно отпечатка (вызов сеттера повторно —
+/// последний Wins); `None` — окно отпечатка без изменений (дефолт /
+/// `max-receive-buffer-per-stream` не задан).
 pub fn h2_builder_for_profile(
     profile: Option<&aeris_tls::fingerprints::BrowserProfile>,
+    stream_window: Option<u32>,
 ) -> h2::client::Builder {
-    match profile.map(|p| p.id) {
+    let mut builder = match profile.map(|p| p.id) {
         Some("firefox") => firefox_h2_builder(),
         _ => chromium_h2_builder(),
+    };
+    if let Some(w) = stream_window {
+        // Сеттер мутирует на месте (`&mut self`) — последний вызов Wins.
+        builder.initial_window_size(w);
     }
+    builder
 }
 
 /// Perform one Chromium-fingerprinted h2 exchange over an already-established
@@ -122,7 +135,7 @@ pub async fn chromium_h2_exchange<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    h2_exchange_with_profile(stream, request, body, min_bytes, deadline, None).await
+    h2_exchange_with_profile(stream, request, body, min_bytes, deadline, None, None).await
 }
 
 /// Profile-aware variant of [`chromium_h2_exchange`]: the h2 SETTINGS set is
@@ -135,11 +148,12 @@ pub async fn h2_exchange_with_profile<S>(
     min_bytes: usize,
     deadline: Duration,
     profile: Option<&aeris_tls::fingerprints::BrowserProfile>,
+    stream_window: Option<u32>,
 ) -> Result<(u16, Vec<u8>), Error>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut send_request, connection) = h2_builder_for_profile(profile)
+    let (mut send_request, connection) = h2_builder_for_profile(profile, stream_window)
         .handshake(stream)
         .await
         .map_err(|_| Error::Transport)?;
@@ -222,7 +236,7 @@ pub async fn chromium_h2_exchange_inline<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    h2_exchange_inline_with_profile(stream, request, body, min_bytes, deadline, None).await
+    h2_exchange_inline_with_profile(stream, request, body, min_bytes, deadline, None, None).await
 }
 
 /// Profile-aware variant of [`chromium_h2_exchange_inline`] (see
@@ -234,11 +248,12 @@ pub async fn h2_exchange_inline_with_profile<S>(
     min_bytes: usize,
     deadline: Duration,
     profile: Option<&aeris_tls::fingerprints::BrowserProfile>,
+    stream_window: Option<u32>,
 ) -> Result<(u16, Vec<u8>), Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let (mut send_request, mut connection) = h2_builder_for_profile(profile)
+    let (mut send_request, mut connection) = h2_builder_for_profile(profile, stream_window)
         .handshake(&mut stream)
         .await
         .map_err(|_| Error::Transport)?;
@@ -328,7 +343,7 @@ pub async fn chromium_h2_send_uplink_headless<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    h2_send_uplink_headless_with_profile(stream, request, body, None).await
+    h2_send_uplink_headless_with_profile(stream, request, body, None, None).await
 }
 
 /// Profile-aware variant of [`chromium_h2_send_uplink_headless`] (see
@@ -338,11 +353,12 @@ pub async fn h2_send_uplink_headless_with_profile<S>(
     request: hyper::http::Request<()>,
     body: Bytes,
     profile: Option<&aeris_tls::fingerprints::BrowserProfile>,
+    stream_window: Option<u32>,
 ) -> Result<(), Error>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let (mut send_request, mut connection) = h2_builder_for_profile(profile)
+    let (mut send_request, mut connection) = h2_builder_for_profile(profile, stream_window)
         .handshake(stream)
         .await
         .map_err(|_| Error::Transport)?;
@@ -495,7 +511,7 @@ where
     // PING-луп не запрошен (legacy-форма без периода — семантика 5а
     // выносится вызывающей стороной через
     // [`h2_open_with_profile`]).
-    h2_open_with_profile(stream, request, body_rx, deadline, None, None).await
+    h2_open_with_profile(stream, request, body_rx, deadline, None, None, None).await
 }
 
 /// Profile-aware variant of [`chromium_h2_open`] (see
@@ -515,11 +531,12 @@ pub async fn h2_open_with_profile<S>(
     deadline: Duration,
     profile: Option<&aeris_tls::fingerprints::BrowserProfile>,
     keepalive: Option<Duration>,
+    stream_window: Option<u32>,
 ) -> Result<(u16, H2Downlink, Option<tokio::task::JoinHandle<()>>), Error>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut send_request, mut connection) = h2_builder_for_profile(profile)
+    let (mut send_request, mut connection) = h2_builder_for_profile(profile, stream_window)
         .handshake(stream)
         .await
         .map_err(|_| Error::Transport)?;
@@ -586,7 +603,7 @@ pub async fn chromium_h2_uplink_fire_and_forget<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    h2_uplink_fire_and_forget_with_profile(stream, request, body_rx, None, None).await
+    h2_uplink_fire_and_forget_with_profile(stream, request, body_rx, None, None, None).await
 }
 
 /// Profile-aware variant of [`chromium_h2_uplink_fire_and_forget`] (see
@@ -603,11 +620,12 @@ pub async fn h2_uplink_fire_and_forget_with_profile<S>(
     mut body_rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
     profile: Option<&aeris_tls::fingerprints::BrowserProfile>,
     keepalive: Option<Duration>,
+    stream_window: Option<u32>,
 ) -> Result<(), Error>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut send_request, mut connection) = h2_builder_for_profile(profile)
+    let (mut send_request, mut connection) = h2_builder_for_profile(profile, stream_window)
         .handshake(stream)
         .await
         .map_err(|_| Error::Transport)?;
@@ -676,23 +694,52 @@ mod tests {
         // every other profile and None keep the Chromium set (interim policy).
         let firefox = aeris_tls::fingerprints::FIREFOX;
         assert_eq!(
-            h2_builder_for_profile(Some(&firefox))
+            h2_builder_for_profile(Some(&firefox), None)
                 .settings()
                 .initial_window_size(),
             Some(FIREFOX_STREAM_WINDOW)
         );
         assert_eq!(
-            h2_builder_for_profile(Some(&firefox)).initial_target_connection_window_size(),
+            h2_builder_for_profile(Some(&firefox), None).initial_target_connection_window_size(),
             None
         );
         assert_eq!(
-            h2_builder_for_profile(Some(&aeris_tls::fingerprints::CHROMIUM))
+            h2_builder_for_profile(Some(&aeris_tls::fingerprints::CHROMIUM), None)
                 .initial_target_connection_window_size(),
             Some(CHROMIUM_CONN_WINDOW)
         );
         assert_eq!(
-            h2_builder_for_profile(None).initial_target_connection_window_size(),
+            h2_builder_for_profile(None, None).initial_target_connection_window_size(),
             Some(CHROMIUM_CONN_WINDOW)
+        );
+    }
+
+    /// AUD-T3B-06 регрессия: явное `stream_window` ПЕРЕКРЫВАЕТ окно
+    /// отпечатка (паритет mihomo `HTTP2Config.MaxReceiveBufferPerStream`);
+    /// `None` — окно отпечатка без изменений.
+    #[test]
+    fn builder_stream_window_override() {
+        // chromium-дефолт 6 MiB → явное 4096 перекрывает.
+        assert_eq!(
+            h2_builder_for_profile(None, Some(4096))
+                .settings()
+                .initial_window_size(),
+            Some(4096)
+        );
+        // firefox-дефолт 16 KiB → явное 8 MiB перекрывает.
+        let firefox = aeris_tls::fingerprints::FIREFOX;
+        assert_eq!(
+            h2_builder_for_profile(Some(&firefox), Some(8 << 20))
+                .settings()
+                .initial_window_size(),
+            Some(8 << 20)
+        );
+        // None — дефолт отпечатка (chromium 6 MiB).
+        assert_eq!(
+            h2_builder_for_profile(None, None)
+                .settings()
+                .initial_window_size(),
+            Some(CHROMIUM_STREAM_WINDOW)
         );
     }
 }

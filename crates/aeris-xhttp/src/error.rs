@@ -25,6 +25,10 @@ pub enum Error {
     InvalidRange { field: &'static str },
     /// A range that must be strictly positive is not (e.g. `sc-max-each-post-bytes`).
     RangeMustBePositive { field: &'static str },
+    /// `max-receive-buffer-per-stream` is outside the reference-admitted
+    /// range `0..=2147483647` (AUD-T3B-06; parity `vless.go:629-632`,
+    /// `vless.go:818-820` for the download override).
+    MaxReceiveBufferOutOfRange,
     /// The session ID table/length combination admits fewer than 2^31 IDs.
     SessionSpaceTooSmall,
     /// `session-length` minimum is not greater than zero.
@@ -85,6 +89,10 @@ impl fmt::Display for Error {
                     "aeris-xhttp: range for `{field}` must be greater than zero"
                 )
             }
+            Self::MaxReceiveBufferOutOfRange => write!(
+                f,
+                "aeris-xhttp: `max-receive-buffer-per-stream` must be between 0 and 2147483647 bytes"
+            ),
             Self::SessionSpaceTooSmall => write!(
                 f,
                 "aeris-xhttp: `session-table`/`session-length` admit too few session IDs"

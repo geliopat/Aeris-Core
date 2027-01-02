@@ -44,6 +44,15 @@ pub struct HttpClientConfig {
     /// получает готовый [`Duration`]. Legacy hyper-путь (rustls-нога)
     /// PING-поверхности не имеет — REPORT-граница (док модуля).
     pub h2_keep_alive: Option<Duration>,
+    /// AUD-T3B-06: окно приёма h2-стрима (`SETTINGS_INITIAL_WINDOW_SIZE`;
+    /// паритет mihomo `HTTP2Config.MaxReceiveBufferPerStream` @
+    /// `transport/xhttp/client.go:226` — проводка `max-receive-
+    /// buffer-per-stream`). `Some(w)` перекрывает окно отпечатка на
+    /// chromium-h2-ногах; `None` — окно отпечатка (дефолт / поле не
+    /// задано). Семантика (диапазон 0…2147483647, `0`/отсутствие =
+    /// дефолт, download-переопределение) — на ПРОВОДКЕ (aeris-connect);
+    /// транспортный слой получает готовый `Option<u32>`.
+    pub h2_stream_window: Option<u32>,
 }
 
 impl Default for HttpClientConfig {
@@ -54,6 +63,7 @@ impl Default for HttpClientConfig {
             timeout_secs: Some(30),
             fingerprint: None,
             h2_keep_alive: None,
+            h2_stream_window: None,
         }
     }
 }
@@ -235,9 +245,17 @@ impl HttpClient {
         let request = build_h2_request(prepared, target)?;
         let body = prepared_body(prepared)?;
         let tls_stream = self.connect_tls(target).await?;
-        let (status, buf) =
-            h2_exchange_with_profile(tls_stream, request, body, min_bytes, deadline, profile)
-                .await?;
+        let (status, buf) = h2_exchange_with_profile(
+            tls_stream,
+            request,
+            body,
+            min_bytes,
+            deadline,
+            profile,
+            // AUD-T3B-06: окно приёма стрима (max-receive-buffer).
+            self.config.h2_stream_window,
+        )
+        .await?;
         debug_assert_eq!(status, 200); // exchange rejects non-success already
         Ok(buf)
     }
@@ -279,6 +297,8 @@ impl HttpClient {
             profile,
             // PING-луп долгоживущей стрим-он-ноги (5а — h-keep-alive-period).
             self.config.h2_keep_alive,
+            // AUD-T3B-06: окно приёма стрима (max-receive-buffer).
+            self.config.h2_stream_window,
         )
         .await
     }
@@ -308,6 +328,8 @@ impl HttpClient {
             profile,
             // PING-луп долгоживущего GET-даунлинка (5а).
             self.config.h2_keep_alive,
+            // AUD-T3B-06: окно приёма стрима (max-receive-buffer).
+            self.config.h2_stream_window,
         )
         .await?;
 
@@ -341,10 +363,18 @@ impl HttpClient {
         // PING-луп долгоживущего UPlink-соединения (5а —
         // h-keep-alive-period): период захвачен в задачу.
         let keepalive = self.config.h2_keep_alive;
+        // AUD-T3B-06: окно приёма стрима (max-receive-buffer) — захват
+        // в задачу аплинк-ноги.
+        let stream_window = self.config.h2_stream_window;
         let handle = tokio::spawn(async move {
             if let Ok(stream) = connect_tls(&tls, sni.as_deref(), &target_owned).await {
                 let _ = crate::h2_chromium::h2_uplink_fire_and_forget_with_profile(
-                    stream, up_req, body_rx, profile, keepalive,
+                    stream,
+                    up_req,
+                    body_rx,
+                    profile,
+                    keepalive,
+                    stream_window,
                 )
                 .await;
             }
@@ -375,6 +405,8 @@ impl HttpClient {
             profile,
             // PING-луп долгоживущего GET-даунлинка (5а).
             self.config.h2_keep_alive,
+            // AUD-T3B-06: окно приёма стрима (max-receive-buffer).
+            self.config.h2_stream_window,
         )
         .await?;
         Ok((status, downlink))

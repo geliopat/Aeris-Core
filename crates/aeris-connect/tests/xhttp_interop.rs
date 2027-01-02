@@ -629,6 +629,8 @@ async fn connect_node_session_pool_reuse_against_real_xray() {
                 // rustls-нога: PING-поверхности нет (REPORT-граница
                 // 5а — док `HttpClientConfig::h2_keep_alive`).
                 h2_keep_alive: None,
+                // AUD-T3B-06: окно приёма стрима — дефолт отпечатка.
+                h2_stream_window: None,
             };
             Ok(PooledLeg::Rustls(Arc::new(
                 HttpClient::with_tls_config(config, (*tls).clone())

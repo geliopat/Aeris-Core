@@ -274,6 +274,19 @@ impl XHttpSettings {
             });
         }
 
+        // AUD-T3B-06: `max-receive-buffer-per-stream` — рантайм-гейт
+        // диапазона 0…2147483647 (паритет `vless.go:629-632`:
+        // `h2ReceiveWindow < 0 || > 1<<31-1` → ошибка). Шейп-гейт
+        // разбора (aeris-connect) пропускает любой `i64` — обещанный
+        // здесь гейт и есть единственная точка проверки (оба пути —
+        // узел и download-клон — консумируют `try_new`).
+        if opts
+            .max_receive_buffer_per_stream
+            .is_some_and(|v| !(0..=2_147_483_647).contains(&v))
+        {
+            return Err(Error::MaxReceiveBufferOutOfRange);
+        }
+
         // Path/query normalization (Xray GetNormalizedPath/GetNormalizedQuery).
         let (path_part, query_part) = match opts.path.split_once('?') {
             Some((p, q)) => (p, q),
@@ -494,6 +507,52 @@ mod tests {
         assert_eq!(s.uplink_chunk_size(), s.sc_max_each_post_bytes());
         assert!(!s.no_grpc_header());
         assert_eq!(s.max_receive_buffer_per_stream(), None);
+    }
+
+    /// AUD-T3B-06 регрессия: диапазон `max-receive-buffer-per-stream`
+    /// 0…2147483647 (паритет mihomo `vless.go:629-632`:
+    /// `h2ReceiveWindow < 0 || > 1<<31-1` → ошибка). Сверка аудита:
+    /// эталон ОТКЛОНЯЕТ −1 и 2147483648 и ПРИМЕНЯЕТ 4096.
+    #[test]
+    fn max_receive_buffer_range_validation() {
+        //absent → дефолт (ок).
+        let s = XHttpSettings::try_new(&XHttpOptions::default()).unwrap();
+        assert_eq!(s.max_receive_buffer_per_stream(), None);
+        // 0 → ок (семантика «дефолт» Go-нулевого значения).
+        let s = XHttpSettings::try_new(&XHttpOptions {
+            max_receive_buffer_per_stream: Some(0),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(s.max_receive_buffer_per_stream(), Some(0));
+        // 4096 → ок (эталон применяет).
+        let s = XHttpSettings::try_new(&XHttpOptions {
+            max_receive_buffer_per_stream: Some(4096),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(s.max_receive_buffer_per_stream(), Some(4096));
+        // 2147483647 (2^31−1) → ок (верхняя граница).
+        let s = XHttpSettings::try_new(&XHttpOptions {
+            max_receive_buffer_per_stream: Some(2_147_483_647),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(s.max_receive_buffer_per_stream(), Some(2_147_483_647));
+        // −1 → отказ (эталон отклоняет).
+        let err = XHttpSettings::try_new(&XHttpOptions {
+            max_receive_buffer_per_stream: Some(-1),
+            ..Default::default()
+        })
+        .expect_err("отрицательное — отказ");
+        assert_eq!(err, Error::MaxReceiveBufferOutOfRange);
+        // 2147483648 (2^31) → отказ (эталон отклоняет).
+        let err = XHttpSettings::try_new(&XHttpOptions {
+            max_receive_buffer_per_stream: Some(2_147_483_648),
+            ..Default::default()
+        })
+        .expect_err("выше 2^31−1 — отказ");
+        assert_eq!(err, Error::MaxReceiveBufferOutOfRange);
     }
 
     #[test]

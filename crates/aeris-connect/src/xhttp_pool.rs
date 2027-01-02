@@ -269,6 +269,11 @@ pub struct RealityLeg {
     /// фабрикой ОДИН раз на ноду — [`keepalive_period`]; `None` —
     /// без PING).
     keepalive: Option<Duration>,
+    /// AUD-T3B-06: окно приёма h2-стрима (`SETTINGS_INITIAL_WINDOW_SIZE`;
+    /// проводка `max-receive-buffer-per-stream` ноды/download-блока).
+    /// `None` — окно отпечатка (дефолт). Захвачено фабрикой ОДИН раз
+    /// на ноду.
+    stream_window: Option<u32>,
     /// Установленная сессия (`None` — не установлена / мертва и
     /// ждёт переустановки).
     session: Mutex<Option<Arc<H2PersistentSession>>>,
@@ -287,10 +292,17 @@ impl RealityLeg {
     ///
     /// `keepalive` — период PING-лупа персистентной сессии (5а —
     /// `h-keep-alive-period`; резолв — [`keepalive_period`]).
-    pub fn new(config: aeris_reality::RealityConfig, keepalive: Option<Duration>) -> Self {
+    /// `stream_window` — AUD-T3B-06: окно приёма h2-стрима
+    /// (`max-receive-buffer-per-stream`; `None` — окно отпечатка).
+    pub fn new(
+        config: aeris_reality::RealityConfig,
+        keepalive: Option<Duration>,
+        stream_window: Option<u32>,
+    ) -> Self {
         Self {
             config,
             keepalive,
+            stream_window,
             session: Mutex::new(None),
             install_lock: tokio::sync::Mutex::new(()),
             install_target: Mutex::new(None),
@@ -336,7 +348,7 @@ impl RealityLeg {
         // h-keep-alive-period): период захвачен исполнителем.
         let tunnel = dial_reality_tunnel(&install_target, &self.config, handshake_deadline).await?;
         let session = Arc::new(
-            H2PersistentSession::open(tunnel, None, self.keepalive)
+            H2PersistentSession::open(tunnel, None, self.keepalive, self.stream_window)
                 .await
                 .map_err(ConnectError::XHttp)?,
         );
@@ -812,6 +824,8 @@ mod tests {
                     cipher_suite: None,
                 },
                 None,
+                // AUD-T3B-06: окно приёма стрима (тест — дефолт отпечатка).
+                None,
             ))))
         })
     }
@@ -953,6 +967,8 @@ mod tests {
                 cipher_suite: None,
             },
             Some(Duration::from_secs(30)),
+            // AUD-T3B-06: окно приёма стрима (тест — дефолт отпечатка).
+            None,
         );
         assert_eq!(leg.keepalive, Some(Duration::from_secs(30)));
         let leg_off = RealityLeg::new(
@@ -964,6 +980,8 @@ mod tests {
                 max_time_diff_secs: 60,
                 cipher_suite: None,
             },
+            None,
+            // AUD-T3B-06: окно приёма стрима (тест — дефолт отпечатка).
             None,
         );
         assert_eq!(leg_off.keepalive, None, "выключенный период");

@@ -106,11 +106,12 @@ impl H2PersistentSession {
         stream: S,
         profile: Option<&aeris_tls::fingerprints::BrowserProfile>,
         keepalive: Option<Duration>,
+        stream_window: Option<u32>,
     ) -> Result<Self, Error>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let (send_request, mut connection) = h2_builder_for_profile(profile)
+        let (send_request, mut connection) = h2_builder_for_profile(profile, stream_window)
             .handshake(stream)
             .await
             .map_err(|_| Error::Transport)?;
@@ -396,7 +397,7 @@ mod tests {
             Arc::clone(&streams),
         ));
 
-        let session = H2PersistentSession::open(client_io, None, None)
+        let session = H2PersistentSession::open(client_io, None, None, None)
             .await
             .expect("session open");
         for i in 0..2u8 {
@@ -438,7 +439,7 @@ mod tests {
             Arc::clone(&streams),
         ));
 
-        let session = H2PersistentSession::open(client_io, None, None)
+        let session = H2PersistentSession::open(client_io, None, None, None)
             .await
             .expect("session open");
         // Первый обмен: ответ получен, downlink дропается НЕ дочитанным
@@ -485,7 +486,7 @@ mod tests {
                 .expect("server handshake");
             drop(connection);
         });
-        let session = H2PersistentSession::open(client_io, None, None)
+        let session = H2PersistentSession::open(client_io, None, None, None)
             .await
             .expect("session open");
         // Драйв-задача завершается на EOF — флаг смерти.
@@ -526,7 +527,7 @@ mod tests {
             Arc::clone(&streams),
         ));
 
-        let session = H2PersistentSession::open(client_io, None, None)
+        let session = H2PersistentSession::open(client_io, None, None, None)
             .await
             .expect("session open");
         for i in 0..2u8 {
@@ -571,9 +572,10 @@ mod tests {
             Arc::clone(&streams),
         ));
 
-        let session = H2PersistentSession::open(client_io, None, Some(Duration::from_millis(30)))
-            .await
-            .expect("session open");
+        let session =
+            H2PersistentSession::open(client_io, None, Some(Duration::from_millis(30)), None)
+                .await
+                .expect("session open");
         // 3 обмена растянуты на ~5 PING-периодов: обмены ЖИВЫ между
         // PING-циклами (соединение не ломается лупом).
         for i in 0..3u8 {
@@ -620,7 +622,7 @@ mod tests {
             drop(connection);
         });
         let mut session =
-            H2PersistentSession::open(client_io, None, Some(Duration::from_millis(30)))
+            H2PersistentSession::open(client_io, None, Some(Duration::from_millis(30)), None)
                 .await
                 .expect("session open");
         // Смерть соединения детектирована.
@@ -656,7 +658,7 @@ mod tests {
             Arc::clone(&conns),
             Arc::clone(&streams),
         ));
-        let session = H2PersistentSession::open(client_io, None, None)
+        let session = H2PersistentSession::open(client_io, None, None, None)
             .await
             .expect("session open");
         assert!(session.ping.is_none(), "PING-луп не создан");
@@ -687,9 +689,10 @@ mod tests {
             Arc::clone(&conns),
             Arc::clone(&streams),
         ));
-        let session = H2PersistentSession::open(client_io, None, Some(Duration::from_millis(30)))
-            .await
-            .expect("session open");
+        let session =
+            H2PersistentSession::open(client_io, None, Some(Duration::from_millis(30)), None)
+                .await
+                .expect("session open");
         // Ждём первый успешный PING-цикл.
         for _ in 0..100 {
             if session.keepalive_ticks() >= 1 {
