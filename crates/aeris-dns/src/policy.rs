@@ -33,6 +33,15 @@ pub struct ResolverEndpoint {
     pub host: String,
     /// Optional port (443 for DoH https, 853 for DoT).
     pub port: Option<u16>,
+    /// AUD-T2-07 (паритет `config.go:1244-1247`: `clearURL` несёт
+    /// `u.Path` — `/one` и `/two` РАЗНЫЕ эндпоинты): явный URL-путь
+    /// DoH-семейства (`https://`/`http://`, а также `h3://` в
+    /// stamps-форме). `None` — путь не задан, транспорт берёт
+    /// `DEFAULT_DOH_PATH`. Прочие виды пути НЕ несут (адрес эталона
+    /// = host:port — `hostWithDefaultPort(u.Host, …)`,
+    /// config.go:1230-1243); query в путь НЕ входит (`clearURL`
+    /// отбрасывает `RawQuery` — doh.go ставит его сам).
+    pub path: Option<String>,
     /// The EFFECTIVE routing target (D13, срез 12-38): the explicit
     /// `#Группа` fragment name, or [`RESPECT_RULES_SENTINEL`] when
     /// `respect-rules` is on and no explicit name rides (the reference
@@ -168,28 +177,35 @@ pub fn parse_endpoint(raw: &str) -> Result<ResolverEndpoint, PolicyError> {
             kind: EndpointKind::System,
             host: String::new(),
             port: None,
+            path: None,
             group,
             params,
         });
     }
     if let Some(rest) = base.strip_prefix("https://") {
-        let (hostport, _) = rest.split_once('/').unwrap_or((rest, ""));
+        // AUD-T2-07 (паритет config.go:1238-1247): DoH-адрес несёт
+        // PATH (`clearURL{Path: u.Path}`); query — НЕТ (отброшен).
+        let (hostport, path_rest) = rest.split_once('/').unwrap_or((rest, ""));
+        let path = doh_path(path_rest);
         let (host, port) = split_hostport(hostport);
         return Ok(ResolverEndpoint {
             kind: EndpointKind::Doh,
             host,
             port: Some(port.unwrap_or(443)),
+            path,
             group,
             params,
         });
     }
     if let Some(rest) = base.strip_prefix("http://") {
-        let (hostport, _) = rest.split_once('/').unwrap_or((rest, ""));
+        let (hostport, path_rest) = rest.split_once('/').unwrap_or((rest, ""));
+        let path = doh_path(path_rest);
         let (host, port) = split_hostport(hostport);
         return Ok(ResolverEndpoint {
             kind: EndpointKind::DohPlain,
             host,
             port: Some(port.unwrap_or(80)),
+            path,
             group,
             params,
         });
@@ -204,6 +220,7 @@ pub fn parse_endpoint(raw: &str) -> Result<ResolverEndpoint, PolicyError> {
             kind: EndpointKind::Dot,
             host,
             port: Some(port.unwrap_or(853)),
+            path: None,
             group,
             params,
         });
@@ -215,6 +232,7 @@ pub fn parse_endpoint(raw: &str) -> Result<ResolverEndpoint, PolicyError> {
             kind: EndpointKind::Doq,
             host,
             port: Some(port.unwrap_or(853)),
+            path: None,
             group,
             params,
         });
@@ -235,6 +253,7 @@ pub fn parse_endpoint(raw: &str) -> Result<ResolverEndpoint, PolicyError> {
             kind: EndpointKind::Plain,
             host,
             port: Some(port.unwrap_or(53)),
+            path: None,
             group,
             params,
         });
@@ -250,6 +269,7 @@ pub fn parse_endpoint(raw: &str) -> Result<ResolverEndpoint, PolicyError> {
             kind: EndpointKind::Tcp,
             host,
             port: Some(port.unwrap_or(53)),
+            path: None,
             group,
             params,
         });
@@ -263,6 +283,7 @@ pub fn parse_endpoint(raw: &str) -> Result<ResolverEndpoint, PolicyError> {
                 kind: EndpointKind::System,
                 host: String::new(),
                 port: None,
+                path: None,
                 group,
                 params,
             });
@@ -274,6 +295,7 @@ pub fn parse_endpoint(raw: &str) -> Result<ResolverEndpoint, PolicyError> {
             kind: EndpointKind::Dhcp(iface.to_owned()),
             host: String::new(),
             port: None,
+            path: None,
             group,
             params,
         });
@@ -292,6 +314,7 @@ pub fn parse_endpoint(raw: &str) -> Result<ResolverEndpoint, PolicyError> {
             kind: EndpointKind::Rcode(code),
             host: String::new(),
             port: None,
+            path: None,
             group,
             params,
         });
@@ -304,11 +327,25 @@ pub fn parse_endpoint(raw: &str) -> Result<ResolverEndpoint, PolicyError> {
             kind: EndpointKind::Plain,
             host: base.to_owned(),
             port: Some(53),
+            path: None,
             group,
             params,
         });
     }
     Err(PolicyError::BadEndpoint(raw.to_owned()))
+}
+
+/// AUD-T2-07: явный URL-путь DoH-семейства после авторити; query
+/// отсекается (паритет: `clearURL` отбрасывает `RawQuery` —
+/// config.go:1245-1246; doh.go:218 ставит `dns=` сам). Пустой путь —
+/// `None` (транспорт берёт `DEFAULT_DOH_PATH`).
+fn doh_path(after_authority: &str) -> Option<String> {
+    let path = after_authority.split('?').next().unwrap_or("");
+    if path.is_empty() {
+        None
+    } else {
+        Some(format!("/{path}"))
+    }
 }
 
 /// Strip brackets from an IPv6 literal (`[::1]` → `::1`); other hosts
@@ -1173,6 +1210,53 @@ mod tests {
         let q = parse_endpoint("quic://8.8.8.8:853").expect("doq");
         assert_eq!(q.kind, EndpointKind::Doq);
         assert_eq!(q.port, Some(853));
+    }
+
+    #[test]
+    fn doh_endpoint_keeps_the_explicit_path() {
+        // AUD-T2-07 (паритет config.go:1244-1247 `clearURL{Path:
+        // u.Path}`): `/one` и `/two` — РАЗНЫЕ эндпоинты; query в
+        // путь НЕ входит (clearURL отбрасывает RawQuery — doh.go:218
+        // ставит `dns=` сам).
+        let one = parse_endpoint("https://dns.example/one").expect("one");
+        let two = parse_endpoint("https://dns.example/two").expect("two");
+        assert_eq!(one.path.as_deref(), Some("/one"));
+        assert_eq!(two.path.as_deref(), Some("/two"));
+        assert_ne!(one, two, "разные пути — разные эндпоинты");
+        // Путь не задан — None (транспорт берёт DEFAULT_DOH_PATH).
+        let plain = parse_endpoint("https://dns.example").expect("plain");
+        assert_eq!(plain.path, None);
+        // Query отсекается.
+        let with_query = parse_endpoint("https://dns.example/one?name=x").expect("query");
+        assert_eq!(with_query.path.as_deref(), Some("/one"));
+        // http:// — та же семантика (DohPlain, порт 80).
+        let http = parse_endpoint("http://dns.example/two").expect("http");
+        assert_eq!(http.kind, EndpointKind::DohPlain);
+        assert_eq!(http.path.as_deref(), Some("/two"));
+        // Прочие виды пути НЕ несут (адрес эталона = host:port,
+        // config.go:1230-1243).
+        let dot = parse_endpoint("tls://dns.example/dot-path").expect("dot");
+        assert_eq!(dot.path, None);
+        let udp = parse_endpoint("udp://192.0.2.1:8853/ignored").expect("udp");
+        assert_eq!(udp.path, None);
+    }
+
+    #[test]
+    fn explicit_port_rides_the_endpoint() {
+        // AUD-T2-07: явный порт сохраняется на разборе
+        // (`udp://192.0.2.1:8853#DIRECT` — порт 8853, НЕ дефолт
+        // вида; паритет `hostWithDefaultPort(u.Host, …)`,
+        // config.go:1230-1243 — явный порт выживает).
+        let ep = parse_endpoint("udp://192.0.2.1:8853#DIRECT").expect("udp");
+        assert_eq!(ep.port, Some(8853));
+        assert_eq!(ep.group.as_deref(), Some("DIRECT"));
+        let tcp = parse_endpoint("tcp://192.0.2.1:8853").expect("tcp");
+        assert_eq!(tcp.port, Some(8853));
+        let dot = parse_endpoint("tls://1.1.1.1:8853").expect("dot");
+        assert_eq!(dot.port, Some(8853));
+        let doh = parse_endpoint("https://dns.example:8443/one").expect("doh");
+        assert_eq!(doh.port, Some(8443));
+        assert_eq!(doh.path.as_deref(), Some("/one"));
     }
 
     #[test]

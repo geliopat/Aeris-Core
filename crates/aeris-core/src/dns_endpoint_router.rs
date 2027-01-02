@@ -61,9 +61,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use aeris_dns::{
-    BootstrapResolver, DnsTransport, DnsTransportError, EndpointKind, EndpointRouter,
-    RESPECT_RULES_SENTINEL, ResolverEndpoint, TlsConfigProvider, doh_plain_query, doh_query,
-    dot_query, tcp_query,
+    BootstrapResolver, DEFAULT_DOH_PATH, DnsTransport, DnsTransportError, EndpointKind,
+    EndpointRouter, RESPECT_RULES_SENTINEL, ResolverEndpoint, TlsConfigProvider, doh_plain_query,
+    doh_query, dot_query, tcp_query,
 };
 use aeris_routing::{GroupSet, MemberHealthTable, Metadata, Network, RuleChain};
 
@@ -451,6 +451,10 @@ struct StreamTransport {
     dst_ip: IpAddr,
     dst_port: u16,
     wire_kind: WireKind,
+    /// AUD-T2-07: явный URL-путь DoH-GET (виды Doh/DohPlain;
+    /// `None` — дефолт [`DEFAULT_DOH_PATH`]). Прочие виды пути
+    /// несут (URL-семантики нет).
+    path: Option<String>,
     server_name: String,
     tls: TlsConfigProvider,
     budget: Duration,
@@ -480,12 +484,18 @@ impl DnsTransport for StreamTransport {
                 &mut stream,
                 &self.server_name,
                 self.tls_config()?,
-                "/dns-query",
+                // AUD-T2-07: явный путь эндпоинта вместо жёсткого
+                // дефолта (паритет doh.go:217-221 — GET-запрос
+                // строится по URL эндпоинта).
+                self.path.as_deref().unwrap_or(DEFAULT_DOH_PATH),
                 wire,
             ),
-            WireKind::DohPlain => {
-                doh_plain_query(&mut stream, &self.server_name, "/dns-query", wire)
-            }
+            WireKind::DohPlain => doh_plain_query(
+                &mut stream,
+                &self.server_name,
+                self.path.as_deref().unwrap_or(DEFAULT_DOH_PATH),
+                wire,
+            ),
         }
     }
     fn describe(&self) -> String {
@@ -737,7 +747,11 @@ impl EndpointRouter for DnsEndpointRouter {
         };
         // (2) Пред-резолв DstIP (эталон :44-53/:58-65/:87-96).
         let dst_ip = self.resolve_dst_ip(ep)?;
-        let dst_port = default_port(&ep.kind);
+        // AUD-T2-07 (паритет `hostWithDefaultPort(u.Host, …)`,
+        // config.go:1230-1243): ЯВНЫЙ порт эндпоинта едет в диал
+        // (`udp://192.0.2.1:8853#DIRECT` — порт 8853, НЕ 53);
+        // дефолт — по виду.
+        let dst_port = ep.port.unwrap_or_else(|| default_port(&ep.kind));
         // (3) Маршрутное решение.
         let outcome = self.route_decision(target, network, dst_ip, dst_port, &ep.host)?;
         // (4) Диал-план.
@@ -782,6 +796,7 @@ impl EndpointRouter for DnsEndpointRouter {
                 dst_ip,
                 dst_port,
                 wire_kind: WireKind::Tcp,
+                path: None, // TCP-фрейминг без URL-пути (AUD-T2-07).
                 server_name: ep.host.clone(),
                 tls: Arc::clone(&self.tls),
                 budget: self.budget,
@@ -792,6 +807,7 @@ impl EndpointRouter for DnsEndpointRouter {
                 dst_ip,
                 dst_port,
                 wire_kind: WireKind::Dot,
+                path: None, // DoT — 2-байтный фрейминг, без пути.
                 server_name: ep.host.clone(),
                 tls: Arc::clone(&self.tls),
                 budget: self.budget,
@@ -802,6 +818,9 @@ impl EndpointRouter for DnsEndpointRouter {
                 dst_ip,
                 dst_port,
                 wire_kind: WireKind::Doh,
+                // AUD-T2-07: явный путь эндпоинта (паритет
+                // config.go:1244-1247).
+                path: ep.path.clone(),
                 server_name: ep.host.clone(),
                 tls: Arc::clone(&self.tls),
                 budget: self.budget,
@@ -812,6 +831,8 @@ impl EndpointRouter for DnsEndpointRouter {
                 dst_ip,
                 dst_port,
                 wire_kind: WireKind::DohPlain,
+                // AUD-T2-07: явный путь эндпоинта.
+                path: ep.path.clone(),
                 server_name: ep.host.clone(),
                 tls: Arc::clone(&self.tls),
                 budget: self.budget,
@@ -1112,6 +1133,7 @@ mod tests {
             kind,
             host: host.to_owned(),
             port: None,
+            path: None,
             group: Some(target.to_owned()),
             params: Default::default(),
         }
@@ -1383,6 +1405,73 @@ mod tests {
         let log = dialer.stream_log.lock().expect("log");
         let text = String::from_utf8_lossy(&log);
         assert!(text.starts_with("GET /dns-query?dns="), "{text}");
+    }
+
+    #[test]
+    fn explicit_endpoint_port_rides_the_routed_dial() {
+        // AUD-T2-07 (аудиторская форма `udp://192.0.2.1:8853#DIRECT`):
+        // явный порт едет в диал (паритет `hostWithDefaultPort`,
+        // config.go:1230-1243), НЕ дефолт вида.
+        let dialer = FakeRoutedDialer::new();
+        let router = router();
+        seed_armed(&router, &[]);
+        router.arm(boxed(&dialer), HashSet::new());
+        let ep = ResolverEndpoint {
+            kind: EndpointKind::Plain,
+            host: "203.0.113.53".to_owned(),
+            port: Some(8853),
+            path: None,
+            group: Some("DIRECT".to_owned()),
+            params: Default::default(),
+        };
+        let transport = router.transport_for(&ep, "DIRECT").expect("direct");
+        *dialer.datagram_response.lock().expect("resp") = b"ANSWER".to_vec();
+        transport.query(b"QUERY").expect("query");
+        let calls = dialer.calls.lock().expect("calls");
+        assert_eq!(calls.as_slice(), &[(None, DST, 8853u16)][..]);
+    }
+
+    #[test]
+    fn doh_kind_rides_the_explicit_endpoint_path_and_port() {
+        // AUD-T2-07 (аудиторская форма: `/one` и `/two` — РАЗНЫЕ
+        // эндпоинты): явный путь едет в GET-запрос (паритет
+        // doh.go:217-221), явный порт — в диал.
+        let dialer = FakeRoutedDialer::new();
+        let router = router();
+        seed_armed(&router, &[]);
+        router.arm(boxed(&dialer), HashSet::new());
+        let mut response = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+        response.extend_from_slice(b"DNSBODY");
+        *dialer.stream_response.lock().expect("resp") = response;
+        let mut ep = ResolverEndpoint {
+            kind: EndpointKind::DohPlain,
+            host: "203.0.113.53".to_owned(),
+            port: Some(8443),
+            path: Some("/one".to_owned()),
+            group: Some("DIRECT".to_owned()),
+            params: Default::default(),
+        };
+        let transport = router
+            .transport_for(&ep, "DIRECT")
+            .expect("doh-plain transport");
+        let raw = transport.query(b"wire").expect("query");
+        assert_eq!(raw, b"DNSBODY");
+        let log = dialer.stream_log.lock().expect("log");
+        let text = String::from_utf8_lossy(&log);
+        assert!(text.starts_with("GET /one?dns="), "{text}");
+        drop(log);
+        let calls = dialer.calls.lock().expect("calls");
+        assert_eq!(calls.as_slice(), &[(None, DST, 8443u16)][..]);
+        drop(calls);
+        // `/two` — ДРУГОЙ эндпоинт: свой GET-лог.
+        ep.path = Some("/two".to_owned());
+        let transport = router
+            .transport_for(&ep, "DIRECT")
+            .expect("doh-plain transport two");
+        transport.query(b"wire").expect("query");
+        let log = dialer.stream_log.lock().expect("log");
+        let text = String::from_utf8_lossy(&log);
+        assert!(text.contains("GET /two?dns="), "{text}");
     }
 
     #[test]

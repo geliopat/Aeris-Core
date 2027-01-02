@@ -69,8 +69,8 @@ pub use fakestore::{FakeIpStore, FakeIpStoreError};
 pub use sniffer::{SniffError, SniffResult, sniff_http_host, sniff_tls_sni};
 pub use stamps::parse_stamp;
 pub use transports::{
-    DnsTransport, DnsTransportError, DohPlainTransport, DohTransport, DotTransport, TcpTransport,
-    UdpTransport, doh_plain_query, doh_query, dot_query, tcp_query,
+    DEFAULT_DOH_PATH, DnsTransport, DnsTransportError, DohPlainTransport, DohTransport,
+    DotTransport, TcpTransport, UdpTransport, doh_plain_query, doh_query, dot_query, tcp_query,
 };
 pub use wire::encode_query_do;
 pub use wire::{

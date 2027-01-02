@@ -855,6 +855,7 @@ impl OrchestratedResolver {
                 kind: EndpointKind::Tcp,
                 host: ep.host.clone(),
                 port: Some(ep.port.unwrap_or(53)),
+                path: None, // TCP-фрейминг без URL-пути (AUD-T2-07).
                 group: ep.group.clone(),
                 params: ep.params.clone(),
             };
@@ -1091,6 +1092,7 @@ impl OrchestratedResolver {
                 kind: EndpointKind::Plain,
                 host: addr.to_string(),
                 port: Some(port),
+                path: None, // system/dhcp-разворачивание без пути.
                 group: None,
                 params: std::collections::BTreeMap::new(),
             },
@@ -1148,7 +1150,13 @@ fn build_transport_for(
             let config = (tls)().map_err(OrchestratorError::Tls)?;
             Ok(Arc::new(DohTransport {
                 addr: resolved.addr,
-                path: "/dns-query".to_owned(),
+                // AUD-T2-07 (паритет config.go:1244-1247): явный
+                // путь эндпоинта едет в GET; дефолт —
+                // `DEFAULT_DOH_PATH`.
+                path: ep
+                    .path
+                    .clone()
+                    .unwrap_or_else(|| crate::transports::DEFAULT_DOH_PATH.to_owned()),
                 server_name: ep.host.clone(),
                 config,
             }))
@@ -1157,7 +1165,11 @@ fn build_transport_for(
             let resolved = bootstrap.resolve(&ep.host, ep.port.unwrap_or(80))?;
             Ok(Arc::new(DohPlainTransport {
                 addr: resolved.addr,
-                path: "/dns-query".to_owned(),
+                // AUD-T2-07: явный путь эндпоинта (см. выше).
+                path: ep
+                    .path
+                    .clone()
+                    .unwrap_or_else(|| crate::transports::DEFAULT_DOH_PATH.to_owned()),
                 server_name: ep.host.clone(),
             }))
         }
@@ -1245,6 +1257,7 @@ impl EndpointFetcher {
                         kind: EndpointKind::Tcp,
                         host: self.endpoint.host.clone(),
                         port: Some(self.endpoint.port.unwrap_or(53)),
+                        path: None, // TCP-фрейминг без URL-пути (AUD-T2-07).
                         group: self.endpoint.group.clone(),
                         params: self.endpoint.params.clone(),
                     };
@@ -1533,6 +1546,7 @@ mod tests {
             port: None,
             group: None,
             params: Default::default(),
+            path: None,
         };
         let plan = ResolutionPlan::Chain(vec![ep], vec![], FallbackPolicy::Never);
         let err = res
@@ -1541,6 +1555,53 @@ mod tests {
         assert!(matches!(err, OrchestratorError::AllEndpointsFailed(_)));
         let msg = err.to_string();
         assert!(msg.contains("dns.example"));
+    }
+
+    #[test]
+    fn doh_plain_transport_uses_the_endpoint_path() {
+        // AUD-T2-07 (прямая DoH-нога): явный путь эндпоинта едет в
+        // GET-запрос; не задан — DEFAULT_DOH_PATH. Loopback-сервер
+        // пишет заголовок запроса в поток и отдаёт тело.
+        for (path, expected) in [
+            (Some("/one".to_owned()), "GET /one?dns="),
+            (None, "GET /dns-query?dns="),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let n = std::io::Read::read(&mut stream, &mut chunk).expect("read");
+                    assert_ne!(n, 0, "caller closed before the head");
+                    head.extend_from_slice(&chunk[..n]);
+                    if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&head).into_owned();
+                let mut response =
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n\r\n".to_vec();
+                response.extend_from_slice(b"RESP");
+                std::io::Write::write_all(&mut stream, &response).expect("write");
+                text
+            });
+            let ep = ResolverEndpoint {
+                kind: EndpointKind::DohPlain,
+                host: addr.ip().to_string(),
+                port: Some(addr.port()),
+                path,
+                group: None,
+                params: Default::default(),
+            };
+            let transport = build_transport_for(&BootstrapResolver::new(vec![]), &dead_tls(), &ep)
+                .expect("build");
+            let raw = transport.query(&[0u8; 12]).expect("query");
+            assert_eq!(&raw[..4], b"RESP");
+            let text = server.join().expect("join");
+            assert!(text.starts_with(expected), "{text}");
+        }
     }
 
     #[test]
@@ -1579,6 +1640,7 @@ mod tests {
             port: None,
             group: None,
             params: Default::default(),
+            path: None,
         };
         let resp = res
             .resolve(
@@ -1598,6 +1660,7 @@ mod tests {
             port: None,
             group: None,
             params: Default::default(),
+            path: None,
         };
         let resp2 = res2
             .resolve(
@@ -1697,6 +1760,7 @@ mod tests {
             port: Some(port),
             group: None,
             params: Default::default(),
+            path: None,
         };
         let resp = res
             .resolve(
@@ -1845,6 +1909,7 @@ mod tests {
             port: Some(1),
             group: None,
             params: Default::default(),
+            path: None,
         };
         let err = res
             .resolve(
@@ -1922,6 +1987,7 @@ mod tests {
             port: Some(53),
             group: Some(RESPECT_RULES_SENTINEL.to_owned()),
             params: Default::default(),
+            path: None,
         };
         let err = res
             .resolve(
@@ -1955,6 +2021,7 @@ mod tests {
             port: Some(53),
             group: Some("RU".to_owned()),
             params: Default::default(),
+            path: None,
         };
         let resp = res
             .resolve(
@@ -2058,6 +2125,7 @@ mod tests {
             port: Some(853),
             group: Some("RU".to_owned()),
             params: Default::default(),
+            path: None,
         };
         let resp = res
             .resolve(
@@ -2094,6 +2162,7 @@ mod tests {
             port: Some(53),
             group: Some(RESPECT_RULES_SENTINEL.to_owned()),
             params: Default::default(),
+            path: None,
         };
         let resp = res
             .resolve(
@@ -2132,6 +2201,7 @@ mod tests {
             port: Some(1),
             group: None,
             params: Default::default(),
+            path: None,
         };
         let err = res
             .resolve(
@@ -2317,6 +2387,7 @@ mod tests {
             port: Some(port),
             group: None,
             params: Default::default(),
+            path: None,
         }
     }
 
@@ -2720,6 +2791,7 @@ mod tests {
             port: None,
             group: None,
             params: Default::default(),
+            path: None,
         };
         let resp = res
             .resolve(

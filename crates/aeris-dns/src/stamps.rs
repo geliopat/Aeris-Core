@@ -54,6 +54,7 @@ pub fn parse_stamp(raw: &str) -> Result<ResolverEndpoint, PolicyError> {
                 kind: EndpointKind::Plain,
                 host: base.to_owned(),
                 port: None,
+                path: None,
                 group,
                 params,
             });
@@ -61,7 +62,10 @@ pub fn parse_stamp(raw: &str) -> Result<ResolverEndpoint, PolicyError> {
         return Err(PolicyError::BadEndpoint(raw.to_owned()));
     };
     // host[:port][/path]
-    let hostport = rest.split('/').next().unwrap_or(rest);
+    let (hostport, path_rest) = match rest.split_once('/') {
+        Some((h, p)) => (h, Some(p)),
+        None => (rest, None),
+    };
     let (host, port) = match hostport.rsplit_once(':') {
         Some((h, p)) => (h.to_owned(), p.parse::<u16>().ok()),
         None => (hostport.to_owned(), None),
@@ -73,10 +77,20 @@ pub fn parse_stamp(raw: &str) -> Result<ResolverEndpoint, PolicyError> {
         EndpointKind::Dot | EndpointKind::Doq => Some(port.unwrap_or(853)),
         _ => port,
     };
+    // AUD-T2-07: DoH-семейство штампа несёт PATH (паритет
+    // config.go:1244-1247); прочие виды пути несут (адрес эталона =
+    // host:port). Query уже срезан выше (`?name=`/`?ip=` — только
+    // диагностика).
+    let path = if kind == EndpointKind::Doh {
+        path_rest.filter(|p| !p.is_empty()).map(|p| format!("/{p}"))
+    } else {
+        None
+    };
     Ok(ResolverEndpoint {
         kind,
         host,
         port,
+        path,
         group,
         params,
     })
@@ -103,6 +117,22 @@ mod tests {
         assert_eq!(q.port, Some(8853));
         let h3 = parse_stamp("h3://dns.google/dns-query").expect("h3");
         assert_eq!(h3.kind, EndpointKind::Doh);
+    }
+
+    #[test]
+    fn doh_stamp_keeps_the_explicit_path() {
+        // AUD-T2-07: DoH-штамп несёт путь (паритет
+        // config.go:1244-1247); query в путь не входит (срезан
+        // выше — `?name=`/`?ip=` только диагностика).
+        let e = parse_stamp("dns+https://dns.example/one#RU").expect("parse");
+        assert_eq!(e.path.as_deref(), Some("/one"));
+        let q = parse_stamp("https://dns.google/dns-query?name=x").expect("parse");
+        assert_eq!(q.path.as_deref(), Some("/dns-query"));
+        let h3 = parse_stamp("h3://dns.google/alpha").expect("h3");
+        assert_eq!(h3.path.as_deref(), Some("/alpha"));
+        // Прочие виды пути несут (адрес эталона = host:port).
+        let t = parse_stamp("tls://1.1.1.1/dot-path").expect("tls");
+        assert_eq!(t.path, None);
     }
 
     #[test]

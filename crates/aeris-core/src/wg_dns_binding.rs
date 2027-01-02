@@ -376,6 +376,7 @@ impl WgDnsBinding {
                         kind: EndpointKind::Plain,
                         host: ns.ip().to_string(),
                         port: Some(ns.port()),
+                        path: None, // WG-привязка: Plain-вид без пути.
                         group: Some((*name).clone()),
                         params: Default::default(),
                     })
@@ -544,6 +545,7 @@ mod tests {
                     kind: EndpointKind::Plain,
                     host: (*ns).to_owned(),
                     port: Some(53),
+                    path: None,
                     group: Some(leg_name.to_owned()),
                     params: Default::default(),
                 })

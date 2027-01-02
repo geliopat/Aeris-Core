@@ -177,6 +177,13 @@ impl DnsTransport for DotTransport {
     }
 }
 
+/// AUD-T2-07: дефолтный GET-путь DoH-семейства (пример RFC 8484 §3.1).
+/// Явный путь из адреса эндпоинта (`https://host/one`) едет в модель
+/// эндпоинта (`ResolverEndpoint::path`, policy.rs — паритет
+/// `clearURL{Path: u.Path}`, mihomo config.go:1244-1247) и
+/// потребляется транспортом вместо дефолта.
+pub const DEFAULT_DOH_PATH: &str = "/dns-query";
+
 /// DoH (RFC 8484): GET application/dns-message over HTTPS. The endpoint
 /// address is PRE-RESOLVED by the bootstrap layer (plain DNS from the
 /// config's `default-nameserver`) — the transport never touches the
