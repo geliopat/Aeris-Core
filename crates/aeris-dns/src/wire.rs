@@ -578,6 +578,133 @@ pub fn parse_query(msg: &[u8]) -> Result<DnsQuery, DnsWireError> {
     })
 }
 
+/// Пропустить имя, начиная с `pos`: конец кодирования имени — root
+/// (pos+1) ИЛИ пара указателя (pos+2); метки обходятся, указатели
+/// ведутся для валидации (дефект → `None`). [`read_name`] НЕ
+/// используется: он отказывает root-метку (владелец OPT — root,
+/// RFC 6891 §6.1.2), а его `end_pos` хрупок для частичного
+/// сжатия (метки+указатель) — обходу нужна строгая арифметика
+/// позиций. `None` — структурный дефект.
+fn skip_name(msg: &[u8], pos: usize) -> Option<usize> {
+    let mut walk = pos;
+    let mut end: Option<usize> = None;
+    let mut jumps = 0usize;
+    loop {
+        if walk >= msg.len() {
+            return None;
+        }
+        let len = msg[walk] as usize;
+        if len == 0 {
+            // Root-метка — конец кодирования имени.
+            return Some(end.unwrap_or(walk + 1));
+        }
+        if len & 0xC0 == 0xC0 {
+            // Указатель: кодирование текущего имени заканчивается
+            // парой (RFC 1035 §6.1.2); цель ведётся для валидации.
+            if end.is_none() {
+                end = Some(walk + 2);
+            }
+            if walk + 1 >= msg.len() {
+                return None;
+            }
+            let offset = ((len & 0x3F) << 8) | msg[walk + 1] as usize;
+            if offset >= msg.len() {
+                return None;
+            }
+            jumps += 1;
+            if jumps > 32 {
+                return None; // петля указателей — дефект
+            }
+            walk = offset;
+            continue;
+        }
+        if len > 63 {
+            return None;
+        }
+        walk = walk.checked_add(1)?.checked_add(len)?;
+        if walk > msg.len() {
+            return None;
+        }
+    }
+}
+
+/// Пропустить одну ресурсную запись, начиная с `pos`: имя + фикс
+/// 10 байт (TYPE/CLASS/TTL/RDLEN) + RDATA. `None` — структурный
+/// дефект (хелпер обхода [`advertised_udp_size`]).
+fn skip_record(msg: &[u8], pos: usize) -> Option<usize> {
+    let next = skip_name(msg, pos)?;
+    let fixed_end = next.checked_add(10)?; // TYPE(2)+CLASS(2)+TTL(4)+RDLEN(2)
+    if fixed_end > msg.len() {
+        return None;
+    }
+    let rdlen = u16::from_be_bytes([msg[next + 8], msg[next + 9]]) as usize;
+    let end = fixed_end.checked_add(rdlen)?;
+    if end > msg.len() {
+        return None;
+    }
+    Some(end)
+}
+
+/// The EDNS(0) UDP payload size advertised by the query sender
+/// (AUD-T2-10; паритет mihomo `RequestUDPSize` — `relay.go:20-27`).
+///
+/// Scans the ADDITIONAL section for an OPT pseudo-record (type 41):
+/// the payload size rides in the RR CLASS field (RFC 6891 §6.1.2).
+/// `None` — «не анонсировано»: ARCOUNT=0, OPT отсутствует ИЛИ обход
+/// наткнулся на структурный дефект. Size-подсказка — оптимизация,
+/// НЕ идентичность (в отличие от секции вопроса): дефект здесь НЕ
+/// отклоняет запрос — вызывающая сторона деградирует до пола 512
+/// (политика реле), никогда до дропа.
+///
+/// Предусловие: байты, которые [`parse_query`] уже принял (QR=0,
+/// вопрос цел); на чужой форме обход читает сообщение как придётся —
+/// результат всё равно `Option` (паник нет). Заметка: собственный
+/// ECS-энкодер Aeris (`encode_query_ecs`) кладёт длину префикса в
+/// OPT CLASS (историческая форма, ≤32) — такой анонс читается как
+/// <512 и зажимается полом RFC 6891 §6.1.2 на стороне политики.
+pub fn advertised_udp_size(query: &[u8]) -> Option<u16> {
+    if query.len() < 12 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([query[4], query[5]]) as usize;
+    let ancount = u16::from_be_bytes([query[6], query[7]]) as usize;
+    let nscount = u16::from_be_bytes([query[8], query[9]]) as usize;
+    let arcount = u16::from_be_bytes([query[10], query[11]]) as usize;
+
+    // Секция вопроса: имя + QTYPE + QCLASS на запись.
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        pos = skip_name(query, pos)?.checked_add(4)?;
+        if pos > query.len() {
+            return None;
+        }
+    }
+    // Ответ + авторитет: обход записей (в запросе обычно пусты).
+    for _ in 0..ancount + nscount {
+        pos = skip_record(query, pos)?;
+    }
+    // ADDITIONAL: первая OPT-запись побеждает (RFC 6891 — их может
+    // быть не более одной).
+    for _ in 0..arcount {
+        let next = skip_name(query, pos)?;
+        let fixed_end = next.checked_add(10)?; // TYPE(2)+CLASS(2)+TTL(4)+RDLEN(2)
+        if fixed_end > query.len() {
+            return None;
+        }
+        let rtype = u16::from_be_bytes([query[next], query[next + 1]]);
+        let rclass = u16::from_be_bytes([query[next + 2], query[next + 3]]);
+        if rtype == 41 {
+            return Some(rclass); // OPT CLASS = UDP payload size
+        }
+        let rdlen = u16::from_be_bytes([query[next + 8], query[next + 9]]) as usize;
+        pos = fixed_end.checked_add(rdlen)?;
+        if pos > query.len() {
+            return None;
+        }
+    }
+    None
+}
+
 /// Encode the relay response for a hijacked query (этап 12, срез
 /// 12-10-ii — mihomo `relayDnsPacket` parity: the internal resolver
 /// answer rides BACK into the captured connection/packet). The
@@ -593,11 +720,50 @@ pub fn parse_query(msg: &[u8]) -> Result<DnsQuery, DnsWireError> {
 ///   not an identity; clients accept uncompressed owner names);
 /// - fail-closed on any structural defect; diagnostics never carry
 ///   the message bytes.
+///
+/// The UDP-size discipline (AUD-T2-10) lives in
+/// [`encode_response_udp`]: THIS entry is the unlimited form (TCP
+/// relay parity — `RelayDnsConn` зовёт с `maxSize=0`).
 pub fn encode_response(query: &[u8], resp: &DnsResponse) -> Result<Vec<u8>, DnsWireError> {
+    encode_response_impl(query, resp, None)
+}
+
+/// UDP-size-limited encoding of the relay response (AUD-T2-10;
+/// паритет mihomo `relayDnsPacket` + `Truncate` — `relay.go:101-108`).
+///
+/// `max_size` — потолок байт DATAGRAMMY payload (политика живёт в
+/// aeris-core `dns_relay`: EDNS-анонс клиента — или 512 без OPT,
+/// [`advertised_udp_size`] — под жёстким потолком реле
+/// `SAFE_DNS_PACKET_SIZE`). Полный ответ, не помещающийся в
+/// потолок, ОТБРАСЫВАЕТ ХВОСТ записей (с хвоста — деградация формы,
+/// НЕ идентичность: паритет `Truncate`), и TC выставляется
+/// (RFC 1035 §4.1.1 — клиент повторит по TCP).
+///
+/// Floor обещания: если заголовок+вопрос сами не помещаются в
+/// `max_size`, отбрасывать нечего — сообщение остаётся минимальной
+/// формы с TC=1 (эталонный `Truncate` тоже трогает только записи).
+///
+/// All other disciplines of [`encode_response`] apply verbatim.
+pub fn encode_response_udp(
+    query: &[u8],
+    resp: &DnsResponse,
+    max_size: usize,
+) -> Result<Vec<u8>, DnsWireError> {
+    encode_response_impl(query, resp, Some(max_size))
+}
+
+fn encode_response_impl(
+    query: &[u8],
+    resp: &DnsResponse,
+    max_size: Option<usize>,
+) -> Result<Vec<u8>, DnsWireError> {
     if query.len() < 12 {
         return Err(DnsWireError::ShortHeader(query.len()));
     }
     if resp.rcode > 0x0F {
+        return Err(DnsWireError::MalformedRecord);
+    }
+    if resp.answers.len() > u16::MAX as usize {
         return Err(DnsWireError::MalformedRecord);
     }
     // Question section: validate + locate the raw echo span.
@@ -614,17 +780,30 @@ pub fn encode_response(query: &[u8], resp: &DnsResponse) -> Result<Vec<u8>, DnsW
     let mut out = Vec::with_capacity(query.len() + 64);
     out.extend_from_slice(&query[0..2]); // the transaction id echo
     let rd = query[2] & 0x01;
-    out.push(
-        0x80 | rd | if resp.truncated { 0x02 } else { 0x00 }, // QR + RD + TC
-    );
+    out.push(0x80 | rd); // QR + RD; TC зашивается ниже (по факту отбрасывания)
     out.push(resp.rcode);
     out.extend_from_slice(&qdcount.to_be_bytes());
-    let ancount = u16::try_from(resp.answers.len()).map_err(|_| DnsWireError::MalformedRecord)?;
-    out.extend_from_slice(&ancount.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT — зашивается ниже
     out.extend_from_slice(&[0u8; 4]); // NSCOUNT = ARCOUNT = 0
     out.extend_from_slice(&query[12..question_end]);
+
+    // Ответы: поштучно; под лимитом хвост, не помещающийся в
+    // потолок, отбрасывается (TC — зашивается ниже).
+    let mut truncated = resp.truncated;
+    let mut kept = 0usize;
     for record in &resp.answers {
+        let before = out.len();
         encode_record(&mut out, record)?;
+        if max_size.is_some_and(|max| out.len() > max) {
+            out.truncate(before);
+            truncated = true;
+            break;
+        }
+        kept += 1;
+    }
+    out[6..8].copy_from_slice(&(kept as u16).to_be_bytes());
+    if truncated {
+        out[2] |= 0x02;
     }
     Ok(out)
 }
@@ -1362,6 +1541,135 @@ mod tests {
             encode_response(&[0x00; 8], &resp),
             Err(DnsWireError::ShortHeader(8))
         ));
+    }
+
+    // ===== AUD-T2-10: EDNS-анонс запроса + UDP-лимит реле =====
+
+    #[test]
+    fn advertised_udp_size_reads_the_opt_record() {
+        // Без OPT — анонс отсутствует (пол 512 на стороне политики).
+        let plain = encode_query(0x1234, "www.example.com", Qtype::A).expect("encode");
+        assert_eq!(advertised_udp_size(&plain), None);
+        // encode_query_plain: OPT CLASS=4096 (miekg UDPSize-паритет).
+        let big = encode_query_plain(0x1234, "www.example.com", Qtype::A).expect("encode");
+        assert_eq!(advertised_udp_size(&big), Some(4096));
+        // encode_query_do: OPT CLASS=1232 (DO-бит в TTL не читается).
+        let doq = encode_query_do(0x1234, "www.example.com", Qtype::A).expect("encode");
+        assert_eq!(advertised_udp_size(&doq), Some(1232));
+        // ECS-форма Aeris: CLASS = длина префикса (<512) — читается
+        // КАК ЕСТЬ (wire — территория формата); зажим полом живёт в
+        // политике вызывающей стороны.
+        let ecs = encode_query_ecs(0x1234, "www.example.com", Qtype::A, Ipv4Addr::LOCALHOST, 24)
+            .expect("encode");
+        assert_eq!(advertised_udp_size(&ecs), Some(24));
+    }
+
+    #[test]
+    fn advertised_udp_size_walks_the_sections_and_degrades() {
+        // Обход пропускает запись ответа и находит OPT в ADDITIONAL
+        // (счётчики заголовка — источник истины).
+        let mut msg = encode_query(0x0001, "example.com", Qtype::A).expect("encode");
+        msg[6..8].copy_from_slice(&1u16.to_be_bytes()); // ANCOUNT=1
+        msg.extend_from_slice(&[0xC0, 0x0C]); // pointer на имя вопроса
+        msg.extend_from_slice(&[0x00, 0x01]); // TYPE A
+        msg.extend_from_slice(&[0x00, 0x01]); // CLASS IN
+        msg.extend_from_slice(&[0x00, 0x00, 0x01, 0x2C]); // TTL 300
+        msg.extend_from_slice(&[0x00, 0x04]); // RDLEN 4
+        msg.extend_from_slice(&[198, 51, 100, 1]); // RDATA A
+        msg[10..12].copy_from_slice(&1u16.to_be_bytes()); // ARCOUNT=1
+        msg.push(0); // OPT: root
+        msg.extend_from_slice(&41u16.to_be_bytes()); // TYPE 41
+        msg.extend_from_slice(&1232u16.to_be_bytes()); // CLASS = payload
+        msg.extend_from_slice(&0u32.to_be_bytes()); // TTL
+        msg.extend_from_slice(&0u16.to_be_bytes()); // RDLEN
+        assert_eq!(advertised_udp_size(&msg), Some(1232));
+        // ARCOUNT=1, но секция отсутствует — деградация в None
+        // (НЕ паника; политика опустится до пола 512).
+        let mut broken = encode_query(0x0001, "example.com", Qtype::A).expect("encode");
+        broken[10..12].copy_from_slice(&1u16.to_be_bytes());
+        assert_eq!(advertised_udp_size(&broken), None);
+        // Короткий буфер — None.
+        assert_eq!(advertised_udp_size(&[0x00; 8]), None);
+    }
+
+    #[test]
+    fn encode_response_udp_truncates_to_the_limit_with_tc() {
+        // Форма аудита (AUD-T2-10): 96 A-записей + потолок 512 —
+        // хвост отбрасывается, TC выставляется, ответ помещается.
+        let query = encode_query(0xABCD, "www.example.com", Qtype::A).expect("encode");
+        let resp = DnsResponse {
+            id: 0,
+            rcode: 0,
+            truncated: false,
+            answers: (0..96u8)
+                .map(|i| Record {
+                    name: "www.example.com".to_owned(),
+                    qtype: Qtype::A,
+                    ttl: 300,
+                    data: RecordData::A(Ipv4Addr::new(198, 51, 100, i)),
+                })
+                .collect(),
+        };
+        // Без лимита — полная форма (оракул сравнения).
+        let full = encode_response(&query, &resp).expect("encode");
+        assert!(full.len() > 512, "96 A-записей не помещаются в 512");
+        let limited = encode_response_udp(&query, &resp, 512).expect("encode");
+        assert!(limited.len() <= 512, "потолок соблюдён");
+        let parsed = parse_response(&limited).expect("parse");
+        assert!(parsed.truncated, "TC по размеру");
+        assert_eq!(parsed.id, 0xABCD, "ID эхоится и под лимитом");
+        assert!(
+            !parsed.answers.is_empty(),
+            "сколько влезло — столько и осталось"
+        );
+        assert!(parsed.answers.len() < 96, "хвост отброшен");
+        // Потолок выше ответа — форма ТОЖДЕСТВЕННА encode_response.
+        let roomy = encode_response_udp(&query, &resp, usize::MAX).expect("encode");
+        assert_eq!(roomy, full);
+        // TC ответа-источника (upstream ответил усечённым) сохраняется,
+        // когда лимит не срабатывает.
+        let resp_tc = DnsResponse {
+            id: 0,
+            rcode: 0,
+            truncated: true,
+            answers: vec![Record {
+                name: "www.example.com".to_owned(),
+                qtype: Qtype::A,
+                ttl: 300,
+                data: RecordData::A(Ipv4Addr::LOCALHOST),
+            }],
+        };
+        let kept_tc = encode_response_udp(&query, &resp_tc, 512).expect("encode");
+        let parsed = parse_response(&kept_tc).expect("parse");
+        assert!(parsed.truncated, "TC источника цел");
+        assert_eq!(parsed.answers.len(), 1);
+    }
+
+    #[test]
+    fn encode_response_udp_floor_is_the_minimal_message() {
+        // Потолок ниже заголовка+вопроса: отбрасывать нечего —
+        // минимальная форма + TC=1 (эталонный Truncate трогает
+        // только записи; лимит — обещание про записи).
+        let query = encode_query(0xABCD, "www.example.com", Qtype::A).expect("encode");
+        let resp = DnsResponse {
+            id: 0,
+            rcode: 0,
+            truncated: false,
+            answers: vec![Record {
+                name: "www.example.com".to_owned(),
+                qtype: Qtype::A,
+                ttl: 300,
+                data: RecordData::A(Ipv4Addr::LOCALHOST),
+            }],
+        };
+        let floor = encode_response_udp(&query, &resp, 12).expect("encode");
+        let parsed = parse_response(&floor).expect("parse");
+        assert!(parsed.truncated);
+        assert!(
+            parsed.answers.is_empty(),
+            "запись не помещается — отброшена"
+        );
+        assert_eq!(parsed.id, 0xABCD, "ID/вопрос целы");
     }
 
     // ===== M-38 / D-52 волна 1 — фаззинг-сиды wire-парсеров =====

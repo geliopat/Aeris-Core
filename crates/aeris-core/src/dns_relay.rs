@@ -11,10 +11,12 @@
 //! 1. **UDP-даттограммы** ([`DnsRelay::accept_datagram`]): парс
 //!    запроса (`aeris_dns::parse_query` — wire-территория крейта) →
 //!    резолв через шов [`RelayResolver`] (D-54) → кодирование ответа
-//!    (`aeris_dns::encode_response`); при провале резолва — rcode
-//!    `ServerFailure` (паритет `SetRcode(msg, ServerFailure)` —
-//!    `relay.go:96-98`); UDP-лимит `SafeDnsPacketSize`=2048
-//!    (паритет `relay.go:18`);
+//!    (`aeris_dns::encode_response_udp`); при провале резолва —
+//!    rcode `ServerFailure` (паритет `SetRcode(msg, ServerFailure)` —
+//!    `relay.go:96-98`); UDP-лимиты: ПРИЁМ — `SafeDnsPacketSize`=2048
+//!    (паритет `relay.go:18`), ОТВЕТ (AUD-T2-10) — EDNS-анонс клиента
+//!    (или 512 без OPT) под жёстким потолком 2048; не помещается —
+//!    хвост записей отбрасывается + TC (паритет `relay.go:101-108`);
 //! 2. **TCP-поток** ([`DnsRelay::serve_tcp`]): длина-префикс
 //!    (2 байта BE — RFC 1035 §4.2.2) + цикл сообщений до EOF; одно
 //!    сообщение-провал НЕ рвёт соединение (счётчики — честная
@@ -323,7 +325,30 @@ impl<R: RelayResolver> DnsRelay<R> {
     /// декод → `ServeMsg` → запись ответа обратно; при провале —
     /// `SetRcode(ServerFailure)`). `None` — честный дроп
     /// (счётчики объясняют какой).
+    ///
+    /// AUD-T2-10 (паритет `relay.go:18-26,101-108`): UDP-ответ
+    /// ограничивается EDNS-анонсом клиента (`aeris_dns::
+    /// advertised_udp_size` — OPT CLASS; без OPT — 512,
+    /// `D.MinMsgSize`), жёсткий потолок — [`SAFE_DNS_PACKET_SIZE`];
+    /// RFC 6891 §6.1.2: анонс < 512 трактуется как 512. Не
+    /// помещается — хвост записей отбрасывается + TC (клиент
+    /// повторит по TCP). TCP-путь ([`Self::serve_tcp`]) лимит НЕ
+    /// несёт (паритет `RelayDnsConn`: `maxSize=0`).
     pub fn accept_datagram(&mut self, bytes: &[u8]) -> Option<Vec<u8>> {
+        let advertised = aeris_dns::advertised_udp_size(bytes);
+        // Без OPT — пол 512 (паритет D.MinMsgSize); анонс <512 —
+        // зажим полом (RFC 6891 §6.1.2).
+        let requested = advertised.unwrap_or(512).max(512);
+        let limit = SAFE_DNS_PACKET_SIZE.min(usize::from(requested));
+        self.relay_message(bytes, Some(limit))
+    }
+
+    /// The shared relay core (паритет `relayDnsPacket`): декод →
+    /// SERVICE-гейт → подмножество qtype → резолв → кодирование.
+    /// `udp_limit: Some(n)` — потолок UDP-ответа (AUD-T2-10);
+    /// `None` — без лимита (TCP-путь: `RelayDnsConn` зовёт с
+    /// `maxSize=0`).
+    fn relay_message(&mut self, bytes: &[u8], udp_limit: Option<usize>) -> Option<Vec<u8>> {
         if bytes.len() > SAFE_DNS_PACKET_SIZE {
             self.counters.oversized += 1;
             return None;
@@ -363,19 +388,27 @@ impl<R: RelayResolver> DnsRelay<R> {
             }
         };
         match self.resolver.resolve(&query.name, qtype) {
-            Ok(response) => match aeris_dns::encode_response(bytes, &response) {
-                Ok(encoded) => {
-                    self.counters.relayed += 1;
-                    Some(encoded)
+            Ok(response) => {
+                // AUD-T2-10: UDP-путь — лимит EDNS-анонса; TCP-путь —
+                // полная форма (паритет `RelayDnsConn`: maxSize=0).
+                let encoded = match udp_limit {
+                    Some(limit) => aeris_dns::encode_response_udp(bytes, &response, limit),
+                    None => aeris_dns::encode_response(bytes, &response),
+                };
+                match encoded {
+                    Ok(encoded) => {
+                        self.counters.relayed += 1;
+                        Some(encoded)
+                    }
+                    Err(_) => {
+                        // OUR encoder не смог записать ответ — честный
+                        // провал (паритетного класса в эталоне нет:
+                        // mihomo кодирует свой ответ сам).
+                        self.counters.failed += 1;
+                        self.server_failure(bytes)
+                    }
                 }
-                Err(_) => {
-                    // OUR encoder не смог записать ответ — честный
-                    // провал (паритетного класса в эталоне нет:
-                    // mihomo кодирует свой ответ сам).
-                    self.counters.failed += 1;
-                    self.server_failure(bytes)
-                }
-            },
+            }
             Err(_) => {
                 self.counters.failed += 1;
                 self.server_failure(bytes)
@@ -410,7 +443,9 @@ impl<R: RelayResolver> DnsRelay<R> {
                 Err(TcpFramingError::Oversized) => return Err(DnsRelayError::OversizedFrame),
             };
             for message in messages {
-                if let Some(response) = self.accept_datagram(&message) {
+                // TCP-путь БЕЗ UDP-лимита (паритет `RelayDnsConn`:
+                // maxSize=0 — TC/усечение только для UDP, AUD-T2-10).
+                if let Some(response) = self.relay_message(&message, None) {
                     let mut frame = Vec::with_capacity(2 + response.len());
                     frame.extend_from_slice(&(response.len() as u16).to_be_bytes());
                     frame.extend_from_slice(&response);
@@ -488,6 +523,47 @@ mod tests {
             .expect("encode")
     }
 
+    /// Резолвер-заглушка с «толстым» ответом (форма аудита
+    /// AUD-T2-10: 96 A-записей — заведомо сверх 512-пола).
+    #[derive(Default)]
+    struct FatResolver;
+
+    impl RelayResolver for FatResolver {
+        fn resolve(&mut self, name: &str, _qtype: Qtype) -> Result<DnsResponse, String> {
+            if name == "example.com" {
+                let answers = (0..96u8)
+                    .map(|i| Record {
+                        name: "example.com".to_owned(),
+                        qtype: Qtype::A,
+                        ttl: 300,
+                        data: RecordData::A(std::net::Ipv4Addr::new(198, 51, 100, i)),
+                    })
+                    .collect();
+                return Ok(DnsResponse {
+                    id: 0,
+                    rcode: 0,
+                    truncated: false,
+                    answers,
+                });
+            }
+            Err("the fat resolver answers example.com only".to_owned())
+        }
+    }
+
+    /// Запрос с OPT-анонсом (CLASS = размер payload) — для проверки
+    /// политики лимита реле (AUD-T2-10).
+    fn query_with_opt(name: &str, qtype: u16, payload_size: u16) -> Vec<u8> {
+        let mut msg = query(name, qtype);
+        msg[10..12].copy_from_slice(&1u16.to_be_bytes()); // ARCOUNT=1
+        // OPT: root + TYPE 41 + CLASS + TTL 0 + RDLEN 0.
+        msg.push(0);
+        msg.extend_from_slice(&41u16.to_be_bytes());
+        msg.extend_from_slice(&payload_size.to_be_bytes());
+        msg.extend_from_slice(&0u32.to_be_bytes());
+        msg.extend_from_slice(&0u16.to_be_bytes());
+        msg
+    }
+
     #[test]
     fn datagram_relays_through_the_resolver() {
         // Паритет relayDnsPacket: успех → ответ с ЭХО-id запроса и
@@ -558,7 +634,7 @@ mod tests {
 
     #[test]
     fn disabled_tcp_path_echoes_server_failure() {
-        // TCP-путь (делегат accept_datagram) под гейтом: framed
+        // TCP-путь (делегат relay_message) под гейтом: framed
         // SERVFAIL-ответ, соединение НЕ рвётся (паритет: одно
         // сообщение-провал не закрывает RelayDnsConn).
         let mut relay = DnsRelay::new_disabled(FakeResolver);
@@ -628,6 +704,105 @@ mod tests {
             relay.accept_datagram(&edge).is_some(),
             "the bound is inclusive"
         );
+    }
+
+    // ===== AUD-T2-10: UDP-лимит ответа реле (EDNS-анонс / 512 / TC) =====
+
+    #[test]
+    fn udp_response_falls_back_to_512_without_opt() {
+        // AUD-T2-10 приёмка (офлайн-модель аудита): запрос БЕЗ OPT +
+        // толстый ответ → пол 512, TC, хвост отброшен; ответ записан
+        // (счётчик relayed — деградация формы НЕ провал).
+        let mut relay = DnsRelay::new(FatResolver);
+        let response = relay
+            .accept_datagram(&query("example.com", 1))
+            .expect("relayed");
+        assert!(response.len() <= 512, "пол 512 без OPT");
+        let parsed = aeris_dns::parse_response(&response).expect("parse");
+        assert!(parsed.truncated, "TC по размеру");
+        assert!(
+            !parsed.answers.is_empty(),
+            "сколько влезло — столько и осталось"
+        );
+        assert!(parsed.answers.len() < 96, "хвост отброшен");
+        assert_eq!(relay.counters().relayed, 1);
+        assert_eq!(relay.counters().failed, 0);
+    }
+
+    #[test]
+    fn udp_response_follows_the_advertised_size_and_the_hard_cap() {
+        // Анонс 1232 → потолок 1232 (меньше жёсткого 2048).
+        let mut relay = DnsRelay::new(FatResolver);
+        let response = relay
+            .accept_datagram(&query_with_opt("example.com", 1, 1232))
+            .expect("relayed");
+        assert!(response.len() <= 1232, "анонс 1232 соблюдён");
+        let parsed = aeris_dns::parse_response(&response).expect("parse");
+        assert!(parsed.truncated);
+        // Анонс 4096 → жёсткий потолок SAFE_DNS_PACKET_SIZE (96
+        // записей в 2048 всё равно не помещаются → TC).
+        let mut relay = DnsRelay::new(FatResolver);
+        let plain = aeris_dns::encode_query_plain(0xABCD, "example.com", Qtype::A).expect("encode");
+        let response = relay.accept_datagram(&plain).expect("relayed");
+        assert!(response.len() <= SAFE_DNS_PACKET_SIZE, "жёсткий потолок");
+        assert!(
+            aeris_dns::parse_response(&response)
+                .expect("parse")
+                .truncated,
+            "96 записей в 2048 не помещаются"
+        );
+    }
+
+    #[test]
+    fn udp_response_clamps_small_advertisements_to_512() {
+        // RFC 6891 §6.1.2: анонс < 512 трактуется как 512 (зажим —
+        // политика реле, НЕ wire-парсер).
+        let mut relay = DnsRelay::new(FatResolver);
+        let response = relay
+            .accept_datagram(&query_with_opt("example.com", 1, 300))
+            .expect("relayed");
+        assert!(response.len() <= 512, "анонс 300 → пол 512");
+        assert!(
+            aeris_dns::parse_response(&response)
+                .expect("parse")
+                .truncated
+        );
+    }
+
+    #[test]
+    fn small_responses_pass_under_the_limit_without_tc() {
+        // Ответ, помещающийся в лимит, — БЕЗ TC (форма не тронута).
+        let mut relay = machine(); // FakeResolver — одна A-запись
+        let response = relay
+            .accept_datagram(&query("example.com", 1))
+            .expect("relayed");
+        let parsed = aeris_dns::parse_response(&response).expect("parse");
+        assert!(!parsed.truncated);
+        assert_eq!(parsed.answers.len(), 1);
+    }
+
+    #[test]
+    fn tcp_path_carries_no_udp_limit() {
+        // TCP-путь (паритет RelayDnsConn: maxSize=0): толстый ответ
+        // НЕ усечается — TC отсутствует, все 96 записей доезжают.
+        let mut relay = DnsRelay::new(FatResolver);
+        let q = query("example.com", 1);
+        let mut input = Vec::new();
+        input.extend_from_slice(&(q.len() as u16).to_be_bytes());
+        input.extend_from_slice(&q);
+        let mut reader = Cursor::new(input);
+        let mut writer = Vec::new();
+        relay
+            .serve_tcp(&mut reader, &mut writer)
+            .expect("clean eof");
+        let out = writer;
+        assert!(out.len() >= 2, "один framed-ответ");
+        let len = u16::from_be_bytes([out[0], out[1]]) as usize;
+        assert_eq!(len, out.len() - 2);
+        let parsed = aeris_dns::parse_response(&out[2..]).expect("parse");
+        assert!(!parsed.truncated, "TCP не режет по UDP-лимиту");
+        assert_eq!(parsed.answers.len(), 96, "полная форма доехала");
+        assert_eq!(relay.counters().relayed, 1);
     }
 
     #[test]

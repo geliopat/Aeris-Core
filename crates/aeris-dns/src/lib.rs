@@ -74,7 +74,7 @@ pub use transports::{
 };
 pub use wire::encode_query_do;
 pub use wire::{
-    DnsQuery, DnsResponse, DnsWireError, Qtype, Record, RecordData, encode_query, encode_query_ecs,
-    encode_query_plain, encode_rcode_response, encode_response, first_a, first_aaaa, first_addr,
-    parse_query, parse_response,
+    DnsQuery, DnsResponse, DnsWireError, Qtype, Record, RecordData, advertised_udp_size,
+    encode_query, encode_query_ecs, encode_query_plain, encode_rcode_response, encode_response,
+    encode_response_udp, first_a, first_aaaa, first_addr, parse_query, parse_response,
 };
