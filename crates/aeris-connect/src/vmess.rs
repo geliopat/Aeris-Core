@@ -23,11 +23,13 @@
 //!   (mekya/quic) — [`ConnectError::Unsupported`]; Mihomo transport parity
 //!   is the P2 queue (PARITY §8), the gap is Aeris-level and identical
 //!   across protocols.
-//! * `tls: false` (plaintext) — ЛЕГАЛЕН с AUD-T3A-09 (CONFIGURATION
-//!   дефолт `false`; паритет mihomo `streamTLSConn` @
-//!   `vmess.go:346-379`: `if v.option.TLS {...}` — иначе сырой конн):
-//!   сырой TCP без хендшейка, ТОЛЬКО TCP-сеть ([`dial_stream`];
-//!   прочие сети — честный Unsupported). Security-режимы
+//! * `tls: false` (plaintext) — ЛЕГАЛЕН с AUD-T3A-09, ПОВЕРХНОСТЬ
+//!   расширена AUD-Q12 (CONFIGURATION дефолт `false`; паритет
+//!   mihomo `streamTLSConn` @ `vmess.go:346-379`: `if v.option.TLS
+//!   {...}` — иначе сырой конн): сырой TCP без хендшейка; апгрейды
+//!   (ws/http/grpc/h2) ложатся на СЫРОЙ конн, mkcp — UDP → KCP без
+//!   TLS-обёртки ([`dial_stream`; паритет `dialContext` +
+//!   `StreamConnContext`: TLS-звено условно). Security-режимы
 //!   (reality/shadow-tls/ech) ТРЕБУЮТ `tls: true` (mihomo «requires
 //!   TLS» @ `vmess.go:558-560`).
 //! * `reality-opts` на VMess-узле — ОБСЛУЖИВАЕТСЯ (A1): VMess+REALITY
@@ -180,8 +182,9 @@ pub struct VmessNodeSpec {
     /// протоколов, дефолт `false`): строгий bool; absent/null →
     /// `false` (паритет mihomo `streamTLSConn` @ `vmess.go:346-379`).
     /// Гейты: security-режимы требуют TLS («%s requires TLS» @
-    /// `vmess.go:558-560`); plaintext-диал — [`dial_stream`] (только
-    /// TCP-сеть; ограниченная поверхность T3A-09).
+    /// `vmess.go:558-560`); plaintext-диал — [`dial_stream`]
+    /// (поверхность Q12: все сети узла — апгрейды на сыром конне,
+    /// mkcp без TLS-обёртки).
     pub tls: bool,
     /// TLS SNI / certificate-verification name. `None` defaults to
     /// [`Self::server`].
@@ -217,8 +220,9 @@ pub struct VmessNodeSpec {
     /// (magic header destination). Suppressed when `xudp` is set (reference
     /// precedence: `if option.XUDP { option.PacketAddr = false }`).
     pub packet_addr: bool,
-    /// Transport network (`proxies[].network`): `tcp` (default), `ws` или
-    /// `http` — всё прочее отклоняется на разборе (P2 очередь).
+    /// Transport network (`proxies[].network`): `tcp` (default), `ws`,
+    /// `http`, `grpc`, `h2`, `mkcp`/`kcp` (xhttp — Xray-only
+    /// комбинация, см. модуль-док); прочее отклоняется на разборе.
     pub network: NodeNetwork,
     /// `ws-opts` (используется только при `network == Ws`; при другом
     /// транспорте инертен — семантика mihomo).
@@ -325,9 +329,9 @@ impl VmessNodeSpec {
     /// unknown `cipher`/`packet-encoding` value, a missing `uuid`/`cipher`,
     /// or a malformed field is rejected rather than silently downgraded.
     /// `reality-opts` на `network: tcp` — обслуживается A1-композицией
-    /// ([`connect_vmess_reality`]). `tls` — AUD-T3A-09 (CONFIGURATION
-    /// дефолт `false`): absent/null → plaintext (диал-гейт: только
-    /// TCP-сеть — [`dial_stream`]).
+    /// ([`connect_vmess_reality`]). `tls` — AUD-T3A-09 + AUD-Q12
+    /// (CONFIGURATION дефолт `false`): absent/null → plaintext
+    /// (поверхность Q12: все сети узла — [`dial_stream`]).
     pub fn from_proxy_json(
         value: &serde_json::Value,
         target: TargetSpec,
@@ -732,69 +736,28 @@ fn vmess_target_address(host: &str) -> Result<aeris_vmess::Address, ConnectError
     aeris_vmess::Address::domain(host).map_err(|_| ConnectError::InvalidTarget)
 }
 
-/// Resolve the node server, connect over the transport (dual-stack, address
-/// by address) и выполнить апгрейд по транспортной сети узла (TCP+TLS,
-/// WS/HTTPUpgrade или plain HTTP — [`crate::dial_transport`]). Протокольный
-/// отказ на доступном адресе авторитетен (без cross-family retry), matching
-/// `connect_node`.
-///
-/// AUD-T3A-09: plaintext (`tls: false` — CONFIGURATION дефолт) — сырой
-/// TCP БЕЗ хендшейка (паритет `streamTLSConn` @ `vmess.go:346-379`);
-/// ограниченная поверхность: только TCP-сеть, прочие сети — честный
-/// Unsupported (фоллоу-аут — PARITY/вопрос-лист T3A-09).
-async fn dial_stream(
-    spec: &VmessNodeSpec,
-    transport: &Transport,
-    tls: &Arc<ClientConfig>,
-    node_resolver: Option<&NodeResolver>,
-) -> Result<VmessStream, ConnectError> {
-    // AUD-T3A-09: plaintext-ветка — ДО плана TLS (SNI/ALPN инертны).
-    if !spec.tls {
-        if spec.network != NodeNetwork::Tcp {
-            return Err(ConnectError::Unsupported("plaintext network (dial path)"));
-        }
-        let stream = crate::dial_plaintext_tcp(
-            transport,
-            &spec.server,
-            spec.port,
-            &spec.dial,
-            node_resolver,
-        )
-        .await?;
-        return Ok(VmessStream::Plain(stream));
-    }
-    // TLS SNI по сети (mihomo vmess.go @ af0c8cd6): ws → servername →
-    // кастомный Host из ws-opts → хост узла (`ws_tls_sni`); tcp/http →
-    // servername → хост узла (существующая семантика `server_name_for`).
-    let tls_sni = match spec.network {
-        NodeNetwork::Ws => rustls::pki_types::ServerName::try_from(crate::ws_tls_sni(
-            &spec.server,
-            spec.server_name.as_deref(),
-            spec.ws_opts.as_ref(),
-        ))
-        .map_err(|_| ConnectError::InvalidTarget)?,
-        _ => crate::server_name_for(&spec.server, spec.server_name.as_deref())?,
-    };
-    // ALPN-матрица: vmess ws → хардкод http/1.1 (нодный alpn игнорируется);
-    // http → нодный alpn; tcp → профиль вызывающей стороны без изменений.
-    // Аддон-флаг (срез 12-43d P4): активный `shadow-tls-opts` — для
-    // vmess-носителя исход ws-ветки НЕ меняется (ветка `trojan=false`
-    // матрицы хардкодит ["http/1.1"] с/без аддона — паритет
-    // `vmess.go`/`vless.go` ws-ветки: обе `NextProtos: ["http/1.1"]`),
-    // флаг передаётся для документальной точности вызова.
-    let tls_cfg = crate::tls_with_alpn(
-        tls,
-        crate::transport_alpn(
-            spec.network,
-            false,
-            spec.shadow_tls.is_some(),
-            spec.alpn.as_deref(),
-        ),
-    );
+/// AUD-Q12: опции транспортного апгрейда по сети узла VMess —
+/// TLS-НЕЗАВИСИмы (вынесены из [`dial_stream`]: plaintext-ветка
+/// Q12 консумит их БЕЗ TLS-части; вычисление — то же, что было
+/// инлайн).
+struct VmessUpgradeOptions {
+    /// WS/HTTPUpgrade-опции (`network == Ws`).
+    ws: Option<aeris_websocket::UpgradeOptions>,
+    /// Параметры первого plain HTTP-запроса (`network == Http`).
+    http: Option<crate::ResolvedHttpParams>,
+    /// Параметры GUN-подключения (`network == Grpc`).
+    gun: Option<aeris_gun::GunConfig>,
+    /// Параметры h2-подключения (`network == H2`).
+    h2: Option<aeris_h2::H2Config>,
+    /// Параметры mKCP-соединения (`network == Mkcp`).
+    mkcp: Option<aeris_kcp::MkcpConfig>,
+}
+
+fn vmess_upgrade_options(spec: &VmessNodeSpec) -> Result<VmessUpgradeOptions, crate::ConnectError> {
     // WS-опции апгрейда (дефолт Host = хост узла; кастомный Host из
     // ws-opts.headers переопределяет в хендшейке — семантика
     // aeris-websocket).
-    let ws_options = match spec.network {
+    let ws = match spec.network {
         NodeNetwork::Ws => Some(crate::upgrade_options(
             spec.server.clone(),
             spec.ws_opts.as_ref(),
@@ -839,6 +802,150 @@ async fn dial_stream(
         ),
         _ => None,
     };
+    Ok(VmessUpgradeOptions {
+        ws,
+        http,
+        gun,
+        h2,
+        mkcp,
+    })
+}
+
+/// Resolve the node server, connect over the transport (dual-stack, address
+/// by address) и выполнить апгрейд по транспортной сети узла (TCP+TLS,
+/// WS/HTTPUpgrade или plain HTTP — [`crate::dial_transport`]). Протокольный
+/// отказ на доступном адресе авторитетен (без cross-family retry), matching
+/// `connect_node`.
+///
+/// AUD-T3A-09 + AUD-Q12: plaintext (`tls: false` — CONFIGURATION
+/// дефолт) — сырой TCP БЕЗ хендшейка (паритет `streamTLSConn` @
+/// `vmess.go:346-379`); Q12 паритет-расширение (владелец
+/// 02.01.2027): апгрейды (ws/http/grpc/h2) ложатся на СЫРОЙ конн,
+/// mkcp — UDP → KCP БЕЗ TLS-обёртки (паритет `StreamConnContext`
+/// при `TLS=false`: TLS-звено условно).
+async fn dial_stream(
+    spec: &VmessNodeSpec,
+    transport: &Transport,
+    tls: &Arc<ClientConfig>,
+    node_resolver: Option<&NodeResolver>,
+) -> Result<VmessStream, ConnectError> {
+    // AUD-T3A-09 + AUD-Q12: plaintext-ветка — ДО плана TLS
+    // (SNI/ALPN инертны). Q12 паритет-расширение (владелец
+    // 02.01.2027): апгрейды (ws/http/grpc/h2) ложатся на СЫРОЙ
+    // конн (паритет `dialContext`+`StreamConnContext` при
+    // `TLS=false`); mkcp — UDP → KCP БЕЗ TLS-обёртки (условное
+    // TLS-звено оркл).
+    if !spec.tls {
+        let upgrade = vmess_upgrade_options(spec)?;
+        if spec.network == NodeNetwork::Mkcp {
+            let cfg = upgrade
+                .mkcp
+                .ok_or(ConnectError::Unsupported("mkcp params (network=mkcp)"))?;
+            return crate::dial_mkcp_plain(
+                transport,
+                &spec.server,
+                spec.port,
+                spec.dial.ip_version,
+                &cfg,
+                node_resolver,
+            )
+            .await;
+        }
+        let stream = crate::dial_plaintext_tcp(
+            transport,
+            &spec.server,
+            spec.port,
+            &spec.dial,
+            node_resolver,
+        )
+        .await?;
+        return match spec.network {
+            NodeNetwork::Tcp => Ok(VmessStream::Plain(stream)),
+            NodeNetwork::Ws => {
+                let opts = upgrade
+                    .ws
+                    .ok_or(ConnectError::Unsupported("ws upgrade options (network=ws)"))?;
+                Ok(VmessStream::PlainWs(
+                    aeris_websocket::upgrade(stream, &opts)
+                        .await
+                        .map_err(ConnectError::Websocket)?,
+                ))
+            }
+            NodeNetwork::Http => {
+                let params = upgrade
+                    .http
+                    .ok_or(ConnectError::Unsupported("http params (network=http)"))?;
+                Ok(VmessStream::PlainHttp(crate::PlainHttpStream::new(
+                    stream, params,
+                )))
+            }
+            NodeNetwork::Grpc => {
+                let config = upgrade
+                    .gun
+                    .ok_or(ConnectError::Unsupported("gun params (network=grpc)"))?;
+                // GUN-хендшейк (h2c поверх сырого TCP — ленивая фаза
+                // статуса, семантика крейта).
+                Ok(VmessStream::PlainGun(Box::new(
+                    aeris_gun::gun_connect(stream, &config)
+                        .await
+                        .map_err(ConnectError::Gun)?,
+                )))
+            }
+            NodeNetwork::H2 => {
+                let config = upgrade
+                    .h2
+                    .ok_or(ConnectError::Unsupported("h2 params (network=h2)"))?;
+                // h2 (PUT-стрим поверх сырого TCP — ленивая фаза
+                // статуса, семантика крейта).
+                Ok(VmessStream::PlainH2(Box::new(
+                    aeris_h2::h2_connect(stream, &config)
+                        .await
+                        .map_err(ConnectError::H2)?,
+                )))
+            }
+            // Защитная: vmess-разбор не допускает xhttp; mkcp
+            // обработан выше (ранний возврат).
+            NodeNetwork::XHttp => Err(ConnectError::Unsupported("xhttp (dial path)")),
+            NodeNetwork::Mkcp => Err(ConnectError::Unsupported("mkcp (dial path)")),
+        };
+    }
+    // TLS SNI по сети (mihomo vmess.go @ af0c8cd6): ws → servername →
+    // кастомный Host из ws-opts → хост узла (`ws_tls_sni`); tcp/http →
+    // servername → хост узла (существующая семантика `server_name_for`).
+    let tls_sni = match spec.network {
+        NodeNetwork::Ws => rustls::pki_types::ServerName::try_from(crate::ws_tls_sni(
+            &spec.server,
+            spec.server_name.as_deref(),
+            spec.ws_opts.as_ref(),
+        ))
+        .map_err(|_| ConnectError::InvalidTarget)?,
+        _ => crate::server_name_for(&spec.server, spec.server_name.as_deref())?,
+    };
+    // ALPN-матрица: vmess ws → хардкод http/1.1 (нодный alpn игнорируется);
+    // http → нодный alpn; tcp → профиль вызывающей стороны без изменений.
+    // Аддон-флаг (срез 12-43d P4): активный `shadow-tls-opts` — для
+    // vmess-носителя исход ws-ветки НЕ меняется (ветка `trojan=false`
+    // матрицы хардкодит ["http/1.1"] с/без аддона — паритет
+    // `vmess.go`/`vless.go` ws-ветки: обе `NextProtos: ["http/1.1"]`),
+    // флаг передаётся для документальной точности вызова.
+    let tls_cfg = crate::tls_with_alpn(
+        tls,
+        crate::transport_alpn(
+            spec.network,
+            false,
+            spec.shadow_tls.is_some(),
+            spec.alpn.as_deref(),
+        ),
+    );
+    // AUD-Q12: опции апгрейда — общий хелпер (консумируется и
+    // TLS-путём, и plaintext-ветвью диал-пути).
+    let VmessUpgradeOptions {
+        ws: ws_options,
+        http,
+        gun,
+        h2,
+        mkcp,
+    } = vmess_upgrade_options(spec)?;
     crate::dial_transport(
         transport,
         &spec.server,
@@ -933,9 +1040,10 @@ fn vmess_client(spec: &VmessNodeSpec) -> Result<aeris_vmess::VmessClient, Connec
 /// `transport` and the caller-supplied TLS configuration `tls`.
 ///
 /// Flow: target address → resolve → transport TCP connect → TLS upgrade
-/// (AUD-T3A-09: plaintext `tls: false` — сырой TCP без хендшейка,
-/// [`dial_stream`]) → VMess handshake. The session owns the upgraded
-/// stream; the caller reads and writes the target's bytes through it.
+/// (AUD-T3A-09 + AUD-Q12: plaintext `tls: false` — без хендшейка,
+/// апгрейды на сыром конне, [`dial_stream`]) → VMess handshake. The
+/// session owns the upgraded stream; the caller reads and writes the
+/// target's bytes through it.
 pub async fn connect_vmess(
     spec: &VmessNodeSpec,
     transport: &Transport,
@@ -2209,5 +2317,58 @@ mod tests {
             !dbg.contains("39a2164f30e54a038dcd2a2d28f4b3a1"),
             "uuid bytes must not surface in Debug: {dbg}"
         );
+    }
+
+    /// AUD-T3A-09 + AUD-Q12: гейт «plaintext network» СНЯТ для
+    /// VMess (зеркало `plaintext_upgrade_networks_past_the_old_gate`
+    /// в lib.rs) — диал-путь доходит до стадии транспорта/апгрейда.
+    /// Матрица на закрывающем-соединение loopback-сервере: хендшейк
+    /// против закрытого конна падает честно (не конфигурационный
+    /// `Unsupported("plaintext network …")`).
+    #[tokio::test]
+    async fn plaintext_upgrade_networks_past_the_old_gate() {
+        for network in ["ws", "grpc", "h2"] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let addr = listener.local_addr().expect("local addr");
+            // Сервер: accept → МГНОВЕННЫЙ close (RST клиенту —
+            // хендшейк апгрейда не завершится успехом).
+            let server = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().expect("accept");
+                drop(stream);
+            });
+            let spec = VmessNodeSpec::from_proxy_json(
+                &vmess_json(json!({
+                    "tls": false,
+                    "network": network,
+                    "server": addr.ip().to_string(),
+                    "port": addr.port(),
+                })),
+                target(),
+            )
+            .expect("spec");
+            let transport = Transport::new(aeris_transport::Settings::default())
+                .expect("default transport settings");
+            // TLS-конфиг инертен (plaintext-ветка — ДО плана TLS);
+            // пустой корень: хендшейк невозможен даже при смене порядка.
+            let tls = Arc::new(
+                ClientConfig::builder_with_provider(Arc::new(
+                    rustls::crypto::aws_lc_rs::default_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .expect("safe default protocol versions")
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth(),
+            );
+            let outcome = dial_stream(&spec, &transport, &tls, None).await;
+            // Старый гейт недостижим — какая бы форма ни пришлась.
+            if let Err(err) = &outcome {
+                let message = err.to_string();
+                assert!(
+                    !message.contains("plaintext network"),
+                    "сеть {network}: старый гейт недостижим, получена {message}"
+                );
+            }
+            server.join().expect("server thread");
+        }
     }
 }

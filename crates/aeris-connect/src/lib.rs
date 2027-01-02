@@ -554,10 +554,37 @@ pub enum TransportStream {
     /// AUD-T3A-09: plaintext TCP (`tls: false` — CONFIGURATION
     /// дефолт): сырой TCP-стрим БЕЗ TLS-хендшейка (паритет mihomo
     /// `streamTLSConn` @ `vless.go:308-339` / `vmess.go:346-379`:
-    /// `if option.TLS {...}` — иначе конн как есть). Ограниченная
-    /// поверхность T3A-09: только TCP-сеть (прочие сети с
-    /// `tls: false` — честный Unsupported в диал-пути).
+    /// `if option.TLS {...}` — иначе конн как есть).
+    ///
+    /// AUD-Q12 (паритет-расширение, 02.01.2027): поверхность
+    /// расширена с TCP-сети на ВСЕ TCP-сети узла — апгрейды
+    /// (ws/http/grpc/h2) ложатся на СЫРОЙ конн (паритет
+    /// `dialContext`+`StreamConnContext`: TLS-обёртка — единственное
+    /// условное звено, примитивы апгрейда стрим-гамеричны). xHTTP
+    /// остаётся TLS-only (прод-путь сессии — архитектурно;
+    /// под-срез Q12-b).
     Plain(aeris_transport::TcpStreamHandle),
+    /// AUD-Q12: plaintext WS-апгрейд над СЫРЫМ TCP (паритет
+    /// `StreamConnContext` при `TLS=false` — 101-апгрейд на голом
+    /// конне; формы [`Self::Ws`] — тот же [`aeris_websocket::Upgraded`]
+    /// над сырым стримом).
+    PlainWs(aeris_websocket::Upgraded<aeris_transport::TcpStreamHandle>),
+    /// AUD-Q12: plaintext HTTP-апгрейд (первый Write = полный
+    /// запрос) над СЫРЫМ TCP — формы [`Self::Http`] без TLS-звена.
+    PlainHttp(plain_http::PlainHttpStream<aeris_transport::TcpStreamHandle>),
+    /// AUD-Q12: plaintext GUN (h2c) над СЫРЫМ TCP — формы
+    /// [`Self::Gun`] без TLS-звена. Box: та же причина, что у
+    /// [`Self::Gun`] (h2-хендлы соединения/стримов).
+    PlainGun(Box<aeris_gun::GunStream<aeris_transport::TcpStreamHandle>>),
+    /// AUD-Q12: plaintext h2 (PUT-стрим `network: h2`) над СЫРЫМ TCP —
+    /// формы [`Self::H2`] без TLS-звена. Box: та же причина, что у
+    /// [`Self::H2`].
+    PlainH2(Box<aeris_h2::H2Stream<aeris_transport::TcpStreamHandle>>),
+    /// AUD-Q12: mKCP БЕЗ TLS-обёртки (`tls: false`, сеть `mkcp` —
+    /// VMess): UDP → KCP → СЫРОЙ KCP-стрим (паритет оркл
+    /// `StreamConnContext` при `TLS=false`: TLS-звено условно —
+    /// `vmess.go` default-ветка).
+    PlainMkcp(PlainMkcpStream),
     /// WebSocket / HTTPUpgrade-дуплекс после 101-апгрейда.
     Ws(
         aeris_websocket::Upgraded<
@@ -697,6 +724,64 @@ impl AsyncWrite for MkcpTlsStream {
     }
 }
 
+/// AUD-Q12: mKCP-стрим БЕЗ TLS-обёртки (`tls: false` — паритет оркл
+/// `StreamConnContext` при `TLS=false`). UDP-гард
+/// ([`aeris_transport::UdpStreamHandle`]) удерживает capacity-permit
+/// транспорта до завершения стрима — прецедент [`MkcpTlsStream`];
+/// делегирует [`AsyncRead`] / [`AsyncWrite`] внутреннему KCP-стриму.
+pub struct PlainMkcpStream {
+    _udp_guard: aeris_transport::UdpStreamHandle,
+    inner: aeris_kcp::MkcpStream,
+}
+
+impl PlainMkcpStream {
+    pub(crate) fn new(
+        udp_guard: aeris_transport::UdpStreamHandle,
+        inner: aeris_kcp::MkcpStream,
+    ) -> Self {
+        Self {
+            _udp_guard: udp_guard,
+            inner,
+        }
+    }
+}
+
+impl AsyncRead for PlainMkcpStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        // `PlainMkcpStream` авто-Unpin (гард и MkcpStream — Unpin:
+        // MkcpStream = Arc<Mutex<…>> — прецедент `MkcpTlsStream`).
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for PlainMkcpStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
 impl AsyncRead for TransportStream {
     fn poll_read(
         self: std::pin::Pin<&mut Self>,
@@ -709,6 +794,11 @@ impl AsyncRead for TransportStream {
         match self.get_mut() {
             Self::Tls(s) => std::pin::Pin::new(s).poll_read(cx, buf),
             Self::Plain(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            Self::PlainWs(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            Self::PlainHttp(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            Self::PlainGun(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            Self::PlainH2(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            Self::PlainMkcp(s) => std::pin::Pin::new(s).poll_read(cx, buf),
             Self::Ws(s) => std::pin::Pin::new(s).poll_read(cx, buf),
             Self::Http(s) => std::pin::Pin::new(s).poll_read(cx, buf),
             Self::Gun(s) => std::pin::Pin::new(s).poll_read(cx, buf),
@@ -738,6 +828,11 @@ impl AsyncWrite for TransportStream {
         match self.get_mut() {
             Self::Tls(s) => std::pin::Pin::new(s).poll_write(cx, buf),
             Self::Plain(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            Self::PlainWs(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            Self::PlainHttp(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            Self::PlainGun(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            Self::PlainH2(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            Self::PlainMkcp(s) => std::pin::Pin::new(s).poll_write(cx, buf),
             Self::Ws(s) => std::pin::Pin::new(s).poll_write(cx, buf),
             Self::Http(s) => std::pin::Pin::new(s).poll_write(cx, buf),
             Self::Gun(s) => std::pin::Pin::new(s).poll_write(cx, buf),
@@ -759,6 +854,11 @@ impl AsyncWrite for TransportStream {
         match self.get_mut() {
             Self::Tls(s) => std::pin::Pin::new(s).poll_flush(cx),
             Self::Plain(s) => std::pin::Pin::new(s).poll_flush(cx),
+            Self::PlainWs(s) => std::pin::Pin::new(s).poll_flush(cx),
+            Self::PlainHttp(s) => std::pin::Pin::new(s).poll_flush(cx),
+            Self::PlainGun(s) => std::pin::Pin::new(s).poll_flush(cx),
+            Self::PlainH2(s) => std::pin::Pin::new(s).poll_flush(cx),
+            Self::PlainMkcp(s) => std::pin::Pin::new(s).poll_flush(cx),
             Self::Ws(s) => std::pin::Pin::new(s).poll_flush(cx),
             Self::Http(s) => std::pin::Pin::new(s).poll_flush(cx),
             Self::Gun(s) => std::pin::Pin::new(s).poll_flush(cx),
@@ -780,6 +880,11 @@ impl AsyncWrite for TransportStream {
         match self.get_mut() {
             Self::Tls(s) => std::pin::Pin::new(s).poll_shutdown(cx),
             Self::Plain(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            Self::PlainWs(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            Self::PlainHttp(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            Self::PlainGun(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            Self::PlainH2(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            Self::PlainMkcp(s) => std::pin::Pin::new(s).poll_shutdown(cx),
             Self::Ws(s) => std::pin::Pin::new(s).poll_shutdown(cx),
             Self::Http(s) => std::pin::Pin::new(s).poll_shutdown(cx),
             Self::Gun(s) => std::pin::Pin::new(s).poll_shutdown(cx),
@@ -811,9 +916,9 @@ pub struct NodeSpec {
     /// `false` (PARITY mihomo `streamTLSConn` @ `vless.go:308-339`:
     /// `if v.option.TLS {...}` — иначе сырой конн). Консумпция:
     /// гейты security-режимов на разборе («%s requires TLS» @
-    /// `vless.go:558-560`) + диал-путь (plaintext — только TCP-
-    /// сеть; прочие сети с `tls: false` — честный Unsupported,
-    /// ограниченная поверхность T3A-09).
+    /// `vless.go:558-560`) + диал-путь (AUD-Q12: plaintext — все
+    /// TCP-сети узла; апгрейды на сыром конне; xhttp — TLS-only,
+    /// под-срез Q12-b).
     pub tls: bool,
     /// TLS SNI / certificate-verification name. `None` defaults to [`Self::server`].
     pub server_name: Option<String>,
@@ -1073,8 +1178,9 @@ pub enum ConnectError {
     /// A config requests a feature not supported by this connect slice
     /// (plaintext TLS on TLS-mandatory protocols — trojan/anytls/
     /// hysteria2/tuic; VLESS/VMess plaintext — легален с AUD-T3A-09
-    /// (CONFIGURATION дефолт `false`), поверхность — TCP-сеть;
-    /// non-TCP transport, Vision flow, REALITY, VMess
+    /// (CONFIGURATION дефолт `false`), поверхность Q12 — все TCP-
+    /// сети узла; xhttp-plaintext — TLS-only сессия, под-срез
+    /// Q12-b; non-TCP transport, Vision flow, REALITY, VMess
     /// `packet-encoding`/`reality-opts`, Trojan add-on blocks). Fail-closed.
     Unsupported(&'static str),
 }
@@ -1249,8 +1355,8 @@ impl NodeSpec {
         // Не-bool → InvalidField (дисциплина строгого парсинга).
         // Гейты security-режимов («%s requires TLS» @
         // `vless.go:558-560`) — ниже (после разбора reality/ech/
-        // shadow-tls). Plaintext-диал: [`dial_node_stream`] (только
-        // TCP-сеть; ограниченная поверхность T3A-09).
+        // shadow-tls). Plaintext-диал: [`dial_node_stream`] (AUD-Q12:
+        // все TCP-сети узла — апгрейды на сыром конне).
         let tls = match obj.get("tls") {
             None | Some(serde_json::Value::Null) => false,
             Some(serde_json::Value::Bool(b)) => *b,
@@ -2722,7 +2828,10 @@ pub(crate) struct TransportUpgrade<'a> {
 /// (резолв с фильтром семейств → индекс интерфейса → гонка/серийно
 /// `tcp-concurrent`), НО БЕЗ TLS-хендшейка (паритет mihomo
 /// `streamTLSConn` @ `vless.go:308-339`: `if option.TLS {...}` —
-/// иначе сырой конн).
+/// иначе сырой конн). AUD-Q12: результат консумируется
+/// plaintext-ветвями диал-пути — апгрейды (ws/http/grpc/h2)
+/// ложатся на СЫРОЙ конн (паритет `dialContext` +
+/// `StreamConnContext`).
 async fn dial_plaintext_tcp(
     transport: &Transport,
     server: &str,
@@ -2937,12 +3046,47 @@ pub(crate) async fn dial_transport(
     }
 }
 
-/// mKCP-диал (оркл `vmess.go dialContext` case `"mkcp", "kcp"` @
-/// `af0c8cd6`): UDP-dial → `mkcp.Dial` → TLS **сверх** KCP-соединения
-/// (default-ветка `StreamConnContext`; SNI/ALPN — общая семантика узла).
+/// AUD-Q12: общее ядро mKCP — UDP-dial → KCP-соединение (TLS-
+/// обёртка УСЛОВНА: TLS-путь ([`dial_mkcp`]) кладёт хендшейк сверх,
+/// plaintext-путь ([`dial_mkcp_plain`]) консумит сырой KCP-стрим).
 /// Dual-stack: адрес за адресом; транспортная ошибка — к следующему
 /// адресу, протокольная/конфигурационная — авторитетна (прецедент
 /// `dial_transport`).
+// 12-43c N2 (документированный разрыв): UDP-поверхность (KCP)
+// СЕРИЙНА — `tcp-concurrent` покрывает TCP-диал-сайты; шов
+// UDP-dial — кандидат P-queue.
+async fn mkcp_dial_stream(
+    transport: &Transport,
+    server: &str,
+    port: u16,
+    prefer: basic_dial::IpVersion,
+    cfg: &aeris_kcp::MkcpConfig,
+    node_resolver: Option<&NodeResolver>,
+) -> Result<(aeris_transport::UdpStreamHandle, aeris_kcp::MkcpStream), ConnectError> {
+    let addrs = resolve_server_with(server, port, prefer, node_resolver).await?;
+    let mut last_err: Option<ConnectError> = None;
+    for addr in addrs {
+        let guard = match transport.connect_udp(addr).await {
+            Ok(conn) => conn.into_stream(),
+            Err(err) => {
+                last_err = Some(ConnectError::Transport(err));
+                continue;
+            }
+        };
+        // KCP-соединение: конфигурация уже проверена на разборе
+        // (`MkcpOpts::to_config`); здесь возможен только CSPRNG-сбой —
+        // авторитетная ошибка.
+        let kcp = aeris_kcp::MkcpStream::new(guard.socket(), addr, cfg.clone())
+            .map_err(ConnectError::Kcp)?;
+        return Ok((guard, kcp));
+    }
+    Err(last_err.unwrap_or(ConnectError::Resolve(std::io::ErrorKind::NotFound)))
+}
+
+/// mKCP-диал (оркл `vmess.go dialContext` case `"mkcp", "kcp"` @
+/// `af0c8cd6`): UDP-dial → `mkcp.Dial` → TLS **сверх** KCP-соединения
+/// (default-ветка `StreamConnContext`; SNI/ALPN — общая семантика
+/// узла). Ядро UDP→KCP — общий [`mkcp_dial_stream`].
 // 8 аргументов: диал-тройка (транспорт/хост/порт) + семья + KCP-конфиг
 // + TLS-пара + шов нодного резолвера (M-15б-2б — паритет
 // `ProxyServerHostResolver`); структурная свёртка в параметры
@@ -2959,32 +3103,31 @@ async fn dial_mkcp(
     tls: &Arc<ClientConfig>,
     node_resolver: Option<&NodeResolver>,
 ) -> Result<TransportStream, ConnectError> {
-    let addrs = resolve_server_with(server, port, prefer, node_resolver).await?;
-    // 12-43c N2 (документированный разрыв): UDP-поверхность (KCP)
-    // СЕРИЙНА — `tcp-concurrent` покрывает TCP-диал-сайты; шов
-    // UDP-dial — кандидат P-queue.
-    let mut last_err: Option<ConnectError> = None;
-    for addr in addrs {
-        let guard = match transport.connect_udp(addr).await {
-            Ok(conn) => conn.into_stream(),
-            Err(err) => {
-                last_err = Some(ConnectError::Transport(err));
-                continue;
-            }
-        };
-        // KCP-соединение: конфигурация уже проверена на разборе
-        // (`MkcpOpts::to_config`); здесь возможен только CSPRNG-сбой —
-        // авторитетная ошибка.
-        let kcp = aeris_kcp::MkcpStream::new(guard.socket(), addr, cfg.clone())
-            .map_err(ConnectError::Kcp)?;
-        let connector = tokio_rustls::TlsConnector::from(Arc::clone(tls));
-        let tls_stream = connector
-            .connect(tls_sni.clone(), kcp)
-            .await
-            .map_err(ConnectError::Tls)?;
-        return Ok(TransportStream::Mkcp(MkcpTlsStream::new(guard, tls_stream)));
-    }
-    Err(last_err.unwrap_or(ConnectError::Resolve(std::io::ErrorKind::NotFound)))
+    let (guard, kcp) =
+        mkcp_dial_stream(transport, server, port, prefer, cfg, node_resolver).await?;
+    let connector = tokio_rustls::TlsConnector::from(Arc::clone(tls));
+    let tls_stream = connector
+        .connect(tls_sni.clone(), kcp)
+        .await
+        .map_err(ConnectError::Tls)?;
+    Ok(TransportStream::Mkcp(MkcpTlsStream::new(guard, tls_stream)))
+}
+
+/// AUD-Q12: plaintext mKCP (`tls: false` — VMess): UDP → KCP →
+/// СЫРОЙ KCP-стрим (паритет оркл `StreamConnContext` при
+/// `TLS=false` — TLS-звено условно, `vmess.go` default-ветка).
+/// Ядро UDP→KCP — общий [`mkcp_dial_stream`].
+pub(crate) async fn dial_mkcp_plain(
+    transport: &Transport,
+    server: &str,
+    port: u16,
+    prefer: basic_dial::IpVersion,
+    cfg: &aeris_kcp::MkcpConfig,
+    node_resolver: Option<&NodeResolver>,
+) -> Result<TransportStream, ConnectError> {
+    let (guard, kcp) =
+        mkcp_dial_stream(transport, server, port, prefer, cfg, node_resolver).await?;
+    Ok(TransportStream::PlainMkcp(PlainMkcpStream::new(guard, kcp)))
 }
 
 /// Проводка шифрования результата диала (12-49C P5 — mihomo
@@ -3486,6 +3629,56 @@ struct VlessDialPlan {
     h2: Option<aeris_h2::H2Config>,
 }
 
+/// AUD-Q12: опции транспортного апгрейда по сети узла — TLS-
+/// НЕЗАВИСИмы (вынесены из [`vless_dial_plan`]: plaintext-ветка
+/// Q12 консумит их БЕЗ TLS-план-части; вычисление — то же, что
+/// было инлайн в плане).
+struct VlessUpgradeOptions {
+    /// WS/HTTPUpgrade-опции (`network == Ws`).
+    ws: Option<aeris_websocket::UpgradeOptions>,
+    /// Параметры первого plain HTTP-запроса (`network == Http`).
+    http: Option<ResolvedHttpParams>,
+    /// Параметры GUN-подключения (`network == Grpc`).
+    gun: Option<aeris_gun::GunConfig>,
+    /// Параметры h2-подключения (`network == H2`).
+    h2: Option<aeris_h2::H2Config>,
+}
+
+fn vless_upgrade_options(spec: &NodeSpec) -> Result<VlessUpgradeOptions, ConnectError> {
+    // WS-опции апгрейда (Host = хост узла; кастомный Host переопределяет в
+    // хендшейке — семантика aeris-websocket).
+    let ws = match spec.network {
+        NodeNetwork::Ws => Some(upgrade_options(spec.server.clone(), spec.ws_opts.as_ref())),
+        _ => None,
+    };
+    // Параметры plain HTTP (случайный выбор один раз на соединение).
+    let http = match spec.network {
+        NodeNetwork::Http => {
+            let opts = spec.http_opts.clone().unwrap_or_default();
+            Some(resolve_http_params(&spec.server, &opts)?)
+        }
+        _ => None,
+    };
+    // GUN-параметры (оркл: gun Host = servername ?? host:port).
+    let gun = match spec.network {
+        NodeNetwork::Grpc => Some(gun_config_vless_vmess(
+            &spec.server,
+            spec.port,
+            spec.server_name.as_deref(),
+            spec.grpc_opts.as_ref(),
+        )),
+        _ => None,
+    };
+    // h2-параметры (оркл: :authority — случайный элемент h2-opts.host,
+    // дефолт www.example.com; SNI — servername ?? хост узла — общая
+    // семантика `server_name`).
+    let h2 = match spec.network {
+        NodeNetwork::H2 => Some(h2_config_vless_vmess(spec.h2_opts.as_ref())),
+        _ => None,
+    };
+    Ok(VlessUpgradeOptions { ws, http, gun, h2 })
+}
+
 fn vless_dial_plan(
     spec: &NodeSpec,
     tls: &Arc<ClientConfig>,
@@ -3518,37 +3711,14 @@ fn vless_dial_plan(
             spec.alpn.as_deref(),
         ),
     );
-    // WS-опции апгрейда (Host = хост узла; кастомный Host переопределяет в
-    // хендшейке — семантика aeris-websocket).
-    let ws_options = match spec.network {
-        NodeNetwork::Ws => Some(upgrade_options(spec.server.clone(), spec.ws_opts.as_ref())),
-        _ => None,
-    };
-    // Параметры plain HTTP (случайный выбор один раз на соединение).
-    let http = match spec.network {
-        NodeNetwork::Http => {
-            let opts = spec.http_opts.clone().unwrap_or_default();
-            Some(resolve_http_params(&spec.server, &opts)?)
-        }
-        _ => None,
-    };
-    // GUN-параметры (оркл: gun Host = servername ?? host:port).
-    let gun = match spec.network {
-        NodeNetwork::Grpc => Some(gun_config_vless_vmess(
-            &spec.server,
-            spec.port,
-            spec.server_name.as_deref(),
-            spec.grpc_opts.as_ref(),
-        )),
-        _ => None,
-    };
-    // h2-параметры (оркл: :authority — случайный элемент h2-opts.host,
-    // дефолт www.example.com; SNI — servername ?? хост узла — общая
-    // семантика `server_name`).
-    let h2 = match spec.network {
-        NodeNetwork::H2 => Some(h2_config_vless_vmess(spec.h2_opts.as_ref())),
-        _ => None,
-    };
+    // AUD-Q12: опции апгрейда — общий хелпер (консумируется и
+    // TLS-планом, и plaintext-ветвью диал-пути).
+    let VlessUpgradeOptions {
+        ws: ws_options,
+        http,
+        gun,
+        h2,
+    } = vless_upgrade_options(spec)?;
     Ok(VlessDialPlan {
         tls_sni,
         tls_cfg,
@@ -3568,16 +3738,20 @@ async fn dial_node_stream(
     node_resolver: Option<&NodeResolver>,
     pool: Option<Arc<XhttpPool>>,
 ) -> Result<TransportStream, ConnectError> {
-    // AUD-T3A-09: plaintext (`tls: false` — CONFIGURATION дефолт):
-    // сырой TCP БЕЗ хендшейка (паритет `streamTLSConn` @
-    // `vless.go:308-339`). Ограниченная поверхность: только
-    // TCP-сеть; прочие сети с `tls: false` (включая xhttp — сессия
-    // владеет собственным TCP+TLS+h2 диалом) — честный
-    // Unsupported (plaintext-транспорты ws/http/grpc/h2/mkcp —
-    // фоллоу-аут, PARITY/вопрос-лист T3A-09).
+    // AUD-T3A-09 + AUD-Q12: plaintext (`tls: false` — CONFIGURATION
+    // дефолт): сырой TCP БЕЗ хендшейка (паритет `streamTLSConn` @
+    // `vless.go:308-339`). Q12 паритет-расширение (владелец
+    // 02.01.2027): апгрейды (ws/http/grpc/h2) ложатся на СЫРОЙ конн
+    // (паритет `dialContext`+`StreamConnContext`: TLS-обёртка —
+    // единственное условное звено; примитивы апгрейда стрим-
+    // гамеричны). xHTTP остаётся TLS-only (прод-путь сессии
+    // архитектурно — под-срез Q12-b); mkcp vless-разбор отсекает
+    // (`from_proxy_json`) — защитная ветка.
     if !spec.tls {
-        if spec.network != NodeNetwork::Tcp {
-            return Err(ConnectError::Unsupported("plaintext network (dial path)"));
+        if spec.network == NodeNetwork::XHttp {
+            return Err(ConnectError::Unsupported(
+                "plaintext network (xhttp session path is TLS-only)",
+            ));
         }
         let stream = dial_plaintext_tcp(
             transport,
@@ -3587,7 +3761,60 @@ async fn dial_node_stream(
             node_resolver,
         )
         .await?;
-        return Ok(TransportStream::Plain(stream));
+        // AUD-Q12: опции апгрейда — тот же хелпер, что и TLS-план
+        // (вычисление TLS-независимо).
+        let upgrade = vless_upgrade_options(spec)?;
+        return match spec.network {
+            NodeNetwork::Tcp => Ok(TransportStream::Plain(stream)),
+            NodeNetwork::Ws => {
+                let opts = upgrade
+                    .ws
+                    .ok_or(ConnectError::Unsupported("ws upgrade options (network=ws)"))?;
+                Ok(TransportStream::PlainWs(
+                    aeris_websocket::upgrade(stream, &opts)
+                        .await
+                        .map_err(ConnectError::Websocket)?,
+                ))
+            }
+            NodeNetwork::Http => {
+                let params = upgrade
+                    .http
+                    .ok_or(ConnectError::Unsupported("http params (network=http)"))?;
+                Ok(TransportStream::PlainHttp(
+                    plain_http::PlainHttpStream::new(stream, params),
+                ))
+            }
+            NodeNetwork::Grpc => {
+                let config = upgrade
+                    .gun
+                    .ok_or(ConnectError::Unsupported("gun params (network=grpc)"))?;
+                // GUN-хендшейк (h2c поверх сырого TCP — ленивая фаза
+                // статуса, семантика крейта).
+                Ok(TransportStream::PlainGun(Box::new(
+                    aeris_gun::gun_connect(stream, &config)
+                        .await
+                        .map_err(ConnectError::Gun)?,
+                )))
+            }
+            NodeNetwork::H2 => {
+                let config = upgrade
+                    .h2
+                    .ok_or(ConnectError::Unsupported("h2 params (network=h2)"))?;
+                // h2 (PUT-стрим поверх сырого TCP — ленивая фаза
+                // статуса, семантика крейта).
+                Ok(TransportStream::PlainH2(Box::new(
+                    aeris_h2::h2_connect(stream, &config)
+                        .await
+                        .map_err(ConnectError::H2)?,
+                )))
+            }
+            // Недостижимо: vless-разбор отсекает mkcp; xhttp —
+            // ранний возврат выше (сессия TLS-only, под-срез Q12-b).
+            NodeNetwork::Mkcp => Err(ConnectError::Unsupported("mkcp (dial path)")),
+            NodeNetwork::XHttp => Err(ConnectError::Unsupported(
+                "plaintext network (xhttp session path is TLS-only)",
+            )),
+        };
     }
     // Destructure: `tls_sni`/`tls_cfg` уходят в диал, опции апгрейда —
     // в `TransportUpgrade` (VLESS kcp-ветку не имеет — `network ==
@@ -3672,17 +3899,60 @@ async fn dial_node_stream_carried<S>(
 where
     S: CarriedStream,
 {
-    // AUD-T3A-09: plaintext carried (`tls: false`) — стрим несущего
-    // консумируется КАК ЕСТЬ (паритет `streamTLSConn`: без TLS-
-    // обёртки); сеть — только TCP (ограниченная поверхность та же,
-    // что и [`dial_node_stream`]).
+    // AUD-T3A-09 + AUD-Q12: plaintext carried (`tls: false`) —
+    // стрим несущего консумируется БЕЗ TLS-обёртки (паритет
+    // `streamTLSConn`); Q12 паритет-расширение: апгрейды
+    // (ws/http/grpc/h2) ложатся на СТРИМ НЕСУЩЕГО (та же матрица,
+    // что и TLS-ветка; боксинг — на границе enum). xHTTP остаётся
+    // TLS-only (под-срез Q12-b); mkcp — UDP-путь (vless-разбор
+    // отсекает). Честный отказ, не тихий даунгрейд.
     if !spec.tls {
-        if spec.network != NodeNetwork::Tcp {
-            return Err(ConnectError::Unsupported(
-                "plaintext network (carried dial path)",
-            ));
-        }
-        return Ok(TransportStream::Carried(Box::new(carrier)));
+        let upgrade = vless_upgrade_options(spec)?;
+        let boxed: Box<dyn CarriedStream> = match spec.network {
+            NodeNetwork::Tcp => Box::new(carrier),
+            NodeNetwork::Ws => {
+                let opts = upgrade
+                    .ws
+                    .ok_or(ConnectError::Unsupported("ws upgrade options (network=ws)"))?;
+                Box::new(
+                    aeris_websocket::upgrade(carrier, &opts)
+                        .await
+                        .map_err(ConnectError::Websocket)?,
+                )
+            }
+            NodeNetwork::Http => {
+                let params = upgrade
+                    .http
+                    .ok_or(ConnectError::Unsupported("http params (network=http)"))?;
+                Box::new(plain_http::PlainHttpStream::new(carrier, params))
+            }
+            NodeNetwork::Grpc => {
+                let config = upgrade
+                    .gun
+                    .ok_or(ConnectError::Unsupported("gun params (network=grpc)"))?;
+                Box::new(
+                    aeris_gun::gun_connect(carrier, &config)
+                        .await
+                        .map_err(ConnectError::Gun)?,
+                )
+            }
+            NodeNetwork::H2 => {
+                let config = upgrade
+                    .h2
+                    .ok_or(ConnectError::Unsupported("h2 params (network=h2)"))?;
+                Box::new(
+                    aeris_h2::h2_connect(carrier, &config)
+                        .await
+                        .map_err(ConnectError::H2)?,
+                )
+            }
+            // xhttp — сессия TLS-only (под-срез Q12-b); mkcp —
+            // vless-разбор отсекает.
+            NodeNetwork::XHttp | NodeNetwork::Mkcp => {
+                return Err(ConnectError::Unsupported("network (carried dial path)"));
+            }
+        };
+        return Ok(TransportStream::Carried(boxed));
     }
     let VlessDialPlan {
         tls_sni,
@@ -4902,16 +5172,16 @@ mod tests {
         ));
     }
 
-    /// AUD-T3A-09: plaintext (`tls: false`) — ограниченная поверхность:
-    /// только TCP-сеть. Прочие сети (включая xhttp — сессия владеет
-    /// собственным TCP+TLS+h2 диалом) отклоняются ЧЕСТНЫМ
-    /// [`ConnectError::Unsupported`] ДО диала (зеркало: прямой путь +
-    /// каскадный `dialer-proxy`).
+    /// AUD-T3A-09 + AUD-Q12: plaintext (`tls: false`) — поверхность
+    /// Q12 расширена на все TCP-сети узла (апгрейды на сыром конне);
+    /// xHTTP остаётся TLS-only (прод-путь сессии архитектурно —
+    /// под-срез Q12-b): честный [`ConnectError::Unsupported`] ДО
+    /// диала (зеркало: прямой путь + каскадный `dialer-proxy`).
     #[tokio::test]
-    async fn plaintext_dial_gates_non_tcp_networks_before_dialing() {
+    async fn plaintext_xhttp_gate_before_dial() {
         let mut card = minimal_vless();
         card["tls"] = serde_json::json!(false);
-        card["network"] = serde_json::json!("ws");
+        card["network"] = serde_json::json!("xhttp");
         let spec = NodeSpec::from_proxy_json(&proxy_json(card), target()).expect("spec");
         assert!(!spec.tls);
         let (transport, tls) = inert_transport_and_tls();
@@ -4919,23 +5189,126 @@ mod tests {
         // инертный транспорт/TLS не трогается.
         let err = match dial_node_stream(&spec, &transport, &tls, None, None).await {
             Err(err) => err,
-            Ok(_) => panic!("plaintext ws must fail closed"),
+            Ok(_) => panic!("plaintext xhttp must fail closed"),
         };
         assert!(matches!(
             err,
-            ConnectError::Unsupported("plaintext network (dial path)")
+            ConnectError::Unsupported("plaintext network (xhttp session path is TLS-only)")
         ));
         // 2) Каскадный путь (dialer-proxy): зеркало гейта — отказ ДО
         // консумации стрима несущего (пустой duplex не читается).
         let (carrier, _sink) = tokio::io::duplex(64);
         let err = match dial_node_stream_carried(&spec, carrier, &tls).await {
             Err(err) => err,
-            Ok(_) => panic!("carried plaintext ws must fail closed"),
+            Ok(_) => panic!("carried plaintext xhttp must fail closed"),
         };
         assert!(matches!(
             err,
-            ConnectError::Unsupported("plaintext network (carried dial path)")
+            ConnectError::Unsupported("network (carried dial path)")
         ));
+    }
+
+    /// AUD-Q12: гейт «plaintext network» СНЯТ для ws/grpc/h2 —
+    /// диал-путь доходит до стадии транспорта/апгрейда (не
+    /// `Unsupported("plaintext network …")`). Матрица на
+    /// закрывающем-соединение loopback-сервере: ws-хендшейк против
+    /// не-WS-сервера падает честно (ошибка апгрейда); gun/h2 —
+    /// ленивая фаза статуса (крейт-семантика: диал может вернуться
+    /// `Ok`); ключевое утверждение — СТАРАЯ форма гейта
+    /// недостижима.
+    #[tokio::test]
+    async fn plaintext_upgrade_networks_past_the_old_gate() {
+        for network in ["ws", "grpc", "h2"] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let addr = listener.local_addr().expect("local addr");
+            // Сервер: accept → МГНОВЕННЫЙ close (RST клиенту —
+            // хендшейк апгрейда не завершится успехом).
+            let server = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().expect("accept");
+                drop(stream);
+            });
+            let mut card = minimal_vless();
+            card["tls"] = serde_json::json!(false);
+            card["network"] = serde_json::json!(network);
+            card["server"] = serde_json::json!(addr.ip().to_string());
+            card["port"] = serde_json::json!(addr.port());
+            let spec = NodeSpec::from_proxy_json(&proxy_json(card), target()).expect("spec");
+            let (transport, tls) = inert_transport_and_tls();
+            let outcome = dial_node_stream(&spec, &transport, &tls, None, None).await;
+            // Старый гейт недостижим — какая бы форма ни пришлась.
+            if let Err(err) = &outcome {
+                let message = err.to_string();
+                assert!(
+                    !message.contains("plaintext network"),
+                    "сеть {network}: старый гейт недостижим, получена {message}"
+                );
+            }
+            // ws: хендшейк против закрытого конна — ошибка апгрейда
+            // (не конфигурационный Unsupported). `TransportStream`
+            // без Debug — форма ошибки через Display.
+            if network == "ws" {
+                let shape = match &outcome {
+                    Ok(_) => "ok".to_owned(),
+                    Err(err) => err.to_string(),
+                };
+                assert!(
+                    matches!(outcome, Err(ConnectError::Websocket(_))),
+                    "ws: ожидаема ошибка хендшейка, получена {shape}"
+                );
+            }
+            server.join().expect("server thread");
+        }
+    }
+
+    /// AUD-Q12: plaintext HTTP — живой loopback-диал: апгрейд
+    /// (первый Write = полный запрос; первый Read = ответ) ложится
+    /// на СЫРОЙ TCP без хендшейка (паритет `StreamConnContext` при
+    /// `TLS=false` — network=http).
+    #[tokio::test]
+    async fn plaintext_http_rides_raw_tcp_upgrade() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            use std::io::{BufRead, Write};
+            // Запрос: читаем до пустой строки (головки), тело не
+            // нужно для проверки формы.
+            let mut reader = std::io::BufReader::new(&stream);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let read = reader.read_line(&mut line).expect("read line");
+                if read == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let body = b"plain-http-ok";
+            write!(
+                &mut stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .expect("write head");
+            stream.write_all(body).expect("write body");
+            stream.flush().expect("flush");
+        });
+        let mut card = minimal_vless();
+        card["tls"] = serde_json::json!(false);
+        card["network"] = serde_json::json!("http");
+        card["server"] = serde_json::json!(addr.ip().to_string());
+        card["port"] = serde_json::json!(addr.port());
+        let spec = NodeSpec::from_proxy_json(&proxy_json(card), target()).expect("plaintext spec");
+        let (transport, tls) = inert_transport_and_tls();
+        let mut stream = dial_node_stream(&spec, &transport, &tls, None, None)
+            .await
+            .expect("plaintext http dial");
+        // Первый Write — полный запрос (семантика PlainHttpStream).
+        stream.write_all(b"PING").await.expect("write");
+        let mut buf = [0u8; 13];
+        stream.read_exact(&mut buf).await.expect("read body");
+        assert_eq!(&buf, b"plain-http-ok", "тело ответа дословно");
+        server.join().expect("server thread");
     }
 
     /// AUD-T3A-09: plaintext (`tls: false`) — диал-путь берёт СЫРОЙ
