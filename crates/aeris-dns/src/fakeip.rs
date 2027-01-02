@@ -17,8 +17,12 @@ pub const DEFAULT_FAKE_IP_TTL: Duration = Duration::from_secs(86_400);
 /// Owner prod range: 198.18.0.1/16 (CONFIGURATION §5).
 pub const OWNER_FAKE_IP_RANGE: &str = "198.18.0.1/16";
 
-/// Parse a CIDR range into a start IP and the number of usable hosts.
-/// Fail-closed on malformed input.
+/// Parse a CIDR range into the NETWORK address (host bits reset —
+/// AUD-T2-26: эталон mihomo `component/fakeip/pool.go:105-118` —
+/// аллокатор арифметикой смещений держится ВНУТРИ сети; прежняя
+/// немаскированная база выдавала адреса вне сети, аудиторская форма
+/// `198.18.0.3/30` → первый адрес `198.18.0.4`) and the number of
+/// usable hosts. Fail-closed on malformed input.
 ///
 /// Prefix grammar (B3 fix, owner Q13 «отказ ведущих нулей префикса
 /// (netip-точная)»): pure ASCII digits, no sign, no leading zeros —
@@ -49,6 +53,10 @@ pub fn parse_range(cidr: &str) -> Result<(Ipv4Addr, u32), String> {
         return Err(format!("fake-ip: prefix {prefix} out of supported range"));
     }
     let hosts = 1u32 << (32 - u32::from(prefix));
+    // AUD-T2-26: host bits сбрасываются — база аллокатора сетевой
+    // адрес (диапазон 8..=30: сдвиг маски всегда в домене).
+    let mask = u32::MAX << (32 - u32::from(prefix));
+    let base = Ipv4Addr::from(u32::from(base) & mask);
     Ok((base, hosts))
 }
 
@@ -84,7 +92,9 @@ impl FakeIpEngine {
         Ok(Self {
             base_u32: u32::from(base),
             size,
-            next_offset: 1, // .1 reserved as gateway-ish in Mihomo layouts
+            // AUD-T2-26: база — сетевой адрес; аллокации идут с
+            // СЕТЕВОГО+1 (сетевой адрес никогда не выдаётся).
+            next_offset: 1,
             by_name: HashMap::new(),
             by_ip: HashMap::new(),
             ttl: ttl.unwrap_or(DEFAULT_FAKE_IP_TTL),
@@ -114,15 +124,39 @@ impl FakeIpEngine {
             return Some(b.ip);
         }
         // Fresh allocation: sequential scan with wraparound, skipping
-        // live offsets.
+        // live offsets. AUD-T2-08: занятый, но ИСТЁКший слот —
+        // свободен (санитария по месту: иначе просроченные привязки
+        // забивают пул и новые имена уходят в реальный DNS —
+        // аудиторская форма «/30 + TTL=0: три выделения, четвёртое
+        // имя — None»).
+        let now = Instant::now();
         for i in 0..self.size.saturating_sub(1) {
             let off = ((self.next_offset - 1 + i) % (self.size - 1)) + 1;
             let ip = self.base_u32 + off;
-            if !self.by_ip.contains_key(&ip) {
+            let occupant = self.by_ip.get(&ip).cloned();
+            let alive = occupant
+                .as_ref()
+                .and_then(|name| self.by_name.get(name))
+                .is_some_and(|b| b.expires > now);
+            if !alive {
+                // Слот свободен (никто не держит ИЛИ держит истёкший)
+                // — санитара по месту: освободить просроченного
+                // владельца (инвариант пар: by_ip[ip]=name ⟺
+                // by_name[name].ip=ip — проверка защитная).
+                if let Some(name) = occupant {
+                    self.by_ip.remove(&ip);
+                    if self
+                        .by_name
+                        .get(&name)
+                        .is_some_and(|b| u32::from(b.ip) == ip)
+                    {
+                        self.by_name.remove(&name);
+                    }
+                }
                 self.next_offset = off + 1;
                 let binding = Binding {
                     ip: Ipv4Addr::from(ip),
-                    expires: Instant::now() + self.ttl,
+                    expires: now + self.ttl,
                 };
                 if let Some(old) = self.by_name.insert(name.clone(), binding.clone()) {
                     self.by_ip.remove(&u32::from(old.ip));
@@ -199,8 +233,10 @@ mod tests {
 
     #[test]
     fn owner_range_parses() {
+        // AUD-T2-26: база — СЕТЕВОЙ адрес (host bits сброшены):
+        // 198.18.0.1/16 → 198.18.0.0.
         let (base, hosts) = parse_range(OWNER_FAKE_IP_RANGE).expect("parse");
-        assert_eq!(base, Ipv4Addr::new(198, 18, 0, 1));
+        assert_eq!(base, Ipv4Addr::new(198, 18, 0, 0));
         assert_eq!(hosts, 65_536);
     }
 
@@ -305,9 +341,10 @@ mod tests {
         bad.insert("x.test".to_string(), Ipv4Addr::new(10, 0, 0, 1)); // вне 198.18/16
         e.seed(bad);
         assert!(e.snapshot().is_empty());
-        // Name не «займатся» фиктивным приватным IP.
+        // Name не «займатся» фиктивным приватным IP. AUD-T2-26:
+        // первая аллокация — СЕТЕВОЙ+1 (198.18.0.1).
         let ip = e.allocate("x.test").expect("alloc");
-        assert!(ip.octets() >= [198, 18, 0, 2]);
+        assert!(ip.octets() >= [198, 18, 0, 1]);
     }
 
     #[test]
@@ -317,7 +354,50 @@ mod tests {
         for i in 0..100 {
             let ip = e.allocate(&format!("host{i}.test")).expect("alloc");
             assert!(seen.insert(ip), "duplicate fake IP at {i}");
-            assert!(ip.octets() >= [198, 18, 0, 2]);
+            // AUD-T2-26: нижняя граница — СЕТЕВОЙ адрес + 1.
+            assert!(ip.octets() >= [198, 18, 0, 1]);
         }
+    }
+
+    // ----- AUD-T2-26 / AUD-T2-08: база в сети + санитария слотов -----
+
+    #[test]
+    fn allocation_stays_inside_the_network() {
+        // AUD-T2-26 (аудиторская форма): 198.18.0.3/30 — прежний код
+        // выдавал первый адрес 198.18.0.4 (ВНЕ сети .0-/3). Маска на
+        // входе: база сетевая, аллокации строго внутри сети.
+        let (base, hosts) = parse_range("198.18.0.3/30").expect("parse");
+        assert_eq!(base, Ipv4Addr::new(198, 18, 0, 0));
+        assert_eq!(hosts, 4);
+        let mut e = FakeIpEngine::new("198.18.0.3/30", &[], None).expect("range");
+        let net = u32::from(Ipv4Addr::new(198, 18, 0, 0));
+        for name in ["a.test", "b.test", "c.test"] {
+            let ip = e.allocate(name).expect("alloc");
+            let off = u32::from(ip) - net;
+            assert!((1..4).contains(&off), "inside the network: {ip}");
+        }
+        // Четвёртое имя: пул .1-.3 заполнен ЖИВЫМИ привязками —
+        // честный отказ (call фолбэкит на реальный DNS).
+        assert!(e.allocate("d.test").is_none());
+    }
+
+    #[test]
+    fn expired_bindings_do_not_block_the_pool() {
+        // AUD-T2-08 (аудиторская форма): /30, TTL=0 — три выделения
+        // (.1-.3), четвёртое имя: прежний код давал None (слоты заняты
+        // ПРОСРОЧЕННЫМИ привязками, purge не звался); с санитацией по
+        // месту четвёртое имя получает слот.
+        let mut e = FakeIpEngine::new("198.18.0.0/30", &[], Some(Duration::ZERO)).expect("range");
+        let a1 = e.allocate("a.test").expect("first");
+        let a2 = e.allocate("b.test").expect("second");
+        let a3 = e.allocate("c.test").expect("third");
+        let a4 = e.allocate("d.test").expect("the expired slot is reclaimed");
+        let net = u32::from(Ipv4Addr::new(198, 18, 0, 0));
+        for ip in [a1, a2, a3, a4] {
+            let off = u32::from(ip) - net;
+            assert!((1..4).contains(&off), "inside the network: {ip}");
+        }
+        // Reverse-таблица честна: слот перешёл d.test.
+        assert_eq!(e.reverse(IpAddr::V4(a4)).as_deref(), Some("d.test"));
     }
 }

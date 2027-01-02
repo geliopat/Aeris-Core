@@ -1324,7 +1324,9 @@ mod tests {
         let wire::RecordData::A(ip) = &resp.answers[0].data else {
             panic!("expected A");
         };
-        assert!(ip.octets() >= [198, 18, 0, 2]);
+        // AUD-T2-26: первая аллокация — СЕТЕВОЙ адрес + 1
+        // (198.18.0.1/16 → база 198.18.0.0).
+        assert!(ip.octets() >= [198, 18, 0, 1]);
         // Reverse lookup works for the routing layer.
         assert_eq!(
             res.fake_reverse(std::net::IpAddr::V4(*ip)).as_deref(),
