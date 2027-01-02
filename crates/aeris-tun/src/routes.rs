@@ -27,7 +27,14 @@
 //! - The result cover is canonicalised (sorted by address, then
 //!   prefix length; duplicates dropped) — the reference relies on
 //!   `netipx.IPSet.Prefixes()` ordering; ours is explicit and
-//!   deterministic for the device layer.
+//!   deterministic for the device layer. AUD-T1-02 extends the
+//!   canonical form to the full normalisation the reference normal
+//!   form carries (mihomo `listener/sing_tun/server.go:166-191,
+//!   410-413`): host bits are RESET on every written range and
+//!   exclusion, and the plan collapses nested / adjacent prefixes
+//!   (`ipaddress.collapse_addresses` normal form) BEFORE the covers
+//!   reach Windows — the comparison is the normal form, not the
+//!   output order.
 //! - Address overflow at the universe boundary (`255.255.255.255/32`,
 //!   `ffff:ffff:...:ffff/128`) yields the address itself as the
 //!   gateway instead of Go's invalid-Addr fallthrough — same observable
@@ -42,9 +49,11 @@ use crate::config::{Ipv4Cidr, Ipv6Cidr, TunWiring, cidr_contains_v4, cidr_contai
 
 /// The resolved OS route plan for the TUN device (C.5a).
 ///
-/// Ranges are canonical covers: sorted by (address, prefix length),
-/// duplicates dropped. Gateways are `Some` exactly when auto-route is
-/// on and the corresponding address family is present.
+/// Ranges are canonical covers in the FULL normal form (AUD-T1-02):
+/// host bits reset on every written prefix, nested / adjacent
+/// prefixes collapsed, sorted by (address, prefix length), duplicates
+/// dropped. Gateways are `Some` exactly when auto-route is on and the
+/// corresponding address family is present.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoutePlan {
     /// Destination covers routed through the TUN device (IPv4).
@@ -101,7 +110,10 @@ impl RoutePlan {
             for range in &ranges {
                 v4.extend(subtract_v4(*range, &excludes));
             }
-            canonicalize_v4(&mut v4);
+            // AUD-T1-02: the full normal form before the covers reach
+            // Windows (host bits were reset inside the subtraction;
+            // nesting + adjacency collapse here, on the union).
+            collapse_v4(&mut v4);
             gateway_v4 = Some(derive_gateway_v4(wiring.inet4_address));
 
             // IPv6 side: only when the IPv6 gate let addresses
@@ -129,7 +141,8 @@ impl RoutePlan {
                 for range in &ranges6 {
                     v6.extend(subtract_v6(*range, &excludes6));
                 }
-                canonicalize_v6(&mut v6);
+                // AUD-T1-02: the same normal form on the v6 union.
+                collapse_v6(&mut v6);
                 gateway_v6 = Some(derive_gateway_v6(wiring.inet6_addresses[0]));
             }
         }
@@ -145,19 +158,45 @@ impl RoutePlan {
 
 /// Subtract the exclusion prefixes from one IPv4 range, returning the
 /// canonical cover of the remainder (sorted by address, then prefix
-/// length; duplicates dropped).
+/// length; duplicates dropped). AUD-T1-02: the written range AND every
+/// exclusion ride masked (host bits reset — `10.1.2.3/8` enters as
+/// `10.0.0.0/8`); the fragment split assumes network addresses, so an
+/// unmasked written address would leak host bits into every fragment
+/// handed to Windows.
 pub fn subtract_v4(range: Ipv4Cidr, excludes: &[Ipv4Cidr]) -> Vec<Ipv4Cidr> {
+    let range = Ipv4Cidr {
+        addr: mask_v4(range.addr, range.bits),
+        bits: range.bits,
+    };
+    let excludes: Vec<Ipv4Cidr> = excludes
+        .iter()
+        .map(|exclude| Ipv4Cidr {
+            addr: mask_v4(exclude.addr, exclude.bits),
+            bits: exclude.bits,
+        })
+        .collect();
     let mut out = Vec::new();
-    subtract_v4_into(range, excludes, &mut out);
+    subtract_v4_into(range, &excludes, &mut out);
     canonicalize_v4(&mut out);
     out
 }
 
 /// Subtract the exclusion prefixes from one IPv6 range; see
-/// [`subtract_v4`].
+/// [`subtract_v4`] (the same host-bit reset discipline).
 pub fn subtract_v6(range: Ipv6Cidr, excludes: &[Ipv6Cidr]) -> Vec<Ipv6Cidr> {
+    let range = Ipv6Cidr {
+        addr: mask_v6(range.addr, range.bits),
+        bits: range.bits,
+    };
+    let excludes: Vec<Ipv6Cidr> = excludes
+        .iter()
+        .map(|exclude| Ipv6Cidr {
+            addr: mask_v6(exclude.addr, exclude.bits),
+            bits: exclude.bits,
+        })
+        .collect();
     let mut out = Vec::new();
-    subtract_v6_into(range, excludes, &mut out);
+    subtract_v6_into(range, &excludes, &mut out);
     canonicalize_v6(&mut out);
     out
 }
@@ -355,6 +394,103 @@ fn canonicalize_v4(list: &mut Vec<Ipv4Cidr>) {
 fn canonicalize_v6(list: &mut Vec<Ipv6Cidr>) {
     list.sort_by_key(|p| (p.addr, p.bits));
     list.dedup();
+}
+
+/// Collapse the canonical v4 list into the normal form (AUD-T1-02 —
+/// the reference normal form, `ipaddress.collapse_addresses`
+/// semantics): prefixes contained in a broader kept prefix are
+/// dropped, then adjacent equal-length siblings merge into their
+/// common parent — repeated to a fixed point (a merge can expose a
+/// new sibling pair at the parent length). The audit trace rides
+/// here: `10.1.2.3/8` (masked `10.0.0.0/8`) + `10.1.0.0/16` → the
+/// single `10.0.0.0/8`.
+fn collapse_v4(list: &mut Vec<Ipv4Cidr>) {
+    canonicalize_v4(list);
+    // Containment drop: a prefix covered by a broader kept prefix
+    // vanishes (the broader cover carries the whole network).
+    let mut kept: Vec<Ipv4Cidr> = Vec::with_capacity(list.len());
+    for &prefix in list.iter() {
+        let contained = kept.iter().any(|other| {
+            other.bits < prefix.bits && mask_v4(prefix.addr, other.bits) == other.addr
+        });
+        if !contained {
+            kept.push(prefix);
+        }
+    }
+    // Adjacent merge to a fixed point.
+    loop {
+        kept.sort_by_key(|p| (p.addr, p.bits));
+        let mut merged: Vec<Ipv4Cidr> = Vec::with_capacity(kept.len());
+        let mut index = 0;
+        let mut did_merge = false;
+        while index < kept.len() {
+            let siblings = index + 1 < kept.len()
+                && kept[index].bits == kept[index + 1].bits
+                && kept[index].bits > 0
+                && u32::from(kept[index].addr) + (1u32 << (32 - u32::from(kept[index].bits)))
+                    == u32::from(kept[index + 1].addr);
+            if siblings {
+                merged.push(Ipv4Cidr {
+                    addr: mask_v4(kept[index].addr, kept[index].bits - 1),
+                    bits: kept[index].bits - 1,
+                });
+                index += 2;
+                did_merge = true;
+                continue;
+            }
+            merged.push(kept[index]);
+            index += 1;
+        }
+        kept = merged;
+        if !did_merge {
+            break;
+        }
+    }
+    *list = kept;
+}
+
+/// Collapse the canonical v6 list into the normal form; see
+/// [`collapse_v4`] (the same discipline in the v6 space).
+fn collapse_v6(list: &mut Vec<Ipv6Cidr>) {
+    canonicalize_v6(list);
+    let mut kept: Vec<Ipv6Cidr> = Vec::with_capacity(list.len());
+    for &prefix in list.iter() {
+        let contained = kept.iter().any(|other| {
+            other.bits < prefix.bits && mask_v6(prefix.addr, other.bits) == other.addr
+        });
+        if !contained {
+            kept.push(prefix);
+        }
+    }
+    loop {
+        kept.sort_by_key(|p| (p.addr, p.bits));
+        let mut merged: Vec<Ipv6Cidr> = Vec::with_capacity(kept.len());
+        let mut index = 0;
+        let mut did_merge = false;
+        while index < kept.len() {
+            let siblings = index + 1 < kept.len()
+                && kept[index].bits == kept[index + 1].bits
+                && kept[index].bits > 0
+                && u128::from(kept[index].addr) + (1u128 << (128 - u32::from(kept[index].bits)))
+                    == u128::from(kept[index + 1].addr);
+            if siblings {
+                merged.push(Ipv6Cidr {
+                    addr: mask_v6(kept[index].addr, kept[index].bits - 1),
+                    bits: kept[index].bits - 1,
+                });
+                index += 2;
+                did_merge = true;
+                continue;
+            }
+            merged.push(kept[index]);
+            index += 1;
+        }
+        kept = merged;
+        if !did_merge {
+            break;
+        }
+    }
+    *list = kept;
 }
 
 #[cfg(test)]
@@ -706,9 +842,69 @@ mod tests {
         wiring.route_addresses_v6 = vec![v6("fc00::/7")];
         wiring.inet6_route_addresses = vec![v6("fd00::/8")];
         let plan = RoutePlan::build(&wiring, true, false);
-        // Canonical order: by address.
+        // Canonical order: by address. AUD-T1-02: the v6 side
+        // COLLAPSES — `fd00::/8` lies inside `fc00::/7` (fc00::/7
+        // covers fc00:: through fdff:...), the nested cover drops
+        // and the normal form carries only the broader prefix.
         assert_eq!(plan.v4, vec![v4("10.0.0.0/8"), v4("172.16.0.0/12")]);
-        assert_eq!(plan.v6, vec![v6("fc00::/7"), v6("fd00::/8")]);
+        assert_eq!(plan.v6, vec![v6("fc00::/7")]);
+    }
+
+    // ----- AUD-T1-02: нормализация плана (host bits + схлопывание) -----
+
+    #[test]
+    fn plan_resets_host_bits_and_collapses_the_cover() {
+        // Аудиторская трассировка: `10.1.2.3/8` + `10.1.0.0/16` —
+        // две записи СЫРОГО плана; нормальная форма (маска host bits:
+        // `10.0.0.0/8` ⊃ `10.1.0.0/16` → схлопывание) — одна
+        // `10.0.0.0/8` (эталон: `ipaddress.collapse_addresses`).
+        let mut wiring = base_wiring();
+        wiring.route_addresses_v4 = vec![v4("10.1.2.3/8"), v4("10.1.0.0/16")];
+        let plan = RoutePlan::build(&wiring, true, false);
+        assert_eq!(plan.v4, vec![v4("10.0.0.0/8")]);
+        // Смежные братья сливаются в родителя: два /9 → один /8.
+        let mut wiring = base_wiring();
+        wiring.route_addresses_v4 = vec![v4("10.0.0.0/9"), v4("10.128.0.0/9")];
+        let plan = RoutePlan::build(&wiring, true, false);
+        assert_eq!(plan.v4, vec![v4("10.0.0.0/8")]);
+        // Цепочка слияний до фиксированной точки: четыре брата /9 →
+        // два родителя /8 → один /7 (слияние на уровне родителя
+        // обнаруживается только следующим проходом).
+        let mut wiring = base_wiring();
+        wiring.route_addresses_v4 = vec![
+            v4("10.0.0.0/9"),
+            v4("10.128.0.0/9"),
+            v4("11.0.0.0/9"),
+            v4("11.128.0.0/9"),
+        ];
+        let plan = RoutePlan::build(&wiring, true, false);
+        assert_eq!(plan.v4, vec![v4("10.0.0.0/7")]);
+        // Вложенность + слияние вместе: /16 внутри брата /9 выпал,
+        // два брата /9 слились в /8.
+        let mut wiring = base_wiring();
+        wiring.route_addresses_v4 = vec![v4("10.0.0.0/9"), v4("10.128.0.0/9"), v4("10.1.2.3/16")];
+        let plan = RoutePlan::build(&wiring, true, false);
+        assert_eq!(plan.v4, vec![v4("10.0.0.0/8")]);
+        // v6-сторона: вложенность + host bits.
+        let mut wiring = base_wiring();
+        wiring.route_addresses_v6 = vec![v6("2001:db8::1/32"), v6("2001:db8:1::/48")];
+        let plan = RoutePlan::build(&wiring, true, false);
+        assert_eq!(plan.v6, vec![v6("2001:db8::/32")]);
+    }
+
+    #[test]
+    fn subtraction_treats_host_bit_written_inputs_as_masked() {
+        // AUD-T1-02: исключение с host bits ведёт себя ТОЧНО как
+        // замаскированное (инвариант маскирования на входе).
+        assert_eq!(
+            subtract_v4(v4("10.0.0.0/8"), &[v4("10.1.2.3/16")]),
+            subtract_v4(v4("10.0.0.0/8"), &[v4("10.1.0.0/16")])
+        );
+        // Фрагменты — канонические сети (адрес замаскирован).
+        for fragment in subtract_v4(v4("10.1.2.3/8"), &[]) {
+            assert_eq!(mask_v4(fragment.addr, fragment.bits), fragment.addr);
+        }
+        assert_eq!(subtract_v4(v4("10.1.2.3/8"), &[]), vec![v4("10.0.0.0/8")]);
     }
 
     #[test]
