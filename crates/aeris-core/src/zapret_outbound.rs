@@ -711,13 +711,16 @@ struct CombinedLists {
     ips_exclude: Vec<RegisteredList>,
 }
 
-/// The assembled ZAPRET engine (the 10g-2 bridge product): the D-55
-/// settings + the parsed strategy set + the resolved lists + the Lua
-/// runtime (clocks + sink injected) + the transport handle. The
-/// runtime composition drives [`ZapretEngine::engine_step`] on its
-/// tick grid; the production WinDivert adapter lands in 10g-3.
+/// The assembled ZAPRET engine (the 10g-2 bridge product): the parsed
+/// strategy set + the resolved lists + the Lua runtime (clocks + sink
+/// injected) + the transport handle. The D-55 settings are CONSUMED at
+/// build and NOT retained (AUD-T5-02: the policy axes `mode` /
+/// `strategy-mode` parse at the schema layer but carry NO consumption
+/// mechanism yet — the composition surface stays honest until the
+/// owner decision; the dead `settings()` accessor is removed with the
+/// field). The runtime composition drives [`ZapretEngine::engine_step`]
+/// on its tick grid; the production WinDivert adapter lands in 10g-3.
 pub struct ZapretEngine {
-    settings: ZapretSettings,
     args: EngineArgs,
     profiles: Vec<DesyncProfile>,
     combined: Vec<CombinedLists>,
@@ -995,7 +998,6 @@ impl ZapretEngine {
         let profile_desync_fires = vec![0u64; profiles.len()];
         let profile_desync_drops = vec![0u64; profiles.len()];
         Ok(Self {
-            settings: settings.clone(),
             args,
             profiles,
             combined,
@@ -1019,13 +1021,6 @@ impl ZapretEngine {
             mod_buf: vec![0; MOD_BUF],
             stats: EngineStats::default(),
         })
-    }
-
-    /// The resolved settings (the policy axes — the 10g-3 filter
-    /// construction consumes them).
-    #[must_use]
-    pub fn settings(&self) -> &ZapretSettings {
-        &self.settings
     }
 
     /// The parsed engine args (the schema overrides applied).
