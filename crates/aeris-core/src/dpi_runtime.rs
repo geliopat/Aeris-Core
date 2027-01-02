@@ -86,6 +86,22 @@ use crate::zapret_outbound::{ZapretError, ZapretSettings};
 /// precedent).
 pub type DpiPlaneObserver = Arc<dyn Fn(DpiPlane) + Send + Sync>;
 
+/// AUD-T5-04: аддитивный шов тик-грида — фаза честного статуса
+/// плоскости DPI. Живой луп ([`run`](crate::tun_runtime::run))
+/// вызывает [`on_tick`](DpiTickPhase::on_tick) на каждом тике
+/// (`None` — инертный NO-OP; прецедент аддитивных фаз recovery /
+/// health / consume_runtime_seams: фазы/грид/дисциплина остановки
+/// д4a целы). Потребитель — сессийный наблюдатель
+/// ([`SessionDpiWatchdog`](crate::tun_direction)): спонтанная
+/// смерть цикла движка (bQuit/транспорт) меняет честное состояние
+/// модуля ВНЕ apply-циклов — наблюдатель пингует плоскость и
+/// ячейку сессии, не дожидаясь следующего конфигурационного цикла.
+pub trait DpiTickPhase {
+    /// Один тик наблюдения (дешёвый: чтение состояния + сравнение;
+    /// работа — только при ИЗМЕНЕНИИ).
+    fn on_tick(&mut self);
+}
+
 // ---------------------------------------------------------------------------
 // the error surface
 // ---------------------------------------------------------------------------
@@ -222,9 +238,24 @@ impl DpiOwner {
 
     /// The engine's current lifecycle state (the seam state — the
     /// driver reads it for its own diagnostics).
+    ///
+    /// AUD-T5-04: состояние ЧЕСТНОЕ — прод-модуль
+    /// ([`WindowsDpiModule`](crate::core_root::WindowsDpiModule))
+    /// проверяет класс жизни трека цикла: спонтанная смерть движка
+    /// читается как `Failed`, а не `Running`.
     #[must_use]
     pub fn state(&self) -> ModuleState {
         self.module.state()
+    }
+
+    /// AUD-T5-04: тик-грид-наблюдатель сессии пингует наблюдателя
+    /// при ИЗМЕНЕНИИ плоскости вне apply-циклов: спонтанная смерть
+    /// цикла движка (bQuit/транспорт) меняет честное состояние
+    /// модуля → плоскость → наблюдатель (ячейка сессии). Повтор без
+    /// изменения — NO-OP (коалесинг внутри
+    /// [`notify_plane_change`](Self::notify_plane_change)).
+    pub fn refresh(&mut self) {
+        self.notify_plane_change();
     }
 
     /// The ReCreate document cycle: bind → сравнение поколения →
@@ -243,7 +274,10 @@ impl DpiOwner {
             None => self.stow()?,
             Some(inputs) => match &self.applied {
                 // The equal generation over a running engine — NO-OP
-                // (the 12-9b hash-equal precedent).
+                // (the 12-9b hash-equal precedent). AUD-T5-04:
+                // `state()` ЧЕСТНЫЙ — спонтанно мёртвый движок
+                // читается `Failed`, и равная конфигурация уходит
+                // в ветку рестарта (не NO-OP).
                 Some(generation)
                     if *generation == inputs.settings
                         && self.module.state() == ModuleState::Running =>
@@ -339,24 +373,30 @@ mod tests {
     /// SHARED log (дисциплина порядка start/stop/join — ассерты
     /// читают журнал после того, как машина отпустила модуль);
     /// синтетический отказ старта — управляемый снаружи
-    /// (`Arc<AtomicBool>`: фейк живёт внутри машины).
+    /// (`Arc<AtomicBool>`: фейк живёт внутри машины); AUD-T5-04 —
+    /// рычаг «спонтанной смерти» (`state()` честно читает
+    /// `Failed` ВНЕ apply-циклов — семантика прод-модуля).
     #[derive(Clone)]
     struct FakeDpi {
         state: ModuleState,
         log: Arc<Mutex<Vec<String>>>,
         fail_start: Arc<AtomicBool>,
+        die: Arc<AtomicBool>,
     }
 
     impl FakeDpi {
-        fn new(log: Arc<Mutex<Vec<String>>>) -> (Self, Arc<AtomicBool>) {
+        fn new(log: Arc<Mutex<Vec<String>>>) -> (Self, Arc<AtomicBool>, Arc<AtomicBool>) {
             let fail_start = Arc::new(AtomicBool::new(false));
+            let die = Arc::new(AtomicBool::new(false));
             (
                 Self {
                     state: ModuleState::default(),
                     log,
                     fail_start: Arc::clone(&fail_start),
+                    die: Arc::clone(&die),
                 },
                 fail_start,
+                die,
             )
         }
     }
@@ -388,6 +428,12 @@ mod tests {
         }
 
         fn state(&self) -> ModuleState {
+            // AUD-T5-04: рычаг «спонтанной смерти» — честное
+            // `Failed` поверх записанного состояния (прод-модуль
+            // читает класс жизни трека цикла).
+            if self.die.load(Ordering::SeqCst) {
+                return ModuleState::Failed;
+            }
             self.state
         }
     }
@@ -450,7 +496,7 @@ mod tests {
         // (наблюдатель-шов); applied-поколение записано.
         let ops_log = op_log();
         let (planes, sink) = plane_log();
-        let (fake, _fail_start) = FakeDpi::new(Arc::clone(&ops_log));
+        let (fake, _fail_start, _die) = FakeDpi::new(Arc::clone(&ops_log));
         let mut machine = DpiOwner::new(Box::new(fake));
         machine.set_observer(Some(sink));
 
@@ -474,7 +520,7 @@ mod tests {
         // 12-10-i: равные настройки над работающим движком → NO-OP
         // (прецедент 12-9b hash-equal); операций НЕТ.
         let ops_log = op_log();
-        let (fake, _fail_start) = FakeDpi::new(Arc::clone(&ops_log));
+        let (fake, _fail_start, _die) = FakeDpi::new(Arc::clone(&ops_log));
         let mut machine = DpiOwner::new(Box::new(fake));
 
         machine
@@ -493,7 +539,7 @@ mod tests {
         // stop→join→start); эхо НОВОГО поколения.
         let ops_log = op_log();
         let (planes, sink) = plane_log();
-        let (fake, _fail_start) = FakeDpi::new(Arc::clone(&ops_log));
+        let (fake, _fail_start, _die) = FakeDpi::new(Arc::clone(&ops_log));
         let mut machine = DpiOwner::new(Box::new(fake));
         machine.set_observer(Some(sink));
 
@@ -527,7 +573,7 @@ mod tests {
         // Inactive; applied-поколение очищено.
         let ops_log = op_log();
         let (planes, sink) = plane_log();
-        let (fake, _fail_start) = FakeDpi::new(Arc::clone(&ops_log));
+        let (fake, _fail_start, _die) = FakeDpi::new(Arc::clone(&ops_log));
         let mut machine = DpiOwner::new(Box::new(fake));
         machine.set_observer(Some(sink));
 
@@ -546,7 +592,7 @@ mod tests {
         // 12-10-i: секция отсутствует (kill-switch прецедент) →
         // модуль НЕ трогается; NO-OP.
         let ops_log = op_log();
-        let (fake, _fail_start) = FakeDpi::new(Arc::clone(&ops_log));
+        let (fake, _fail_start, _die) = FakeDpi::new(Arc::clone(&ops_log));
         let mut machine = DpiOwner::new(Box::new(fake));
 
         let outcome = machine.apply_document(&document(None)).expect("noop");
@@ -561,7 +607,7 @@ mod tests {
         // входных значений; повторный старт разрешён (SPEC §4:43 —
         // рестарт из `Failed`).
         let ops_log = op_log();
-        let (fake, fail_start) = FakeDpi::new(Arc::clone(&ops_log));
+        let (fake, fail_start, _die) = FakeDpi::new(Arc::clone(&ops_log));
         let mut machine = DpiOwner::new(Box::new(fake));
 
         fail_start.store(true, Ordering::SeqCst);
@@ -600,7 +646,7 @@ mod tests {
         // рестарт — поколения нет).
         let ops_log = op_log();
         let (planes, sink) = plane_log();
-        let (fake, fail_start) = FakeDpi::new(Arc::clone(&ops_log));
+        let (fake, fail_start, _die) = FakeDpi::new(Arc::clone(&ops_log));
         let mut machine = DpiOwner::new(Box::new(fake));
         machine.set_observer(Some(sink));
 
@@ -647,7 +693,7 @@ mod tests {
         // стоу → Inactive; повторный стоу — БЕЗ пинга.
         let ops_log = op_log();
         let (planes, sink) = plane_log();
-        let (fake, _fail_start) = FakeDpi::new(Arc::clone(&ops_log));
+        let (fake, _fail_start, _die) = FakeDpi::new(Arc::clone(&ops_log));
         let mut machine = DpiOwner::new(Box::new(fake));
         machine.set_observer(Some(sink));
 
@@ -667,7 +713,7 @@ mod tests {
         // 12-10-i: закрытие-дисциплина — стоу работающего движка;
         // повторное закрытие над пустой машиной — NO-OP.
         let ops_log = op_log();
-        let (fake, _fail_start) = FakeDpi::new(Arc::clone(&ops_log));
+        let (fake, _fail_start, _die) = FakeDpi::new(Arc::clone(&ops_log));
         let mut machine = DpiOwner::new(Box::new(fake));
 
         machine
@@ -685,7 +731,7 @@ mod tests {
         // 12-10-i: привязка fail-closed (D-55) — битая секция
         // отказывает с путём поля, БЕЗ значения; машина не тронута.
         let ops_log = op_log();
-        let (fake, _fail_start) = FakeDpi::new(Arc::clone(&ops_log));
+        let (fake, _fail_start, _die) = FakeDpi::new(Arc::clone(&ops_log));
         let mut machine = DpiOwner::new(Box::new(fake));
 
         let bad =
@@ -695,5 +741,68 @@ mod tests {
         assert!(rendered.contains("zapret.mode"), "{rendered}");
         assert!(!rendered.contains("42"), "the value never renders");
         assert!(ops(&ops_log).is_empty());
+    }
+
+    // ===== AUD-T5-04: честный статус спонтанной смерти цикла =====
+
+    #[test]
+    fn refresh_pings_the_observer_on_spontaneous_death() {
+        // Спонтанная смерть ВНЕ apply-циклов: `refresh` (тик-наблюдатель
+        // сессии) читает честное состояние и пингует плоскость.
+        let ops_log = op_log();
+        let (planes, sink) = plane_log();
+        let (fake, _fail_start, die) = FakeDpi::new(Arc::clone(&ops_log));
+        let mut machine = DpiOwner::new(Box::new(fake));
+        machine.set_observer(Some(sink));
+
+        machine
+            .apply_document(&document(Some(ONE_STRATEGY)))
+            .expect("start");
+        assert_eq!(observed(&planes), vec![DpiPlane::Active]);
+
+        // Движок умер (класс жизни трека — `Died`): состояние
+        // честно `Failed` → плоскость `Inactive`.
+        die.store(true, Ordering::SeqCst);
+        assert_eq!(machine.state(), ModuleState::Failed);
+        machine.refresh();
+        assert_eq!(
+            observed(&planes),
+            vec![DpiPlane::Active, DpiPlane::Inactive]
+        );
+
+        // Повтор без изменения — NO-OP (коалесинг пинга).
+        machine.refresh();
+        assert_eq!(observed(&planes).len(), 2);
+    }
+
+    #[test]
+    fn equal_generation_over_a_dead_engine_restarts_not_noop() {
+        // AUD-T5-04: повтор равной конфигурации над СПОНТАННО МЁРТвым
+        // движком — НЕ `NoOp` (мёртвый движок не «живой»): стог +
+        // рестарт (честный `Failed` в NO-OP-гейте).
+        let ops_log = op_log();
+        let (fake, _fail_start, die) = FakeDpi::new(Arc::clone(&ops_log));
+        let mut machine = DpiOwner::new(Box::new(fake));
+
+        machine
+            .apply_document(&document(Some(ONE_STRATEGY)))
+            .expect("start");
+        die.store(true, Ordering::SeqCst);
+
+        let outcome = machine
+            .apply_document(&document(Some(ONE_STRATEGY)))
+            .expect("restart over the dead engine");
+        assert!(
+            matches!(outcome, DpiApplyOutcome::Restarted { .. }),
+            "equal settings over a DEAD engine must restart, got {outcome:?}"
+        );
+        assert_eq!(ops(&ops_log), ["start", "stop", "join", "start"]);
+
+        // Движок жив снова — равная конфигурация уже NO-OP.
+        die.store(false, Ordering::SeqCst);
+        let outcome = machine
+            .apply_document(&document(Some(ONE_STRATEGY)))
+            .expect("noop over the live engine");
+        assert_eq!(outcome, DpiApplyOutcome::NoOp);
     }
 }

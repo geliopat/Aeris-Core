@@ -38,6 +38,7 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -171,6 +172,57 @@ enum ZapretStartup {
 }
 
 // ---------------------------------------------------------------------------
+// the liveness surface (AUD-T5-04)
+// ---------------------------------------------------------------------------
+
+/// The honest liveness class of the runtime thread (AUD-T5-04):
+/// после выхода цикла движка классификация PUBLIC — «покоился по
+/// запросу» ([`RuntimeLiveness::Stopped`]) vs «умер спонтанно»
+/// ([`RuntimeLiveness::Died`]: bQuit-щит движка / закрытие
+/// транспорта — `step_loop` вышел БЕЗ флага стопа). Потребитель
+/// честного статуса ([`WindowsDpiModule`](crate::core_root::
+/// WindowsDpiModule)) читает класс вместо доверия записанному
+/// `ModuleState`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimeLiveness {
+    /// The thread drives the loop (или ещё не стартовала — до
+    /// первого цикла).
+    Running,
+    /// The loop exited on the stop request (graceful).
+    Stopped,
+    /// The loop exited WITHOUT the stop request (спонтанный выход:
+    /// движок запросил quit / транспорт закрылся) — или тред-паник,
+    /// зафиксированный [`ZapretRuntime::join`].
+    Died,
+}
+
+impl RuntimeLiveness {
+    const RUNNING_U8: u8 = 0;
+    const STOPPED_U8: u8 = 1;
+    const DIED_U8: u8 = 2;
+
+    fn as_u8(self) -> u8 {
+        match self {
+            Self::Running => Self::RUNNING_U8,
+            Self::Stopped => Self::STOPPED_U8,
+            Self::Died => Self::DIED_U8,
+        }
+    }
+
+    /// Чтение класса из ячейки. Коды пишутся ТОЛЬКО этим модулем
+    /// (инициализация — `Running`); неизвестный код недостижим —
+    /// дефолт консервативен (`Died`: статус «жив» без доказательств
+    /// был бы ровно той нечестностью, что чинит AUD-T5-04).
+    fn from_u8(code: u8) -> Self {
+        match code {
+            Self::STOPPED_U8 => Self::Stopped,
+            Self::RUNNING_U8 => Self::Running,
+            _ => Self::Died,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // the diagnostics snapshot
 // ---------------------------------------------------------------------------
 
@@ -230,6 +282,9 @@ pub struct ZapretRuntime {
     stop: StopHandle,
     handle: Option<JoinHandle<()>>,
     stats: Arc<Mutex<RuntimeStats>>,
+    /// AUD-T5-04: честный класс жизни трека цикла (пишет тред
+    /// после `step_loop`; паник-класс — [`ZapretRuntime::join`]).
+    liveness: Arc<AtomicU8>,
 }
 
 impl ZapretRuntime {
@@ -255,14 +310,28 @@ impl ZapretRuntime {
     ) -> Result<ZapretStart, ZapretRuntimeError> {
         let stop = StopHandle::new();
         let stats = Arc::new(Mutex::new(RuntimeStats::default()));
+        // AUD-T5-04: ячейка класса жизни — тред пишет класс после
+        // цикла, рантайм/потребитель читают.
+        let liveness = Arc::new(AtomicU8::new(RuntimeLiveness::RUNNING_U8));
         let (tx, rx) = channel();
         // The thread owns its clones (StopHandle / the Arc snapshot);
         // the runtime keeps its own handles (stop / stats readers).
         let stop_thread = stop.clone();
         let stats_thread = Arc::clone(&stats);
+        let liveness_thread = Arc::clone(&liveness);
         let handle = std::thread::Builder::new()
             .name("aeris-dpi".to_owned())
-            .spawn(move || composition(library, settings, dlog, stop_thread, stats_thread, tx))
+            .spawn(move || {
+                composition(
+                    library,
+                    settings,
+                    dlog,
+                    stop_thread,
+                    stats_thread,
+                    tx,
+                    liveness_thread,
+                )
+            })
             .map_err(ZapretRuntimeError::Thread)?;
         // The startup phase reports synchronously (build/save/guard/
         // open failures surface here; the thread keeps the loop after
@@ -286,6 +355,7 @@ impl ZapretRuntime {
             stop,
             handle: Some(handle),
             stats,
+            liveness,
         }))
     }
 
@@ -296,12 +366,27 @@ impl ZapretRuntime {
         self.stop.stop();
     }
 
+    /// AUD-T5-04: честный класс жизни трека цикла — потребитель
+    /// статуса читает его, чтобы НЕ доверять записанному `Running`
+    /// после спонтанного выхода цикла (bQuit/транспорт).
+    #[must_use]
+    pub fn liveness(&self) -> RuntimeLiveness {
+        RuntimeLiveness::from_u8(self.liveness.load(Ordering::Acquire))
+    }
+
     /// Wait for the loop thread (the graceful teardown: the thread
     /// closes the capture on its OWN thread after the loop — RAII,
     /// D-g21). Consumes the runtime (the join is the terminal act).
+    ///
+    /// AUD-T5-04: паник-класс трека фиксируется в ячейке жизни как
+    /// [`RuntimeLiveness::Died`] — спонтанная смерть по панике не
+    /// может остаться незамеченной для честного статуса.
     pub fn join(mut self) {
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+        if let Some(handle) = self.handle.take()
+            && handle.join().is_err()
+        {
+            self.liveness
+                .store(RuntimeLiveness::DIED_U8, Ordering::Release);
         }
     }
 
@@ -339,6 +424,10 @@ fn composition(
     stop: StopHandle,
     stats: Arc<Mutex<RuntimeStats>>,
     report: Sender<Result<ZapretStartup, ZapretRuntimeError>>,
+    // AUD-T5-04: ячейка класса жизни — класс ЗАПИСЫВАЕТСЯ здесь
+    // после цикла (покой по стопу vs спонтанный выход/паник-класс —
+    // паник пишет join).
+    liveness: Arc<AtomicU8>,
 ) {
     // The teardown diagnostics need the sink after the build moves
     // it (AGENTS §2 — the teardown failures stay honest).
@@ -466,6 +555,10 @@ fn composition(
     // 5. the step loop + the owning-thread teardown (RAII — the
     // handle closes HERE, no cross-thread handle, D-g21).
     step_loop(&mut engine, &adapter, &stop, &stats);
+    // AUD-T5-04: класс жизни цикла — ПОСЛЕ цикла, ДО teardown:
+    // флаг стопа не поднят → спонтанный выход (bQuit-щит движка /
+    // закрытие транспорта) — честный `Died` для потребителя статуса.
+    liveness.store(exit_class(&stop).as_u8(), Ordering::Release);
     let mut guard = adapter.borrow_mut();
     if let Err(err) = guard.shutdown_recv() {
         teardown_dlog.log(
@@ -480,6 +573,17 @@ fn composition(
             false,
             &format!("zapret runtime teardown: close failed: {err}\n"),
         );
+    }
+}
+
+/// AUD-T5-04: классификация выхода цикла — флаг стопа НЕ поднят
+/// означает спонтанный выход (bQuit-щит движка / закрытие
+/// транспорта); поднят — покой по запросу.
+fn exit_class(stop: &StopHandle) -> RuntimeLiveness {
+    if stop.is_stopped() {
+        RuntimeLiveness::Stopped
+    } else {
+        RuntimeLiveness::Died
     }
 }
 
@@ -689,6 +793,9 @@ mod tests {
         assert_eq!(snapshot.engine.packets_received, 1);
         assert_eq!(snapshot.engine.packets_passed, 1);
         assert_eq!(log.borrow().sends.len(), 1, "the PASS re-injection");
+        // AUD-T5-04: выход на кваесценции БЕЗ флага стопа —
+        // спонтанная смерть класса `Died` (честный статус).
+        assert_eq!(exit_class(&stop), RuntimeLiveness::Died);
     }
 
     #[test]
@@ -708,6 +815,26 @@ mod tests {
         // The snapshot published (the idle steps — zero packets).
         let snapshot = read(&stats);
         assert_eq!(snapshot.engine.packets_received, 0);
+        // AUD-T5-04: выход по флагу стопа — класс покоя `Stopped`.
+        assert_eq!(exit_class(&stop), RuntimeLiveness::Stopped);
+    }
+
+    // ===== AUD-T5-04: коды класса жизни =====
+
+    #[test]
+    fn liveness_codes_round_trip_and_unknown_is_conservative() {
+        // Round-trip всех классов (ячейка — единственный писатель).
+        for class in [
+            RuntimeLiveness::Running,
+            RuntimeLiveness::Stopped,
+            RuntimeLiveness::Died,
+        ] {
+            assert_eq!(RuntimeLiveness::from_u8(class.as_u8()), class);
+        }
+        // Неизвестный код недостижим (писатель — только модуль), но
+        // дефолт консервативен: «жив» без доказательств был бы той
+        // самой нечестностью, что чинит AUD-T5-04.
+        assert_eq!(RuntimeLiveness::from_u8(7), RuntimeLiveness::Died);
     }
 
     #[test]

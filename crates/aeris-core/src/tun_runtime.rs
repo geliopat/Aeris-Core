@@ -407,6 +407,11 @@ impl<P: FrameDispatch> FrameDispatch for LoopDispatch<'_, P> {
 /// 12-15: аддитивный `recovery`-шов — фаза тик-грида восстановления
 /// (`None` — инертный NO-OP; прецедент аддитивных фаз health/
 /// consume_runtime_seams: фазы/грид/дисциплина остановки д4a целы).
+///
+/// AUD-T5-04: аддитивный `dpi_watchdog`-шов — фаза тик-грида
+/// честного статуса DPI (`None` — инертный NO-OP; тот же прецедент
+/// аддитивных фаз): наблюдатель пингует наблюдателя плоскости при
+/// спонтанной смерти цикла движка ВНЕ apply-циклов.
 // 8 аргументов: аддитивный `udp`-шов D-71 срез 2 (единый путь —
 // UDP-сторона отдельным параметром лупа); прецедент точечных
 // allow-обоснований в кодовой базе (tcp_session/dnssec и др.).
@@ -420,6 +425,7 @@ pub fn run<D, X, H, DEV, PAUSE, P>(
     config: &RuntimeConfig,
     stop: &StopHandle,
     mut recovery: Option<&mut crate::recovery_runtime::RecoveryRuntime<'_>>,
+    mut dpi_watchdog: Option<&mut dyn crate::dpi_runtime::DpiTickPhase>,
 ) -> RuntimeStats
 where
     D: ProxyDialer,
@@ -489,6 +495,14 @@ where
             FrameDispatch::drain_replies(plane, &mut replies);
             FrameDispatch::drain_replies(udp, &mut replies);
             forwarder.write_back_replies(&mut replies);
+            // The DPI watchdog phase (AUD-T5-04 — аддитивный шов,
+            // `None` — инертный NO-OP): честный статус цикла
+            // движка — пинг наблюдателя плоскости при спонтанной
+            // смерти ВНЕ apply-циклов. ДО consume_runtime_seams:
+            // пинг тика потребляется ТЕМ ЖЕ тиком.
+            if let Some(watchdog) = &mut dpi_watchdog {
+                watchdog.on_tick();
+            }
             // The live seams consumption (12-12-i — аддитивный вызов,
             // d4a-контракт цел): коалесцирующий drain снимков
             // провайдера + DpiPlane-ресинк (швы 12-9a/12-10-i). Без
@@ -631,6 +645,10 @@ where
                 // границу потока (раннер borrows-форма сессии);
                 // ЖИВОЙ TUN-направление-путь носит фазу через
                 // `drive_live_session` — здесь инертный `None`.
+                None,
+                // AUD-T5-04: тик-наблюдатель DPI — тот же класс
+                // (живой путь носит фазу через `drive_live_session`;
+                // здесь инертный `None`).
                 None,
             )
         })
@@ -1174,6 +1192,7 @@ mod tests {
             &config,
             &stop,
             None,
+            None,
         );
         // Iteration 1 pumps the SYN; iterations 2-4 find the ring
         // empty (the third pause arms the stop; the top check exits).
@@ -1218,6 +1237,7 @@ mod tests {
             &mut pause,
             &RuntimeConfig::default(),
             &stop,
+            None,
             None,
         );
         // Three frames rode (SYN, final ACK, data); the empty-ring
@@ -1264,6 +1284,7 @@ mod tests {
             &mut pause,
             &RuntimeConfig::default(),
             &stop,
+            None,
             None,
         );
         // The stop fired before any iteration: the frame never rode.
@@ -1315,6 +1336,7 @@ mod tests {
             &RuntimeConfig::default(),
             &stop,
             None,
+            None,
         );
         assert_eq!(stats.iterations, 1);
         assert!(!stats.graceful, "the error-driven exit");
@@ -1356,6 +1378,7 @@ mod tests {
             &mut pause,
             &RuntimeConfig::default(),
             &stop,
+            None,
             None,
         );
         // The shutdown drain routed the datagram and wrote the reply.
@@ -1406,6 +1429,7 @@ mod tests {
             &config,
             &stop,
             None,
+            None,
         );
         // The tick fired (the clock steps 1ms per call; the interval
         // is 1ms): the idle sweep reclaimed the session ONCE (the
@@ -1445,6 +1469,7 @@ mod tests {
             &config,
             &stop,
             None,
+            None,
         );
         assert_eq!(stats.udp_datagrams_routed, 1);
         assert_eq!(stats.idle_closed_udp, 1);
@@ -1473,6 +1498,7 @@ mod tests {
             &mut pause,
             &RuntimeConfig::default(),
             &stop,
+            None,
             None,
         );
         // Iterations 1-2 find the ring empty (pauses 1-2; the second
@@ -1527,6 +1553,7 @@ mod tests {
             &config,
             &stop,
             None,
+            None,
         );
         // The handshake frames ride first, then the data frames dial
         // (every dial fails — the cache never fills). The second dial
@@ -1580,6 +1607,7 @@ mod tests {
             &mut pause,
             &RuntimeConfig::default(),
             &stop,
+            None,
             None,
         );
         // The errors accumulated (three data frames, three dial
@@ -1653,6 +1681,7 @@ mod tests {
             &config,
             &stop,
             None,
+            None,
         );
         assert!(stats.graceful);
         // Снимок применён (накопитель 12-12-i) — маршрутизация
@@ -1705,10 +1734,61 @@ mod tests {
             &config,
             &stop,
             None,
+            None,
         );
         assert!(stats.graceful);
         assert_eq!(pipeline.stats().seam_swaps, 0);
         assert_eq!(pipeline.stats().seam_plane_swaps, 0);
+    }
+
+    // ===== AUD-T5-04: the DPI watchdog phase on the tick grid =====
+
+    /// AUD-T5-04: тик-наблюдатель честного статуса DPI — `run`
+    /// вызывает фазу на КАЖДОМ тике грида (аддитивный шов — тот же
+    /// прецедент recovery/health: фазы/грид/дисциплина остановки
+    /// д4a целы); `None` — инертный NO-OP (существующие вызовы не
+    /// изменились — фикстуры выше с парой `None`).
+    #[test]
+    fn run_tick_grid_drives_the_dpi_watchdog() {
+        /// Фаза-счётчик наблюдения.
+        struct CountingPhase(u32);
+
+        impl crate::dpi_runtime::DpiTickPhase for CountingPhase {
+            fn on_tick(&mut self) {
+                self.0 += 1;
+            }
+        }
+
+        let mut fixture = RtFixture::new(1_000_000, false);
+        let mut pipeline = pipeline_with(empty_chain(), ScriptDialer::default());
+        // Тик-период 0 — тик каждого прохода детерминирован
+        // (прецедент 12-12-i фикстур).
+        let config = RuntimeConfig {
+            tick_interval_ms: 0,
+            ..RuntimeConfig::default()
+        };
+        let stop = StopHandle::new();
+        let mut pause = PauseGate {
+            limit: 1,
+            pauses: 0,
+            stop: stop.clone(),
+        };
+        let mut phase = CountingPhase(0);
+        let stats = run(
+            &mut fixture.forwarder,
+            &mut fixture.terminator,
+            &mut fixture.udp,
+            &mut pipeline,
+            &mut pause,
+            &config,
+            &stop,
+            None,
+            Some(&mut phase),
+        );
+        assert!(stats.graceful);
+        // Фаза вызвана (тик грида дошёл до фазы; pause-gate
+        // остановил луп — вызов ровно на тиках проходов).
+        assert!(phase.0 > 0, "the watchdog phase ran");
     }
 
     // ===== 12-15: the recovery phase on the tick grid =====
@@ -1782,6 +1862,7 @@ mod tests {
             &config,
             &stop,
             Some(&mut recovery),
+            None,
         );
         assert!(stats.graceful);
         // План исполнен на гриде (Off-форма — три шага, без KS-фазы).
@@ -1826,6 +1907,7 @@ mod tests {
             &config,
             &stop,
             Some(&mut recovery),
+            None,
         );
         assert!(stats.graceful);
         assert!(log.borrow().is_empty());

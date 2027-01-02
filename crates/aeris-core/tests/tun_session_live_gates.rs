@@ -354,6 +354,7 @@ fn full_composition_on_real_host() {
                 &config,
                 &stop,
                 None,
+                None,
             );
             // The honest traffic record (D-36): the iteration count
             // and the frames read are environment-dependent (the NDP

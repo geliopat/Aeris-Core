@@ -90,7 +90,7 @@ use crate::core_root::{ModuleState, WindowsDpiModule, resolve_windivert_library}
 use crate::dns_bundle::compose_resolver_injections;
 use crate::dns_config::map_from_document;
 use crate::dns_pipeline::assemble_dns;
-use crate::dpi_runtime::DpiOwner;
+use crate::dpi_runtime::{DpiOwner, DpiTickPhase};
 use crate::node_composition::compose_nodes;
 use crate::node_pools::{AppliedSnapshot, NodePoolRegistry};
 use crate::provider_runtime::BoundRouting;
@@ -121,6 +121,52 @@ const STATE_RUNNING: u8 = 1;
 const DPI_STATE_ABSENT: u8 = 0;
 const DPI_STATE_RUNNING: u8 = 1;
 const DPI_STATE_FAILED: u8 = 2;
+
+/// AUD-T5-04: фаза тик-грида честного статуса плоскости DPI —
+/// наблюдатель ЖИВОЙ сессии. Спонтанная смерть цикла движка
+/// (bQuit-щит / закрытие транспорта) меняет честное состояние
+/// модуля ВНЕ apply-циклов:`tick`-фаза лупа ([`run`](crate::
+/// tun_runtime::run)) пингует (1) наблюдатель плоскости — ячейка
+/// пайплайна (атрибуция ZAPRET→DIRECT, CONFIGURATION:81) и (2)
+/// сессионную ячейку `dpi_state` (признак `TunDirectionHandle` —
+/// сервисный статус `worker_status`). NO-OP без изменения —
+/// сравнение состояний дешёвое, работа только на переходе.
+struct SessionDpiWatchdog<'a> {
+    owner: &'a mut DpiOwner,
+    /// Последнее НАБЛЮДЕННОЕ состояние (переход-детектор).
+    last: ModuleState,
+    /// Сессионная ячейка плоскости (общая с хэндлом направления).
+    dpi_state: &'a AtomicU8,
+}
+
+impl DpiTickPhase for SessionDpiWatchdog<'_> {
+    fn on_tick(&mut self) {
+        let now = self.owner.state();
+        if now == self.last {
+            return;
+        }
+        self.last = now;
+        // (1) наблюдатель плоскости — пингует ТОЛЬКО при изменении
+        // плоскости (коалесинг внутри `DpiOwner::refresh`).
+        self.owner.refresh();
+        // (2) сессионная ячейка — честный признак для сервиса.
+        match now {
+            ModuleState::Running => {
+                self.dpi_state.store(DPI_STATE_RUNNING, Ordering::Release);
+                eprintln!("aeris-core: the DPI plane is up (watchdog resync)");
+            }
+            ModuleState::Failed => {
+                self.dpi_state.store(DPI_STATE_FAILED, Ordering::Release);
+                eprintln!(
+                    "aeris-core: the DPI plane died on its own (watchdog): the session continues without the DPI plane"
+                );
+            }
+            ModuleState::Stopped | ModuleState::Starting | ModuleState::Stopping => {
+                self.dpi_state.store(DPI_STATE_ABSENT, Ordering::Release);
+            }
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // the direction handle
@@ -1291,7 +1337,7 @@ fn run_session(
     // отказ доставки/движка — DPI `failed`, сессия продолжается;
     // невалидная форма — честный отказ сессии (конфиг-ошибка
     // видима, fail-closed).
-    let dpi_owner = match ZapretSettings::from_document(document) {
+    let mut dpi_owner = match ZapretSettings::from_document(document) {
         Err(error) => return Err(format!("the zapret section: {error}")),
         Ok(None) => None,
         Ok(Some(_)) => {
@@ -1449,6 +1495,20 @@ fn run_session(
     };
     // The coarse honest state: RUNNING rides the loop start.
     state.store(STATE_RUNNING, Ordering::Release);
+    // AUD-T5-04: фаза тик-грида честного статуса DPI (аддитивный
+    // шов — делегат `drive_live_session` → `run`; `None` при
+    // отсутствии секции — инертная фаза).
+    let mut dpi_watchdog = match dpi_owner.as_mut() {
+        Some(owner) => {
+            let last = owner.state();
+            Some(SessionDpiWatchdog {
+                owner,
+                last,
+                dpi_state,
+            })
+        }
+        None => None,
+    };
     let outcome = drive_live_session(
         device,
         wiring,
@@ -1463,7 +1523,13 @@ fn run_session(
         &config,
         stop,
         recovery.as_mut(),
+        dpi_watchdog
+            .as_mut()
+            .map(|w| w as &mut dyn crate::dpi_runtime::DpiTickPhase),
     );
+    // AUD-T5-04: наблюдение завершено — заимствование владельца
+    // гаснет по NLL после последнего использования
+    // (`drive_live_session`); стог ниже читает `dpi_owner` легально.
     // 12-48C (V6): снимок системной статистики плоскости ПОСЛЕ лупа
     // (AGENTS §2 — счётчики дропов/закрытий видимы; RIPS-путь
     // системной плоскости не имеет).
@@ -1882,6 +1948,113 @@ mod tests {
             dpi_state.load(Ordering::Acquire),
             DPI_STATE_ABSENT,
             "вне сессии DPI-планирования нет (даже с zapret-секцией)"
+        );
+    }
+
+    // ===== AUD-T5-04: тик-наблюдатель честного статуса DPI =====
+
+    /// Рычаг состояния (внешняя переключалка честного состояния —
+    /// семантика прод-модуля [`WindowsDpiModule::state`]: спонтанная
+    /// смерть цикла движка читается ВНЕ apply-циклов).
+    #[derive(Clone)]
+    struct StateKnob(Arc<Mutex<ModuleState>>);
+
+    /// Фейк-модуль наблюдателя: жизненные методы пишут рычаг,
+    /// `state()` читает его (внешняя переключалка эмулирует
+    /// спонтанную смерть цикла — класс жизни прод-модуля).
+    struct FakeStateModule(StateKnob);
+
+    impl crate::core_root::DpiModule for FakeStateModule {
+        fn start(
+            &mut self,
+            inputs: crate::core_root::DpiStartInputs,
+        ) -> Result<crate::core_root::DpiStartReport, String> {
+            *self.0.0.lock().expect("the knob lock") = ModuleState::Running;
+            Ok(crate::core_root::DpiStartReport {
+                strategies_declared: inputs.settings.strategies.len(),
+            })
+        }
+
+        fn stop(&mut self) -> Result<(), String> {
+            *self.0.0.lock().expect("the knob lock") = ModuleState::Stopping;
+            Ok(())
+        }
+
+        fn join(&mut self) -> Result<(), String> {
+            *self.0.0.lock().expect("the knob lock") = ModuleState::Stopped;
+            Ok(())
+        }
+
+        fn state(&self) -> ModuleState {
+            *self.0.0.lock().expect("the knob lock")
+        }
+    }
+
+    #[test]
+    fn session_watchdog_pings_the_planes_on_spontaneous_death() {
+        let knob = StateKnob(Arc::new(Mutex::new(ModuleState::Stopped)));
+        let mut owner = DpiOwner::new(Box::new(FakeStateModule(knob.clone())));
+        // Журнал наблюдателя (семантика plane_cell — коалесинг
+        // «последнее значение» живёт в ячейке пайплайна; журнал
+        // фиксирует КАЖДЫЙ пинг).
+        let planes = Arc::new(Mutex::new(Vec::<crate::tun_pipeline::DpiPlane>::new()));
+        let sink = {
+            let planes = Arc::clone(&planes);
+            Arc::new(move |plane: crate::tun_pipeline::DpiPlane| {
+                planes.lock().expect("the planes lock").push(plane);
+            }) as crate::dpi_runtime::DpiPlaneObserver
+        };
+        owner.set_observer(Some(sink));
+        // Реальный поток старта: apply → start → пинг Active.
+        let doc = document(
+            "mode: rule\n\nzapret:\n  mode: list-based\n  strategies:\n    - id: youtube\n      args: [\"--filter-tcp=443\"]\n",
+        );
+        owner.apply_document(&doc).expect("the engine starts");
+        let cell = Arc::new(AtomicU8::new(DPI_STATE_RUNNING));
+        let last_state = owner.state();
+        let mut watchdog = SessionDpiWatchdog {
+            owner: &mut owner,
+            last: last_state,
+            dpi_state: &cell,
+        };
+        assert_eq!(
+            *planes.lock().expect("the planes lock"),
+            vec![crate::tun_pipeline::DpiPlane::Active],
+            "старт пингует плоскость"
+        );
+
+        // Без изменения — NO-OP (ни пинга, ни записи ячейки).
+        watchdog.on_tick();
+        assert_eq!(planes.lock().expect("the planes lock").len(), 1);
+
+        // Спонтанная смерть (bQuit-щит / транспорт) — честный
+        // статус → пинг наблюдателя (Inactive — атрибуция
+        // ZAPRET→DIRECT, CONFIGURATION:81) + ячейка FAILED
+        // (сервисный признак `failed`).
+        *knob.0.lock().expect("the knob lock") = ModuleState::Failed;
+        watchdog.on_tick();
+        assert_eq!(cell.load(Ordering::Acquire), DPI_STATE_FAILED);
+        assert_eq!(
+            *planes.lock().expect("the planes lock"),
+            vec![
+                crate::tun_pipeline::DpiPlane::Active,
+                crate::tun_pipeline::DpiPlane::Inactive
+            ]
+        );
+
+        // Возрождение после рестарта — RUNNING (ячейка + пинг
+        // Active): наблюдатель следит за ОБЕИМИ направлениями
+        // перехода.
+        *knob.0.lock().expect("the knob lock") = ModuleState::Running;
+        watchdog.on_tick();
+        assert_eq!(cell.load(Ordering::Acquire), DPI_STATE_RUNNING);
+        assert_eq!(
+            *planes.lock().expect("the planes lock"),
+            vec![
+                crate::tun_pipeline::DpiPlane::Active,
+                crate::tun_pipeline::DpiPlane::Inactive,
+                crate::tun_pipeline::DpiPlane::Active
+            ]
         );
     }
 }

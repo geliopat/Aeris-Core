@@ -1068,7 +1068,34 @@ impl DpiModule for WindowsDpiModule {
     }
 
     fn state(&self) -> ModuleState {
-        self.state
+        // AUD-T5-04: честный статус — записанный `Running`
+        // проверяется по классу жизни трека цикла (см.
+        // `honest_dpi_state`). Потребители: `DpiOwner::
+        // apply_document` (NO-OP-гейт равной конфигурации не
+        // считает мёртвый движок живым) и тик-наблюдатель сессии.
+        match &self.runtime {
+            Some(runtime) => honest_dpi_state(self.state, runtime.liveness()),
+            None => self.state,
+        }
+    }
+}
+
+/// AUD-T5-04: честный вывод состояния DPI — записанный `Running`
+/// проверяется по классу жизни трека цикла: спонтанный выход
+/// (bQuit-щит движка / закрытие транспорта) или паник-класс —
+/// честно `Failed` (SPEC §4:43 — рестарт из `Failed` разрешён;
+/// сервисная семантика — «failed»). Чистая функция — тестируемая
+/// без DLL/драйвера.
+#[cfg(windows)]
+fn honest_dpi_state(
+    recorded: ModuleState,
+    liveness: crate::zapret_runtime::RuntimeLiveness,
+) -> ModuleState {
+    if recorded == ModuleState::Running && liveness == crate::zapret_runtime::RuntimeLiveness::Died
+    {
+        ModuleState::Failed
+    } else {
+        recorded
     }
 }
 
@@ -2365,7 +2392,7 @@ mod tests {
         );
     }
 
-    /// A missing DLL path refuses (the loader grammar — the same
+    /// A missing DLL path refuses (the loader grammar - the same
     /// call the env leg of the resolver makes; no env mutation, no
     /// OS effects beyond the failed load).
     #[cfg(windows)]
@@ -2376,5 +2403,38 @@ mod tests {
             aeris_windivert::WinDivertLibrary::load_from(&missing).is_err(),
             "the absent DLL refuses"
         );
+    }
+
+    /// AUD-T5-04: честный вывод состояния DPI — спонтанная смерть
+    /// цикла (класс `Died`) поверх записанного `Running` читается
+    /// `Failed`; остальные пары — записанное состояние как есть.
+    #[cfg(windows)]
+    #[test]
+    fn honest_dpi_state_maps_spontaneous_death_to_failed() {
+        use crate::zapret_runtime::RuntimeLiveness;
+        // Спонтанная смерть поверх `Running` — честно `Failed`.
+        assert_eq!(
+            honest_dpi_state(ModuleState::Running, RuntimeLiveness::Died),
+            ModuleState::Failed
+        );
+        // Покой по стоп-запросу / живой тред — записанное состояние.
+        assert_eq!(
+            honest_dpi_state(ModuleState::Running, RuntimeLiveness::Stopped),
+            ModuleState::Running
+        );
+        assert_eq!(
+            honest_dpi_state(ModuleState::Running, RuntimeLiveness::Running),
+            ModuleState::Running
+        );
+        // Переходные/терминальные классы — как записаны (вывод
+        // трогает ТОЛЬКО `Running`).
+        for recorded in [
+            ModuleState::Stopped,
+            ModuleState::Starting,
+            ModuleState::Stopping,
+            ModuleState::Failed,
+        ] {
+            assert_eq!(honest_dpi_state(recorded, RuntimeLiveness::Died), recorded);
+        }
     }
 }

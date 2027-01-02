@@ -98,6 +98,10 @@ pub fn drive_live_session<D, X, DEV, PAUSE, O, W, P>(
     config: &RuntimeConfig,
     stop: &StopHandle,
     recovery: Option<&mut crate::recovery_runtime::RecoveryRuntime<'_>>,
+    // AUD-T5-04: аддитивный шов тик-грида честного статуса DPI
+    // (делегат [`run`](crate::tun_runtime::run); `None` — инертная
+    // фаза — тот же контракт, что и у recovery).
+    dpi_watchdog: Option<&mut dyn crate::dpi_runtime::DpiTickPhase>,
 ) -> LiveSessionOutcome
 where
     D: ProxyDialer,
@@ -134,6 +138,7 @@ where
             config,
             stop,
             recovery,
+            dpi_watchdog,
         );
     });
     LiveSessionOutcome {
@@ -468,6 +473,7 @@ mod tests {
             &config,
             &stop,
             None,
+            None,
         );
         assert!(outcome.report.succeeded(), "полный цикл: {outcome:?}");
         assert_eq!(
@@ -528,6 +534,7 @@ mod tests {
             &config,
             &stop,
             None,
+            None,
         );
         assert!(outcome.report.succeeded());
         // Свап снят ЖИВЫМ лупом (накопитель швов пайплайна).
@@ -572,6 +579,7 @@ mod tests {
             &mut pause,
             &config,
             &stop,
+            None,
             None,
         );
         assert!(!outcome.report.succeeded());
