@@ -66,8 +66,9 @@ use std::ptr;
 use sha2::{Digest, Sha256};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_IMAGE_HASH, ERROR_IO_PENDING, FARPROC,
-    GetLastError, HANDLE, HMODULE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_IMAGE_HASH, ERROR_IO_PENDING,
+    ERROR_OPERATION_ABORTED, FARPROC, GetLastError, HANDLE, HMODULE, INVALID_HANDLE_VALUE,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::LibraryLoader::{
@@ -1349,16 +1350,48 @@ impl WinDivertHandle {
                 // SAFETY: `handle` is live; `overlapped` is the same
                 // live value passed above.
                 unsafe { CancelIoEx(handle, &overlapped as *const OVERLAPPED) };
-                let mut cancelled: u32 = 0;
+                let mut transferred: u32 = 0;
                 // SAFETY: bounded reap of the cancellation; the kernel
                 // completes the aborted operation (the reference
                 // drains with bWait=TRUE — darkmagic.c:1743).
-                let _ = unsafe {
-                    (self.library.fns.get_overlapped_result)(handle, &overlapped, &mut cancelled, 1)
+                let reap = unsafe {
+                    (self.library.fns.get_overlapped_result)(
+                        handle,
+                        &overlapped,
+                        &mut transferred,
+                        1,
+                    )
                 };
+                // AUD-T5-10: результат репапа ЧИТАЕТСЯ (раньше
+                // игнорировался — `let _ =`): в гонке тайм-аута приём
+                // мог ЗАВЕРШИТЬСЯ УСПЕШНО — пакет передаётся Core, а
+                // не теряется. GetLastError — НЕМЕДЛЕННО после FFI-
+                // вызова (до CloseHandle; тред-локально).
+                let status = last_error();
                 // SAFETY: `event` is owned here and unused afterwards.
                 unsafe { CloseHandle(event) };
-                Ok(SliceOutcome::Expired)
+                // Дистракция исхода (канонический Win32-паттерн
+                // отменённой overlapped-операции):
+                // - провал репапа → типизированный отказ;
+                // - `ERROR_OPERATION_ABORTED` → честный `Expired`;
+                // - завершение с данными → `Packet` (гонку выиграл
+                //   приём — пакет не теряется);
+                // - завершение без данных → отказ (успешный recv
+                //   ВСЕГДА несёт пакет — фантом нулевой длины
+                //   недостижим).
+                if reap == 0 {
+                    return Err(WinDivertError::RecvFailed { code: status });
+                }
+                if status == ERROR_OPERATION_ABORTED {
+                    return Ok(SliceOutcome::Expired);
+                }
+                if transferred == 0 {
+                    return Err(WinDivertError::RecvFailed { code: status });
+                }
+                Ok(SliceOutcome::Packet {
+                    len: transferred as usize,
+                    address,
+                })
             } else {
                 // WAIT_FAILED or an unexpected wait result: honest
                 // failure; cancel so no operation outlives the stack
@@ -2155,6 +2188,124 @@ mod tests {
             BWAIT_SEEN.load(Ordering::SeqCst),
             0,
             "the completion retrieval must use bWait=0"
+        );
+    }
+
+    // -- AUD-T5-10: гонка тайм-аута среза не теряет успешно принятый пакет -----
+
+    /// AUD-T5-10 регрессия: после `WAIT_TIMEOUT` результат репапа
+    /// БОЛЬШЕ не игнорируется — безусловный `Expired` терял пакет,
+    /// успешно завершившийся в гонке (пакет не передавался Core).
+    /// Три исхода через фейковый `GetOverlappedResult` (bWait=1 —
+    /// дисциплина дренажа): отмена (`ERROR_OPERATION_ABORTED`) →
+    /// `Expired`; завершение с данными → `Packet`; провал репапа →
+    /// типизированный отказ.
+    #[test]
+    fn recv_sliced_timeout_reap_is_not_unconditional_expired() {
+        use std::sync::atomic::{AtomicI32, Ordering};
+
+        static BWAIT_SEEN: AtomicI32 = AtomicI32::new(-1);
+        // Скриптованный результат репапа — фаза теста пишет перед
+        // каждым вызовом.
+        static REAP_RET: AtomicI32 = AtomicI32::new(1);
+        static REAP_TRANSFERRED: AtomicI32 = AtomicI32::new(0);
+        static REAP_ERROR: AtomicI32 = AtomicI32::new(0);
+
+        // Приём «в полёте»: ERROR_IO_PENDING, событие НЕ сигналится —
+        // срез истекает (WAIT_TIMEOUT).
+        unsafe extern "system" fn fake_recv_ex_silent_pending(
+            _handle: Handle,
+            _packet: *mut c_void,
+            _packet_len: u32,
+            _recv_len: *mut u32,
+            _flags: u64,
+            _addr: *mut Address,
+            _addr_len: *mut u32,
+            _overlapped: *mut c_void,
+        ) -> i32 {
+            // SAFETY: SetLastError — тред-локальный статус-код;
+            // ПОСЛЕДНЯЯ запись перед возвратом (метод читает
+            // `last_error()` немедленно).
+            unsafe { windows_sys::Win32::Foundation::SetLastError(ERROR_IO_PENDING) };
+            0
+        }
+
+        // Скриптованный репап: возврат REAP_RET, длина
+        // REAP_TRANSFERRED, ошибка REAP_ERROR — последней записью.
+        unsafe extern "system" fn fake_get_overlapped_result_scripted(
+            _handle: Handle,
+            _overlapped: *const OVERLAPPED,
+            transferred: *mut u32,
+            b_wait: i32,
+        ) -> i32 {
+            BWAIT_SEEN.store(b_wait, Ordering::SeqCst);
+            // SAFETY: выходной указатель принадлежит методу хендла на
+            // время вызова.
+            unsafe {
+                *transferred = REAP_TRANSFERRED.load(Ordering::SeqCst) as u32;
+                windows_sys::Win32::Foundation::SetLastError(
+                    REAP_ERROR.load(Ordering::SeqCst) as u32
+                );
+            }
+            REAP_RET.load(Ordering::SeqCst)
+        }
+
+        let library = WinDivertLibrary {
+            module: ptr::null_mut(),
+            fns: WinDivertFns {
+                open: inert_open,
+                recv: inert_recv,
+                recv_ex: fake_recv_ex_silent_pending,
+                send: inert_send,
+                send_ex: inert_send_ex,
+                shutdown: inert_shutdown,
+                close: inert_close,
+                set_param: inert_set_param,
+                get_param: inert_get_param,
+                get_overlapped_result: fake_get_overlapped_result_scripted,
+            },
+        };
+        let handle = WinDivertHandle {
+            library,
+            handle: Some(0x1234 as Handle),
+        };
+        let mut buf = [0u8; 64];
+        let slice = std::time::Duration::from_millis(30);
+
+        // Фаза 1: отмена — честный исход среза.
+        REAP_RET.store(1, Ordering::SeqCst);
+        REAP_TRANSFERRED.store(0, Ordering::SeqCst);
+        REAP_ERROR.store(ERROR_OPERATION_ABORTED as i32, Ordering::SeqCst);
+        let outcome = handle.recv_sliced(&mut buf, slice).unwrap();
+        assert!(
+            matches!(outcome, SliceOutcome::Expired),
+            "отмена — честный Expired, получено {outcome:?}"
+        );
+        assert_eq!(
+            BWAIT_SEEN.load(Ordering::SeqCst),
+            1,
+            "bWait=1 — дисциплина дренажа"
+        );
+
+        // Фаза 2: гонку выиграл приём — пакет НЕ теряется.
+        REAP_RET.store(1, Ordering::SeqCst);
+        REAP_TRANSFERRED.store(42, Ordering::SeqCst);
+        REAP_ERROR.store(0, Ordering::SeqCst);
+        let outcome = handle.recv_sliced(&mut buf, slice).unwrap();
+        assert!(
+            matches!(outcome, SliceOutcome::Packet { len: 42, .. }),
+            "успешное завершение в гонке — Packet, получено {outcome:?}"
+        );
+
+        // Фаза 3: провал репапа — типизированный отказ (фантом
+        // состояния недостижим).
+        REAP_RET.store(0, Ordering::SeqCst);
+        REAP_TRANSFERRED.store(0, Ordering::SeqCst);
+        REAP_ERROR.store(6, Ordering::SeqCst);
+        let err = handle.recv_sliced(&mut buf, slice).unwrap_err();
+        assert!(
+            matches!(err, WinDivertError::RecvFailed { code: 6 }),
+            "провал репапа — типизированный отказ, получено {err:?}"
         );
     }
 
