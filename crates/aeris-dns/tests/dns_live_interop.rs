@@ -194,6 +194,7 @@ fn live_orchestrated_policy_resolve() {
             .bootstrap
             .iter()
             .filter_map(|s| format!("{s}:53").parse().ok())
+            .map(|addr| aeris_dns::BootstrapServer { addr, group: None })
             .collect(),
     );
     let tls: aeris_dns::TlsConfigProvider = Arc::new(|| {
@@ -261,6 +262,7 @@ fn live_all_targets_all_protocols() {
         ["1.1.1.1:53", "8.8.8.8:53"]
             .iter()
             .filter_map(|s| s.parse().ok())
+            .map(|addr| aeris_dns::BootstrapServer { addr, group: None })
             .collect(),
     );
     let owner_ip: String = "dns.sweetyyoba.com:53"
@@ -507,6 +509,7 @@ fn dnssec_live_root_chain() {
             .bootstrap
             .iter()
             .filter_map(|s| format!("{s}:53").parse().ok())
+            .map(|addr| aeris_dns::BootstrapServer { addr, group: None })
             .collect(),
     );
     let tls: aeris_dns::TlsConfigProvider = Arc::new(|| {

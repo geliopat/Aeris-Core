@@ -25,7 +25,12 @@
 //! `Tcp` — цепь BootstrapResolver UDP-first, тихое добавление
 //! UDP-попытки = скрытая семантика; зашифрованные и спец-виды —
 //! типизированный ОТКАЗ (статическая лексика класса, БЕЗ значений
-//! записи). Fail-closed: НЕ тихое сокращение цепи.
+//! записи). Fail-closed: НЕ тихое сокращение цепи. AUD-T2-23:
+//! `#GROUP`-суффикс — маршрутная намеренность записи (паритет
+//! `NameServer.ProxyName`, util.go:116-139): едет в
+//! [`BootstrapServer::group`](aeris_dns::BootstrapServer::group) и
+//! на резолве диалится ЧЕРЕЗ роутер-шов (без шва — fail closed),
+//! НИКОГДА не отбрасывается в прямой диал.
 //!
 //! tls: системный траст Windows (обёртка-прецедент
 //! `aeris-dns/tests/dns_live_interop.rs:166-170`). cache:
@@ -54,8 +59,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use aeris_dns::{
-    BootstrapResolver, DnsCache, EndpointKind, HostsFile, RawDnsConfig, TlsConfigProvider,
-    parse_endpoint, system_hosts_enabled,
+    BootstrapResolver, BootstrapServer, DnsCache, EndpointKind, HostsFile, RawDnsConfig,
+    TlsConfigProvider, parse_endpoint, system_hosts_enabled,
 };
 
 use crate::dns_runtime::ResolverInjections;
@@ -121,12 +126,19 @@ fn kind_class(kind: &EndpointKind) -> &'static str {
 }
 
 /// The pure bootstrap mapping (тестируемая серцевина бундла):
-/// список `default-nameserver` → серверы цепи. Fail-closed:
+/// список `default-nameserver` → члены цепи. Fail-closed:
 /// неисправная запись — [`ResolverBundleError::BootstrapEntryMalformed`];
 /// невыразимая как plain-сокетная цепь —
 /// [`ResolverBundleError::BootstrapEntryInexpressible`]. Пустой
 /// список — пустая цепь (честное состояние: fail-closed на резолве).
-pub fn map_bootstrap_servers(list: &[String]) -> Result<Vec<SocketAddr>, ResolverBundleError> {
+///
+/// AUD-T2-23: `#GROUP`-суффикс — маршрутная намеренность записи
+/// (паритет `NameServer.ProxyName`, util.go:116-139 — адаптер едет
+/// в КАЖДЫЙ клиент): цель едет в [`BootstrapServer::group`] и на
+/// резолве диалится ЧЕРЕЗ роутер-шов (фабрика инъекций —
+/// `build_parts`; без шва — fail closed), НИКОГДА не отбрасывается
+/// в прямой диал.
+pub fn map_bootstrap_servers(list: &[String]) -> Result<Vec<BootstrapServer>, ResolverBundleError> {
     let mut servers = Vec::with_capacity(list.len());
     for (index, entry) in list.iter().enumerate() {
         let endpoint = parse_endpoint(entry)
@@ -140,7 +152,12 @@ pub fn map_bootstrap_servers(list: &[String]) -> Result<Vec<SocketAddr>, Resolve
                     .host
                     .parse::<IpAddr>()
                     .map_err(|_| ResolverBundleError::BootstrapEntryMalformed { index })?;
-                servers.push(SocketAddr::new(ip, endpoint.port.unwrap_or(DNS_PORT)));
+                servers.push(BootstrapServer {
+                    addr: SocketAddr::new(ip, endpoint.port.unwrap_or(DNS_PORT)),
+                    // AUD-T2-23: маршрутная намеренность (#GROUP)
+                    // выживает карту.
+                    group: endpoint.group,
+                });
             }
             other => {
                 return Err(ResolverBundleError::BootstrapEntryInexpressible {
@@ -249,8 +266,9 @@ mod tests {
         let list = vec!["223.5.5.5".to_owned()];
         let servers = map_bootstrap_servers(&list).expect("maps");
         assert_eq!(servers.len(), 1);
-        assert_eq!(servers[0].port(), DNS_PORT);
-        assert_eq!(servers[0].ip().to_string(), "223.5.5.5");
+        assert_eq!(servers[0].addr.port(), DNS_PORT);
+        assert_eq!(servers[0].addr.ip().to_string(), "223.5.5.5");
+        assert_eq!(servers[0].group, None);
     }
 
     #[test]
@@ -261,10 +279,38 @@ mod tests {
             "udp://[2001:db8::1]:5353".to_owned(),
         ];
         let servers = map_bootstrap_servers(&list).expect("maps");
-        assert_eq!(servers[0].port(), 5353);
-        assert_eq!(servers[1].port(), DNS_PORT);
-        assert_eq!(servers[2].ip().to_string(), "2001:db8::1");
-        assert_eq!(servers[2].port(), 5353);
+        assert_eq!(servers[0].addr.port(), 5353);
+        assert_eq!(servers[1].addr.port(), DNS_PORT);
+        assert_eq!(servers[2].addr.ip().to_string(), "2001:db8::1");
+        assert_eq!(servers[2].addr.port(), 5353);
+    }
+
+    #[test]
+    fn group_suffix_rides_the_routing_intent() {
+        // AUD-T2-23 (паритет `NameServer.ProxyName`,
+        // util.go:116-139): `#GROUP`-суффикс НЕ отбрасывается —
+        // цель едет в запись цепи (на резолве диалится через шов,
+        // БЕЗ шва — fail closed; прямой диал = потеря намеренности).
+        let list = vec![
+            "udp://192.0.2.53#GROUP".to_owned(),
+            "192.0.2.54#DIRECT".to_owned(),
+        ];
+        let servers = map_bootstrap_servers(&list).expect("maps");
+        assert_eq!(servers.len(), 2);
+        assert_eq!(servers[0].addr, "192.0.2.53:53".parse().expect("addr"));
+        assert_eq!(servers[0].group.as_deref(), Some("GROUP"));
+        assert_eq!(servers[1].addr, "192.0.2.54:53".parse().expect("addr"));
+        assert_eq!(servers[1].group.as_deref(), Some("DIRECT"));
+        // Путь не-Plain видов остаётся отказом (класс вида — без
+        // значений записи; суффикс группы класс НЕ меняет).
+        let list = vec!["https://1.1.1.1#GROUP".to_owned()];
+        assert_eq!(
+            map_bootstrap_servers(&list).expect_err("doh refuses"),
+            ResolverBundleError::BootstrapEntryInexpressible {
+                index: 0,
+                kind: "doh"
+            }
+        );
     }
 
     #[test]

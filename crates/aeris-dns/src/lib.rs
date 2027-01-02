@@ -35,7 +35,9 @@ mod tls;
 pub mod transports;
 pub mod wire;
 
-pub use bootstrap::{BootstrapAddress, BootstrapError, BootstrapResolver, resolve_endpoint};
+pub use bootstrap::{
+    BootstrapAddress, BootstrapError, BootstrapResolver, BootstrapServer, resolve_endpoint,
+};
 pub use dhcp::{DHCP_TIMEOUT, DHCP_TTL, DhcpError, DhcpResolver};
 pub use ech::{EchResolveError, resolve_ech_config, resolve_ech_config_over};
 pub use hosts_file::{CACHE_MAX_AGE, HostsFile, system_hosts_enabled};

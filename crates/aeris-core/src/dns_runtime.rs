@@ -244,6 +244,15 @@ fn build_parts(
         system_hosts,
         endpoint_router,
     } = injections;
+    // AUD-T2-23 (D13 parity): ТОТ ЖЕ роутер-шов едет в бутстрап-
+    // цепь — group-routed записи `default-nameserver` (`#GROUP`)
+    // диалятся через него; БЕЗ шва они fail closed (намеренность
+    // маршрута НИКОГДА не отбрасывается в прямой диал). Слот — тот
+    // же `Arc`-экземпляр, что взводится позже (хот-своп переживает).
+    let bootstrap = match &endpoint_router {
+        Some(router) => bootstrap.with_endpoint_router(Arc::clone(router)),
+        None => bootstrap,
+    };
     let mut resolver = OrchestratedResolver::new(bootstrap, tls, cache)
         // The mirror TTL (the policy layer clamped to the reference
         // minimum; the orchestrator re-clamps — harmless).

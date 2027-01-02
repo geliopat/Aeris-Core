@@ -92,8 +92,10 @@ pub fn run_resolve(args: &[std::ffi::OsString]) -> ExitCode {
         return ExitCode::from(2);
     };
 
-    // Bootstrap layer: plain DNS to the given nameservers.
-    let servers: Vec<std::net::SocketAddr> = bootstrap_csv
+    // Bootstrap layer: plain DNS to the given nameservers (диагностический
+    // зонд — голые адреса; синтаксис маршрута (#GROUP) — территория
+    // конфига, не CLI-пробы).
+    let servers: Vec<aeris_dns::BootstrapServer> = bootstrap_csv
         .split(',')
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
@@ -104,6 +106,7 @@ pub fn run_resolve(args: &[std::ffi::OsString]) -> ExitCode {
                 format!("{s}:53").parse().ok()
             }
         })
+        .map(|addr| aeris_dns::BootstrapServer { addr, group: None })
         .collect();
     if servers.is_empty() {
         eprintln!("--bootstrap produced no valid servers");
