@@ -307,7 +307,7 @@ pub fn rebind_resolver(
     router: Option<Arc<dyn EndpointRouter>>,
 ) -> Result<(), String> {
     // The retention snapshot (живые поверхности — до пересборки).
-    let (engine, cache) = slot.retention_snapshot();
+    let (engine, cache, host_mapping) = slot.retention_snapshot();
     // Fresh mapping over the fresh LAN probe (hosts `lan`-маркеры —
     // развёртка `lan_ip` решает фильтр).
     let mapping = map_from_document(document, lan_addresses)
@@ -328,6 +328,12 @@ pub fn rebind_resolver(
     // соответствия — скрытая регрессия AGENTS §2).
     if let Some(engine) = engine {
         adapter.set_fake_ip_engine(engine);
+    }
+    // AUD-T2-14 (паритет `PatchFrom` enhancer.go:138-141): выученная
+    // таблица IP→домен переносится ЧЕРЕЗ пересборку — без неё
+    // редирект-хост IP-потоки теряли бы имена после события.
+    if let Some(host_mapping) = host_mapping {
+        adapter.set_host_mapping(host_mapping);
     }
     slot.replace_adapter(adapter);
     Ok(())
@@ -832,6 +838,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn rebind_preserves_the_learned_host_mapping() {
+        // AUD-T2-14 (DNS-03 redir-host): выученная таблица IP→домен
+        // ПЕРЕЖИВАЕТ пересборку (паритет `PatchFrom` — без неё
+        // редирект-хост IP-потоки теряли бы имена после события).
+        // Выучка — через hosts-слой (паритет `withHosts`: запись в
+        // таблицу, TTL 10 — middleware.go:64-66).
+        let document = ConfigDocument::parse(
+            "dns:\n  enable: true\nhosts:\n  host.test: 93.184.216.34\n".to_owned(),
+        )
+        .expect("the fixture parses");
+        let mapping = map_from_document(&document, &[]).expect("maps");
+        let mut adapter = build_relay_resolver(&mapping.raw, injections()).expect("builds");
+        // Живая выучка через полный порядок (hosts-план →
+        // синтетический ответ → запись таблицы).
+        let answer = adapter
+            .resolve("host.test", Qtype::A)
+            .expect("hosts answer");
+        let ip = match &answer.answers[0].data {
+            RecordData::A(v4) => IpAddr::V4(*v4),
+            other => panic!("expected an A record: {other:?}"),
+        };
+        let slot = DnsRelaySlot::new(adapter);
+        // Выученное имя читается хост-фидом.
+        assert_eq!(slot.host_for(ip).as_deref(), Some("host.test"));
+        // Ребинд над СВЕЖЕЙ пробой.
+        rebind_resolver(&document, None, &slot, &[], None).expect("rebind");
+        // RETENTION: выученное имя ПЕРЕЖИЛО пересборку.
+        assert_eq!(slot.host_for(ip).as_deref(), Some("host.test"));
+    }
+
     /// AUD-T2-02 фейк-шов: транспорт честно не строится (наблюдаема
     /// ТОЛЬКО сама факт-переносимость шва — транспорт_for в тесте
     /// не вызывается).
@@ -898,9 +935,12 @@ mod tests {
             other => panic!("expected an A record: {other:?}"),
         };
         let slot = DnsRelaySlot::new(adapter);
-        let (engine, _cache) = slot.retention_snapshot();
+        let (engine, _cache, mapping) = slot.retention_snapshot();
         let engine = engine.expect("the fake-ip engine rides the snapshot");
         // Клон живёт сам: соответствие читается из СНИМКА.
         assert!(engine.reverse(ip).is_some());
+        // AUD-T2-14: выученная таблица IP→домен тоже едет в снимке
+        // (режим fake-ip ≠ normal — паритет `PatchFrom`).
+        assert!(mapping.is_some(), "the mapping table rides the snapshot");
     }
 }

@@ -15,6 +15,10 @@
 //!   policy rules, fallback-filter);
 //! - `with_fakeip` — the engine from `policy.fake_ip_engine()` (only
 //!   under enhanced-mode fake-ip; the range/filter ride the mirror);
+//! - `with_host_mapping` — AUD-T2-14 (DNS-03): таблица IP→домен
+//!   при режимах НЕ `normal` (`fake-ip` И `redir-host`, паритет
+//!   `NewEnhancer` enhancer.go:180-192): реальные ответы ПИШУТ
+//!   имена, хост-фид читает ([`OrchestratedResolver::host_for`]);
 //! - `with_fake_ip_ttl` — the mirror TTL (the policy layer clamps to
 //!   the reference minimum);
 //! - `with_dnssec` — the D-51 wiring: the YAML `dnssec:` key → the
@@ -47,9 +51,10 @@
 //! # Boundaries (documented, not silently missing)
 //!
 //! - The pipeline integration is slice 11-2c: the dns-hijack listener
-//!   attachment, the Fake-IP table in the TUN metadata, the redir-host
-//!   connection-metadata mapping and the cache cleaning. The
-//!   hostname routing metadata is 11-3.
+//!   attachment, the Fake-IP table in the TUN metadata and the cache
+//!   cleaning. The redir-host connection-metadata mapping закрыт
+//!   AUD-T2-14 (таблица IP→домен выучена внутри крейта, хост-фид
+//!   читает её). The hostname routing metadata is 11-3.
 //! - The LAN-address probe for the hosts `lan` marker rides the
 //!   composition slice (the mapper takes the injection —
 //!   [`map_dns_config`](crate::dns_config::map_dns_config)).
@@ -74,9 +79,9 @@ use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 
 use aeris_dns::{
-    BootstrapResolver, DnsCache, DnsPolicy, DnsResponse, FakeIpEngine, FallbackPolicy, HostsFile,
-    OrchestratedResolver, PolicyError, Qtype, RawDnsConfig, Record, RecordData, ResolutionPlan,
-    ResolverEndpoint, TlsConfigProvider,
+    BootstrapResolver, DnsCache, DnsMode, DnsPolicy, DnsResponse, FakeIpEngine, FallbackPolicy,
+    HostMapping, HostsFile, OrchestratedResolver, PolicyError, Qtype, RawDnsConfig, Record,
+    RecordData, ResolutionPlan, ResolverEndpoint, TlsConfigProvider,
 };
 
 use crate::core_root::{DnsModule, ModuleState};
@@ -270,6 +275,13 @@ fn build_parts(
     if let Some(engine) = policy.fake_ip_engine().map_err(fake_ip_rejection)? {
         resolver = resolver.with_fakeip(engine);
     }
+    // AUD-T2-14 (DNS-03 паритет `NewEnhancer` — enhancer.go:180-192):
+    // таблица IP→домен создаётся при режиме НЕ `normal` (И
+    // `fake-ip`, И `redir-host`); в `normal` таблицы нет (выучать
+    // нечего — IP-поток имени не восстанавливает).
+    if policy.enhanced_mode != DnsMode::Normal {
+        resolver = resolver.with_host_mapping();
+    }
     // The OS hosts file layer (the use-system-hosts gate AND the
     // injected layer — the caller owns the env decision).
     if policy.use_system_hosts
@@ -319,6 +331,22 @@ impl PolicyRelayResolver {
     #[must_use]
     pub fn fake_reverse(&self, ip: IpAddr) -> Option<String> {
         self.resolver.fake_reverse(ip)
+    }
+
+    /// AUD-T2-14 (DNS-03): чтение имени по IP для хост-фида —
+    /// делегат [`OrchestratedResolver::host_for`] (паритет
+    /// `FindHostByIP`: fake-таблица → выученная таблица реальных
+    /// IP→домен).
+    #[must_use]
+    pub fn host_for(&mut self, ip: IpAddr) -> Option<String> {
+        self.resolver.host_for(ip)
+    }
+
+    /// AUD-T2-14: перенос ЖИВОЙ таблицы IP→домен (recovery-ребинд —
+    /// паритет `PatchFrom` enhancer.go:138-141: таблица НЕ теряется
+    /// при пересборке пары).
+    pub fn set_host_mapping(&mut self, mapping: HostMapping) {
+        self.resolver.set_host_mapping(mapping);
     }
 
     /// The fake-ip engine attach (стадия 4, срез 12-14-ii —
@@ -886,6 +914,18 @@ impl DnsRelaySlot {
             .fake_reverse(ip)
     }
 
+    /// AUD-T2-14 (DNS-03): чтение имени по IP для хост-фида —
+    /// делегат [`PolicyRelayResolver::host_for`] (паритет
+    /// `FindHostByIP`: fake-таблица → выученная таблица реальных
+    /// IP→домен; хост-фид пайплайна — потребитель).
+    pub fn host_for(&self, ip: IpAddr) -> Option<String> {
+        self.inner
+            .lock()
+            .expect("the dns relay slot lock")
+            .resolver_mut()
+            .host_for(ip)
+    }
+
     /// The counters snapshot (честная атрибуция — отчёт драйвера;
     /// клон, машина не блокируется дольше снимка).
     #[must_use]
@@ -970,16 +1010,22 @@ impl DnsRelaySlot {
     }
 
     /// The retention snapshot (этап 12, срез 12-15): клон живого
-    /// fake-IP движка + клон кэша ответов — поверхности 11-5
-    /// (пины :573-577: сетевое событие НЕ трогает ни таблицу
-    /// соответствий, ни кэш); recovery-ребинд переносит их через
-    /// пересборку фабрики (иначе таблица бы разошлась — докс слота
-    /// «Why shared» :325-331).
+    /// fake-IP движка + клон кэша ответов + клон выученной таблицы
+    /// IP→домен (AUD-T2-14 — паритет `PatchFrom` enhancer.go:138-
+    /// 141: таблица переносится через пересборку) — поверхности
+    /// 11-5 (пины :573-577: сетевое событие НЕ трогает ни таблицу
+    /// соответствий, ни кэш, ни выученные имена); recovery-ребинд
+    /// переносит их через пересборку фабрики (иначе таблица бы
+    /// разошлась — докс слота «Why shared» :325-331).
     #[must_use]
-    pub fn retention_snapshot(&self) -> (Option<FakeIpEngine>, DnsCache) {
+    pub fn retention_snapshot(&self) -> (Option<FakeIpEngine>, DnsCache, Option<HostMapping>) {
         let mut guard = self.inner.lock().expect("the dns relay slot lock");
         let resolver = guard.resolver_mut().resolver();
-        (resolver.fakeip_engine().cloned(), resolver.cache().clone())
+        (
+            resolver.fakeip_engine().cloned(),
+            resolver.cache().clone(),
+            resolver.host_mapping().cloned(),
+        )
     }
 
     /// The router-seam state (AUD-T2-02 observability delegate): the

@@ -23,6 +23,7 @@ pub mod ech;
 pub mod fakeip;
 pub mod fakestore;
 pub mod hosts_file;
+pub mod mapping;
 pub mod orchestrator;
 pub mod platform;
 pub mod policy;
@@ -68,6 +69,7 @@ pub use doh_h3::DohH3Transport;
 pub use doq::DoqTransport;
 pub use fakeip::{DEFAULT_FAKE_IP_TTL, FakeIpEngine, OWNER_FAKE_IP_RANGE, parse_range};
 pub use fakestore::{FakeIpStore, FakeIpStoreError};
+pub use mapping::HostMapping;
 pub use sniffer::{SniffError, SniffResult, sniff_http_host, sniff_tls_sni};
 pub use stamps::parse_stamp;
 pub use transports::{

@@ -7,9 +7,12 @@
 //!
 //! Layer order parity with the reference middleware chain
 //! (`dns/middleware.go` `newHandler`): hosts → fake-ip → mapping →
-//! resolver. The redir-host mapping itself is connection-metadata
-//! level (tunnel wiring — `aeris-core::dns_pipeline`, stage 11,
-//! closed) and intentionally absent here.
+//! resolver. AUD-T2-14 (DNS-03): ВЫУЧЕНИЕ таблицы IP→домен живёт
+//! здесь — паритет `withMapping` (реальные A/AAAA-ответы, глобальный
+//! unicast) и `withHosts` (hosts-записи, TTL 10); ПРИМЕНЕНИЕ —
+//! на уровне connection-metadata (туннельный хост-фид
+//! `aeris-core::dns_pipeline` читает [`Self::host_for`], паритет
+//! `tunnel.go preHandleMetadata` → `FindHostByIP`).
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -20,6 +23,7 @@ use crate::cache::{DnsCache, PREFETCH_WINDOW_SECS, STALE_WINDOW_SECS};
 use crate::dhcp::DhcpResolver;
 use crate::dnssec::{ChainVerdict, DnssecFetchError, DnssecFetcher, Sections};
 use crate::hosts_file::HostsFile;
+use crate::mapping::HostMapping;
 use crate::policy::{
     EndpointKind, FallbackIpMatcher, FallbackPolicy, PolicyError, ResolutionPlan, ResolverEndpoint,
 };
@@ -154,6 +158,12 @@ pub struct OrchestratedResolver {
     /// 12-38): `None` — routed endpoints fail closed (the routing
     /// intent is never silently dropped to a direct dial).
     router: Option<Arc<dyn EndpointRouter>>,
+    /// AUD-T2-14 (DNS-03 Redir-Host): таблица IP→домен, выученная
+    /// из реальных DNS-ответов (паритет `ResolverEnhancer.mapping` —
+    /// enhancer.go:20,191: создаётся при режиме НЕ normal).
+    /// `None` — режим normal (таблица не нужна) или слой ещё не
+    /// подключён (тестовые/диагностические сборки).
+    mapping: Option<HostMapping>,
 }
 
 impl OrchestratedResolver {
@@ -170,6 +180,7 @@ impl OrchestratedResolver {
             fake_ip_ttl: 1,
             dnssec: false,
             router: None,
+            mapping: None,
         }
     }
 
@@ -180,6 +191,16 @@ impl OrchestratedResolver {
     /// endpoints fail closed.
     pub fn with_endpoint_router(mut self, router: Arc<dyn EndpointRouter>) -> Self {
         self.router = Some(router);
+        self
+    }
+
+    /// AUD-T2-14 (DNS-03): подключить таблицу IP→домен — паритет
+    /// `NewEnhancer` (enhancer.go:180-192): таблица создаётся при
+    /// режиме НЕ `normal` (и `fake-ip`, и `redir-host`). Решение о
+    /// подключении — на фабрике (`dns_runtime::build_parts`): без
+    /// таблицы выучить нечего, запись — no-op.
+    pub fn with_host_mapping(mut self) -> Self {
+        self.mapping = Some(HostMapping::new());
         self
     }
 
@@ -196,6 +217,14 @@ impl OrchestratedResolver {
     /// резолвер под замком). Семантика идентична билдеру).
     pub fn set_fakeip(&mut self, engine: crate::fakeip::FakeIpEngine) {
         self.fakeip = Some(engine);
+    }
+
+    /// AUD-T2-14: мутабельная поверхность таблицы IP→домен (та же
+    /// дисциплина, что у [`Self::set_fakeip`]: recovery-ребинд
+    /// переносит ЖИВУЮ таблицу через пересборку пары — паритет
+    /// `PatchFrom` enhancer.go:138-141).
+    pub fn set_host_mapping(&mut self, mapping: HostMapping) {
+        self.mapping = Some(mapping);
     }
 
     /// The attached Fake-IP engine (этап 12, срез 12-15 — retention
@@ -324,7 +353,12 @@ impl OrchestratedResolver {
     /// октетами адреса»; `_`-ветка теперь защитная (достижима лишь
     /// при прямом вызове в обход гейта) и пуста — некорректная
     /// форма хуже пустой.
-    fn synthetic_hosts(&self, name: &str, qtype: Qtype, ips: &[std::net::IpAddr]) -> DnsResponse {
+    fn synthetic_hosts(
+        &mut self,
+        name: &str,
+        qtype: Qtype,
+        ips: &[std::net::IpAddr],
+    ) -> DnsResponse {
         let answers = match qtype {
             Qtype::A => ips
                 .iter()
@@ -354,17 +388,92 @@ impl OrchestratedResolver {
             // отсекает не-IP qtype раньше.
             _ => Vec::new(),
         };
-        DnsResponse {
+        let resp = DnsResponse {
             id: 0,
             rcode: 0,
             truncated: false,
             answers,
+        };
+        // AUD-T2-14: hosts-слой ПИШЕТ в таблицу ip→host (паритет
+        // `withHosts` — middleware.go:64-66,72-74: TTL записи = 10;
+        // гейта глобального unicast НЕТ — приватные hosts-записи в
+        // таблице живут, паритет).
+        self.record_mapping(&resp, name, false);
+        resp
+    }
+
+    /// AUD-T2-14 (DNS-03 Redir-Host паритет `withMapping` —
+    /// `dns/middleware.go:99-147`): выучить IP→домен из принятого
+    /// ответа — каждый A/AAAA-ответ пишет `ip → name` с TTL записи
+    /// (минимум 1 секунда — middleware.go:137-139).
+    ///
+    /// `global_only` — гейт ГЛОБАЛЬНОГО UNICAST-а по пути ЗАПИСИ
+    /// (паритет: `withMapping` проверяет `IsGlobalUnicast` —
+    /// middleware.go:132-134; `withHosts` НЕ проверяет —
+    /// middleware.go:64-66): сетевой путь — `true` (приватные
+    /// адреса в таблицу не попадают), hosts-путь — `false`
+    /// (приватные hosts-записи в таблице ЖИВУТ, паритет).
+    /// Классификатор — `rebind::is_private_addr` (DNS-06,
+    /// стабильный): строгий комплемент ≈ Go `IsGlobalUnicast`
+    /// (IANA special-purpose регистр); `IpAddr::is_global` —
+    /// нестабилен (недоступен на MSRV).
+    ///
+    /// Граница (документировано): запись сетевого пути — на
+    /// ПОЗИТИВНОМ пути [`Self::accept_response`]; негативные
+    /// ответы (NXDOMAIN/NODATA) секций ответов не несут — запись
+    /// была бы no-op. Гейт `global_only` сетевого пути —
+    /// defense-in-depth за DNS-06 rebinding guard (приватный
+    /// ответ для имени отклоняется РАНО — до записи).
+    /// Таблица отсутствует (режим normal) — no-op.
+    fn record_mapping(&mut self, resp: &DnsResponse, name: &str, global_only: bool) {
+        let Some(mapping) = self.mapping.as_mut() else {
+            return;
+        };
+        for record in &resp.answers {
+            let ip = match record.data {
+                wire::RecordData::A(v4) => std::net::IpAddr::V4(v4),
+                wire::RecordData::Aaaa(v6) => std::net::IpAddr::V6(v6),
+                _ => continue,
+            };
+            if !global_only || !crate::rebind::is_private_addr(ip) {
+                mapping.set(ip, name, record.ttl);
+            }
         }
     }
 
     /// Reverse lookup: fake IP → original name (routing layer input).
     pub fn fake_reverse(&self, ip: std::net::IpAddr) -> Option<String> {
         self.fakeip.as_ref()?.reverse(ip)
+    }
+
+    /// AUD-T2-14 (DNS-03): поиск имени по IP для хост-фида — паритет
+    /// `ResolverEnhancer.FindHostByIP` (enhancer.go:92-112): СНАЧАЛА
+    /// таблица fake-IP (синтетические адреса), затем выученная
+    /// таблица реальных IP→домен (чтение туннельным хост-фидом —
+    /// паритет `tunnel.go:299`). Имена НИКОГДА не выдумываются: в
+    /// таблице живут только записи, выученные из реальных DNS-
+    /// ответов и hosts-слоя.
+    pub fn host_for(&mut self, ip: std::net::IpAddr) -> Option<String> {
+        if let Some(name) = self.fakeip.as_ref().and_then(|engine| engine.reverse(ip)) {
+            return Some(name);
+        }
+        self.mapping.as_mut().and_then(|mapping| mapping.get(ip))
+    }
+
+    /// AUD-T2-14: таблица IP→домен (наблюдаемость/тестовый хук —
+    /// `None` в режиме normal, паритет `NewEnhancer`
+    /// enhancer.go:180-192).
+    #[must_use]
+    pub fn host_mapping(&self) -> Option<&HostMapping> {
+        self.mapping.as_ref()
+    }
+
+    /// AUD-T2-14: мутабельный доступ к таблице IP→домен (поверхность
+    /// очистки/тестовые сценарии — та же дисциплина, что у
+    /// [`Self::fakeip_engine`]).
+    #[must_use]
+    pub fn host_mapping_mut(&mut self) -> Option<&mut HostMapping> {
+        self.mapping.as_mut()
     }
 
     /// Purge expired answer-cache entries (11-2c separate cleaning):
@@ -1069,6 +1178,12 @@ impl OrchestratedResolver {
                 }
             }
             self.cache.put(name, qtype, resp.clone());
+            // AUD-T2-14: реальный ответ ПИШЕТ в таблицу IP→домен
+            // (паритет `withMapping` — middleware.go:99-147):
+            // выученное имя читает туннельный хост-фид
+            // ([`Self::host_for`]) — редирект-хост-режим
+            // восстанавливает домен IP-потока БЕЗ сниффера.
+            self.record_mapping(&resp, name, true);
             return Some(resp);
         }
         // AUD-T2-06 fix (DNS-04 parity): authoritative NEGATIVE answers
@@ -1694,6 +1809,14 @@ mod tests {
     /// — полный A-ответ 93.184.216.34 (TTL 60); ID + вопрос эхо
     /// (гейты оркестратора).
     fn udp_responder() -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        udp_responder_with(std::net::Ipv4Addr::new(93, 184, 216, 34))
+    }
+
+    /// Вариант с произвольным ответным адресом (гейт глобального
+    /// unicast — сцены приватных ответов AUD-T2-14).
+    fn udp_responder_with(
+        answer_ip: std::net::Ipv4Addr,
+    ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
         let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
         let addr = sock.local_addr().expect("addr");
         let handle = std::thread::spawn(move || {
@@ -1719,7 +1842,7 @@ mod tests {
                 resp.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
                 resp.extend_from_slice(&60u32.to_be_bytes());
                 resp.extend_from_slice(&4u16.to_be_bytes());
-                resp.extend_from_slice(&[93, 184, 216, 34]);
+                resp.extend_from_slice(&answer_ip.octets());
                 let _ = sock.send_to(&resp, peer);
             }
         });
@@ -1827,6 +1950,120 @@ mod tests {
             }
             other => panic!("expected an A record: {other:?}"),
         }
+    }
+
+    // ---- AUD-T2-14: таблица IP→домен (DNS-03 Redir-Host) ----------
+
+    /// Plain-эндпоинт на живом loopback-респондере (сцены выучки).
+    fn loopback_endpoint(port: u16) -> ResolverEndpoint {
+        ResolverEndpoint {
+            kind: EndpointKind::Plain,
+            host: "127.0.0.1".to_owned(),
+            port: Some(port),
+            path: None,
+            group: None,
+            params: Default::default(),
+        }
+    }
+
+    #[test]
+    fn network_answers_learn_the_ip_domain_mapping() {
+        // Паритет `withMapping` (middleware.go:99-147): реальный
+        // A-ответ ВЫУЧИВАЕТ ip→имя; хост-фид читает его обратно
+        // ([`OrchestratedResolver::host_for`] — паритет
+        // `FindHostByIP`, tunnel.go:299): редирект-хост IP-поток
+        // получает домен БЕЗ сниффера.
+        let (addr, responder) = udp_responder();
+        let mut res = dead_resolver().with_host_mapping();
+        let plan = ResolutionPlan::Chain(
+            vec![loopback_endpoint(addr.port())],
+            vec![],
+            FallbackPolicy::Never,
+        );
+        res.resolve_entry(&plan, "learn.example", Qtype::A)
+            .expect("real answer");
+        responder.join().expect("responder");
+        assert_eq!(
+            res.host_for(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                93, 184, 216, 34
+            )))
+            .as_deref(),
+            Some("learn.example"),
+            "выученное имя извлекается"
+        );
+    }
+
+    #[test]
+    fn hosts_layer_writes_the_mapping_without_a_global_gate() {
+        // Паритет `withHosts` (middleware.go:64-66): hosts-записи
+        // ПИШУТ в таблицу БЕЗ гейта глобального unicast —
+        // приватный hosts-адрес живёт в таблице (внутренние имена
+        // легитимны — докс hosts-слоя).
+        let mut res = dead_resolver().with_host_mapping();
+        let global = std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34));
+        let private = std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 5));
+        let plan = ResolutionPlan::Hosts(vec![global, private]);
+        res.resolve_entry(&plan, "internal.example", Qtype::A)
+            .expect("hosts answer");
+        assert_eq!(res.host_for(global).as_deref(), Some("internal.example"));
+        assert_eq!(
+            res.host_for(private).as_deref(),
+            Some("internal.example"),
+            "приватный hosts-адрес выучен (гейта нет — паритет)"
+        );
+    }
+
+    #[test]
+    fn fake_ip_synthetic_answers_do_not_learn() {
+        // Паритет цепочки (middleware.go:241-248): fake-ip-слой
+        // СРАБАТЫВАЕТ РАНЬШЕ withMapping — синтетический ответ
+        // fake-таблицу НЕ учит (обратный поиск обслуживает сама
+        // таблица — `host_for` читает ЕЁ первой).
+        let engine =
+            crate::fakeip::FakeIpEngine::new("198.18.0.1/16", &[], Some(Duration::from_secs(1)))
+                .expect("range");
+        let mut res = dead_resolver().with_fakeip(engine).with_host_mapping();
+        let plan = ResolutionPlan::Chain(vec![], vec![], FallbackPolicy::Never);
+        let resp = res
+            .resolve_entry(&plan, "front.example", Qtype::A)
+            .expect("fake answer");
+        let RecordData::A(fake) = resp.answers[0].data else {
+            panic!("expected a fake A record");
+        };
+        let fake = std::net::IpAddr::V4(fake);
+        // reverse читается из fake-таблицы (не из выученной).
+        assert_eq!(res.host_for(fake).as_deref(), Some("front.example"));
+        // Таблица выучки ПУСТА: синтетика её не засоряет.
+        assert_eq!(
+            res.host_mapping().map_or(0, |m| m.len()),
+            0,
+            "fake-синтетика не учит таблицу"
+        );
+    }
+
+    #[test]
+    fn without_the_mapping_table_reads_stay_nameless() {
+        // Режим normal (таблица не подключена — паритет
+        // `NewEnhancer` enhancer.go:180-192): запись — no-op,
+        // чтение — `None` (имена не выдумываются).
+        let (addr, responder) = udp_responder();
+        let mut res = dead_resolver();
+        let plan = ResolutionPlan::Chain(
+            vec![loopback_endpoint(addr.port())],
+            vec![],
+            FallbackPolicy::Never,
+        );
+        res.resolve_entry(&plan, "plain.example", Qtype::A)
+            .expect("real answer");
+        responder.join().expect("responder");
+        assert!(res.host_mapping().is_none(), "таблица не подключена");
+        assert_eq!(
+            res.host_for(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                93, 184, 216, 34
+            ))),
+            None,
+            "чтение без таблицы — честно `None`"
+        );
     }
 
     #[test]

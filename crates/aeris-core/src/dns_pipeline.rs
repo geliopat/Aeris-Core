@@ -328,12 +328,15 @@ pub trait DirectTargetResolver: Send + Sync {
     fn resolve_direct(&self, host: &str) -> std::io::Result<IpAddr>;
 }
 
-/// The production feed adapter over the fake-ip table (стадия 4,
-/// срез 12-14-ii: адаптер едет через ОБЩИЙ реле-слот — ЕДИНСТВЕННЫЙ
-/// инстанс резолвера живого объёма; таблица fake-IP НЕ расходится:
-/// реле аллоцирует, фид читает обратно — [`DnsRelaySlot::fake_reverse`]).
-/// Outside fake-ip mode the table is absent and every answer is
-/// `None` — the domain is never invented (the redir-host pin).
+/// The production feed adapter (стадия 4, срез 12-14-ii: адаптер едет
+/// через ОБЩИЙ реле-слот — ЕДИНСТВЕННЫЙ инстанс резолвера живого
+/// объёма; таблицы НЕ расходятся: реле аллоцирует, фид читает
+/// обратно — [`DnsRelaySlot::host_for`]: СНАЧАЛА таблица fake-IP,
+/// затем выученная таблица реальных IP→домен — AUD-T2-14, паритет
+/// `FindHostByIP` enhancer.go:92-112). Имена НИКОГДА не
+/// выдумываются: в таблицах живут только записи, выученные из
+/// реальных DNS-ответов и hosts-слоя (редирект-хост пин
+/// сохраняется во всех режимах).
 #[derive(Clone)]
 pub struct ResolverHostLookup {
     slot: DnsRelaySlot,
@@ -350,7 +353,7 @@ impl ResolverHostLookup {
 
 impl DnsHostLookup for ResolverHostLookup {
     fn host_for(&self, ip: IpAddr) -> Option<String> {
-        self.slot.fake_reverse(ip)
+        self.slot.host_for(ip)
     }
 }
 
@@ -519,9 +522,11 @@ mod tests {
     use crate::dns_relay::RelayResolver;
     use crate::dns_runtime::build_resolver;
     use aeris_dns::{
-        BootstrapResolver, DnsCache, DnsPolicy, FakeIpEngine, OrchestratorError, Qtype,
+        BootstrapResolver, DnsCache, DnsPolicy, FakeIpEngine, HostValue, OrchestratorError, Qtype,
         RawDnsConfig, RecordData, TlsConfigProvider,
     };
+    use std::collections::HashMap;
+    use std::net::Ipv4Addr;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -663,10 +668,12 @@ mod tests {
 
     #[test]
     fn redir_host_lookup_never_invents_a_domain() {
-        // The reference redir-host keeps Host == "" without the
-        // mapping layer (tunnel.go needLookupIP/MappingEnabled —
-        // D-38: the sniffer rides 11-3): the Aeris adapter answers
-        // None — the pipeline never invents a domain.
+        // The reference redir-host keeps Host == "" WITHOUT a learned
+        // mapping entry (tunnel.go needLookupIP/MappingEnabled —
+        // D-38: the sniffer rides 11-3): НЕвыученный адрес
+        // остаётся безымянным — имя НИКОГДА не выдумывается.
+        // Извлечение ВЫУЧЕННОГО имени — сцена
+        // `redir_host_extracts_a_learned_domain` (AUD-T2-14).
         let raw = RawDnsConfig::default(); // the reference redir-host default
         let adapter = build_relay_resolver(&raw, injections()).expect("build");
         let lookup = ResolverHostLookup::new(DnsRelaySlot::new(adapter));
@@ -676,6 +683,43 @@ mod tests {
             "redir-host answers no domain"
         );
         assert_eq!(lookup.host_for("203.0.113.2".parse().expect("ip")), None);
+    }
+
+    #[test]
+    fn redir_host_extracts_a_learned_domain() {
+        // AUD-T2-14 (DNS-03): редирект-хост даёт IP→домен по
+        // реальным DNS-ответам (паритет эталона: `withMapping`
+        // пишет таблицу — middleware.go:99-147; хост-фид читает —
+        // tunnel.go:299 `FindHostByIP`): IP-поток получает имя БЕЗ
+        // сниффера. Выучка — через hosts-слой (паритет `withHosts`:
+        // middleware.go:64-66, TTL записи 10).
+        let raw = RawDnsConfig {
+            hosts: HashMap::from([(
+                "host.test".to_owned(),
+                HostValue::Ips(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]),
+            )]),
+            ..RawDnsConfig::default()
+        };
+        let mut adapter = build_relay_resolver(&raw, injections()).expect("build");
+        // Живая выучка через полный порядок (hosts-план →
+        // синтетический ответ → запись таблицы).
+        adapter
+            .resolve("host.test", Qtype::A)
+            .expect("hosts answer");
+        let lookup = ResolverHostLookup::new(DnsRelaySlot::new(adapter));
+        assert_eq!(
+            lookup
+                .host_for(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)))
+                .as_deref(),
+            Some("host.test"),
+            "выученное имя извлекается"
+        );
+        // Неученый адрес остаётся безымянным (выдумки нет).
+        assert_eq!(
+            lookup.host_for("203.0.113.2".parse().expect("ip")),
+            None,
+            "a never-learned address stays nameless"
+        );
     }
 
     #[test]

@@ -738,9 +738,11 @@ pub enum DnsMode {
     Normal,
     /// `fake-ip` — synthetic fake-IP answers for unfiltered names.
     FakeIp,
-    /// `redir-host` (reference default) — real resolution; the fake-IP
-    /// ↔ real-IP mapping is applied at connection-metadata level
-    /// (tunnel wiring, stage 11), not inside this crate.
+    /// `redir-host` (reference default) — реальное разрешение; таблица
+    /// IP→домен ВЫУЧАЕТСЯ из реальных ответов внутри этого крейта
+    /// (AUD-T2-14 — паритет `dns/middleware.go:99-147` `withMapping`),
+    /// ПРИМЕНЕНИЕ — на уровне connection-metadata (туннельный хост-
+    /// фид читает `OrchestratedResolver::host_for`).
     #[default]
     RedirHost,
 }
