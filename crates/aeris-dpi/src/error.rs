@@ -93,6 +93,21 @@ pub enum DpiError {
     #[error("list file '{path}' is already registered in this collection")]
     ListFileDuplicate { path: String },
 
+    /// AUD-T5-08: один и тот же канонический файл списка зарегистрирован
+    /// под ДВУМЯ видами (hostlist и ipset) — конфликт ВИДИМ
+    /// (ARCHITECTURE:81 «конфликтующие записи видимы»). Молчаливое
+    /// переиспользование первого вида делало поиск второго вида
+    /// всегда промахом (вид хранилища определяется ПЕРВЫМ
+    /// регистрации); отказ fail-closed.
+    #[error(
+        "list file '{path}' is already registered as {existing}, cannot register as {requested}"
+    )]
+    ListKindConflict {
+        path: String,
+        existing: &'static str,
+        requested: &'static str,
+    },
+
     /// Slice 10b: reading or decompressing a list file failed
     /// (parity `AppendHostList`/`AppendIpset` I/O and zlib errors;
     /// gzip via flate2 — owner decision 27.12).
@@ -269,6 +284,18 @@ impl PartialEq for DpiError {
             (Self::ListFileDuplicate { path: p1 }, Self::ListFileDuplicate { path: p2 }) => {
                 p1 == p2
             }
+            (
+                Self::ListKindConflict {
+                    path: p1,
+                    existing: e1,
+                    requested: r1,
+                },
+                Self::ListKindConflict {
+                    path: p2,
+                    existing: e2,
+                    requested: r2,
+                },
+            ) => p1 == p2 && e1 == e2 && r1 == r2,
             (Self::ListFileRead { path: p1, .. }, Self::ListFileRead { path: p2, .. }) => p1 == p2,
             (
                 Self::BlobFileUnreadable {

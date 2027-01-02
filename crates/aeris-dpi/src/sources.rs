@@ -275,7 +275,8 @@ impl ListFile {
             }
             ListContent::Ipset(_) => {
                 // unreachable through the registry API (auto lists are
-                // hostlists); defensive.
+                // hostlists; кросс-видовая регистрация пути отвергается
+                // `ListKindConflict` — AUD-T5-08); defensive.
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     "auto hostlist append on a non-hostlist content",
@@ -296,6 +297,14 @@ impl ListKind {
         match content {
             ListContent::Hostlist(_) => ListKind::Hostlist,
             ListContent::Ipset(_) => ListKind::Ipset,
+        }
+    }
+
+    /// The diagnostic spelling (AUD-T5-08 — the kind-conflict error).
+    fn as_str(&self) -> &'static str {
+        match self {
+            ListKind::Hostlist => "hostlist",
+            ListKind::Ipset => "ipset",
         }
     }
 }
@@ -380,6 +389,8 @@ impl RegisteredList {
             Source::File(shared) => match &*shared.snapshot() {
                 ListContent::Hostlist(pool) => pool.search(host, no_match_subdomains),
                 // kind mismatch cannot happen through the registry API
+                // (AUD-T5-08: кросс-видовая регистрация того же пути
+                // отвергается `ListKindConflict` на регистрации).
                 ListContent::Ipset(_) => HostlistSearch::NoMatch,
             },
             Source::InlineHostlist(pool) => pool.search(host, no_match_subdomains),
@@ -429,7 +440,23 @@ impl ListRegistry {
         let probe =
             fs::canonicalize(path).map_err(|_| DpiError::ListFileInaccessible(path.to_owned()))?;
         let shared = match self.files.entry(probe) {
-            std::collections::hash_map::Entry::Occupied(o) => o.get().clone(),
+            std::collections::hash_map::Entry::Occupied(o) => {
+                // AUD-T5-08: кросс-видовая регистрация того же
+                // канонического пути ОТКЛОНЯЕТСЯ явно — молчаливое
+                // переиспользование первого вида оставляло поиск
+                // второго вида вечным промахом (вид хранилища
+                // определяется ПЕРВОЙ загрузкой). ARCHITECTURE:81:
+                // «конфликтующие записи видимы».
+                let existing_kind = ListKind::from_content(&o.get().snapshot());
+                if existing_kind != kind {
+                    return Err(DpiError::ListKindConflict {
+                        path: path.to_owned(),
+                        existing: existing_kind.as_str(),
+                        requested: kind.as_str(),
+                    });
+                }
+                o.get().clone()
+            }
             std::collections::hash_map::Entry::Vacant(v) => {
                 let file = ListFile::load(kind, path, origin)?;
                 let canonical = file.canonical_path.clone();
@@ -1102,6 +1129,88 @@ mod tests {
             false,
         );
         assert!(matches!(err, Err(DpiError::ListFileInaccessible(_))));
+    }
+
+    /// AUD-T5-08 регрессия: кросс-видовая регистрация ОДНОГО
+    /// канонического пути явно отклоняется (ARCHITECTURE:81
+    /// «конфликтующие записи видимы»). До фикса: вторая регистрация
+    /// молча переиспользовала первый вид, а поиск второго вида
+    /// всегда промахивался (вид хранилища определяется ПЕРВОЙ
+    /// загрузкой).
+    #[test]
+    fn cross_kind_registration_of_one_path_is_rejected() {
+        let dir = temp_dir("kind-conflict");
+        let path = dir.join("dual.txt");
+        write_list(&path, "example.com\n");
+        let mut reg = ListRegistry::new();
+        // 1. hostlist — успех; поиск жив.
+        let hl = reg
+            .register(
+                ListKind::Hostlist,
+                path.to_str().unwrap(),
+                Origin::Distribution,
+                false,
+            )
+            .unwrap();
+        assert!(hostlist_check(&[hl], &[], "example.com", false).matched);
+        // 2. ТОТ ЖЕ путь как ipset — явный отказ (полям — сверка).
+        let err = reg.register(
+            ListKind::Ipset,
+            path.to_str().unwrap(),
+            Origin::Distribution,
+            false,
+        );
+        assert!(
+            matches!(err, Err(DpiError::ListKindConflict { .. })),
+            "ожидался явный отказ кросс-видовой регистрации"
+        );
+        if let Err(DpiError::ListKindConflict {
+            path: p,
+            existing,
+            requested,
+        }) = &err
+        {
+            assert_eq!(p, path.to_str().unwrap());
+            assert_eq!(*existing, "hostlist");
+            assert_eq!(*requested, "ipset");
+        }
+        // 3. Первый вид жив (отказ ничего не тронул); повторная
+        //    одноименная регистрация — дедуп (успех).
+        let hl2 = reg
+            .register(
+                ListKind::Hostlist,
+                path.to_str().unwrap(),
+                Origin::Distribution,
+                false,
+            )
+            .unwrap();
+        assert!(hostlist_check(&[hl2], &[], "example.com", false).matched);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// AUD-T5-08 — ОБРАТНОЕ направление (ipset → hostlist): симметрия
+    /// гейта.
+    #[test]
+    fn cross_kind_registration_ipset_first_is_rejected() {
+        let dir = temp_dir("kind-conflict-rev");
+        let path = dir.join("dual-rev.txt");
+        write_list(&path, "10.0.0.0/8\n");
+        let mut reg = ListRegistry::new();
+        reg.register(
+            ListKind::Ipset,
+            path.to_str().unwrap(),
+            Origin::Distribution,
+            false,
+        )
+        .unwrap();
+        let err = reg.register(
+            ListKind::Hostlist,
+            path.to_str().unwrap(),
+            Origin::Distribution,
+            false,
+        );
+        assert!(matches!(err, Err(DpiError::ListKindConflict { .. })));
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
