@@ -22,6 +22,10 @@
 //!      lives in the [`RuntimeHost`](crate::runtime_host) (12-6a), and
 //!      the status wire shape does not change (PROJECT decision 4 —
 //!      observability without a contract change);
+//!    - `wg.status` → `{ legs: [] }` — the honest empty legs list
+//!      (AUD-T7-06: A маршрутизирует lifecycle-методы на B наравне
+//!      с прочими; шов рантайма беззначенно пуст до живой проводки
+//!      12-17-iv — контракт §8.1; никогда не выдуманное состояние);
 //!    - `core.config.sync` → the service pushes its current config
 //!      snapshot (`{ generation, config }`); the host parses + gates
 //!      it (fail-closed standalone) and answers `{ applied_generation }`
@@ -352,6 +356,8 @@ fn forward_tun_document(host: &RuntimeHost, direction: &TunDirectionHandle) {
 /// The worker's documented command subset (the contract §4/§8
 /// discipline: nothing outside this list executes — `UnknownMethod`).
 /// `core.ping`/`status.get`/`core.shutdown` take no params;
+/// `wg.status` takes an empty object (AUD-T7-06 — strict, like the
+/// standalone branch) and answers the honest empty legs list;
 /// `core.config.sync` carries `{ generation, config }` (12-6a).
 fn dispatch_command(
     host: &RuntimeHost,
@@ -364,6 +370,28 @@ fn dispatch_command(
             "time_utc": rfc3339_utc(unix_secs_now()),
         })),
         methods::STATUS_GET => Ok(worker_status(tun)),
+        methods::WG_STATUS => {
+            // AUD-T7-06: A маршрутизирует `wg.status` на B наравне с
+            // lifecycle-методами (контракт §8.1 — шов рантайма
+            // `RuntimeStatus::wg_legs` беззначенно пуст до живой
+            // проводки 12-17-iv); честный ответ — ПУСТОЙ список ног,
+            // никогда не выдуманное состояние. Params — строго пустой
+            // объект (паритет standalone-ветки `dispatch::wg_status`:
+            // A пересылает params как есть, строгость — на исполнителе).
+            let obj = params.as_object().ok_or_else(|| {
+                IpcError::new(
+                    ErrorCode::InvalidParams,
+                    "wg.status: params must be an object",
+                )
+            })?;
+            if !obj.is_empty() {
+                return Err(IpcError::new(
+                    ErrorCode::InvalidParams,
+                    "wg.status: unknown parameter",
+                ));
+            }
+            Ok(serde_json::json!({ "legs": [] }))
+        }
         CORE_CONFIG_SYNC_METHOD => {
             let generation = params
                 .get("generation")
@@ -651,6 +679,32 @@ mod tests {
             let error = dispatch_command(&host, method, &serde_json::json!({}), None)
                 .expect_err("must reject");
             assert_eq!(error.code, ErrorCode::UnknownMethod, "{method}");
+        }
+    }
+
+    /// AUD-T7-06: A пересылает `wg.status` на B — воркер исполняет
+    /// метод и отвечает ЧЕСТНЫМ пустым списком ног (шов рантайма
+    /// беззначенно пуст до живой проводки 12-17-iv — контракт §8.1),
+    /// НЕ `UnknownMethod`. Params — строго пустой объект (паритет
+    /// standalone-ветки `dispatch::wg_status`).
+    #[test]
+    fn wg_status_answers_the_honest_empty_legs_list() {
+        let host = RuntimeHost::new();
+        assert_eq!(
+            dispatch_command(&host, methods::WG_STATUS, &serde_json::json!({}), None)
+                .expect("wg.status"),
+            serde_json::json!({ "legs": [] })
+        );
+        // Строгая форма params: не-объект или любое поле —
+        // InvalidParams (как standalone-ветка).
+        for params in [
+            serde_json::json!(null),
+            serde_json::json!(5),
+            serde_json::json!({ "legs": [] }),
+        ] {
+            let error = dispatch_command(&host, methods::WG_STATUS, &params, None)
+                .expect_err("bad params reject");
+            assert_eq!(error.code, ErrorCode::InvalidParams, "{params}");
         }
     }
 
