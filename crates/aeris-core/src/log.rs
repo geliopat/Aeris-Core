@@ -169,16 +169,22 @@ pub fn default_redact(message: &str) -> String {
         }
         // Начало URL: ищем "://" и обрабатываем query-часть.
         if message[i..].starts_with("://") {
-            // Найди конец URL (пробел/конец/кавычка).
+            // AUD-T6-06: конец URL — ПЕРВЫЙ разделитель ВПЕРЁД
+            // (пробел/конец/кавычка), а не «до конца сообщения с
+            // обратным тримом хвоста»: старый скан брал весь
+            // остаток одним URL — второй URL в сообщении попадал в
+            // значение query первого (`?token=…` второго читалось
+            // как часть значения `?q=…` первого и оставался в
+            // строке — секрет не маскировался).
             let start = i;
-            let mut end = bytes.len();
-            while end > start {
-                let c = bytes[end - 1];
-                if c == b' ' || c == b'\n' || c == b'\r' || c == b'"' || c == b'\'' || c == b')' {
-                    end -= 1;
-                } else {
-                    break;
-                }
+            let mut end = i + "://".len();
+            while end < bytes.len() && !matches!(bytes[end], b' ' | b'\n' | b'\r' | b'"' | b'\'') {
+                end += 1;
+            }
+            // Закрывающие скобки — тот же класс хвостовых
+            // разделителей, что и в старом скане.
+            while end > start + "://".len() && bytes[end - 1] == b')' {
+                end -= 1;
             }
             let url = &message[start..end];
             out.push_str(&redact_url_query(url));
@@ -573,5 +579,24 @@ mod tests {
         // Обычный текст не изменяется (детерминизм).
         let plain = "обычное сообщение 42";
         assert_eq!(default_redact(plain), plain);
+    }
+
+    #[test]
+    fn the_default_redactor_masks_every_url_in_one_message() {
+        // AUD-T6-06 (OBS-01): два URL в одном сообщении. Старый
+        // скан брал остаток после первого `://` ОДНИМ URL:
+        // `?token=…` второго попадал в значение параметра `q`
+        // первого (несекретного) и оставался в строке.
+        let redacted = default_redact("https://one.invalid/?q=1 https://two.invalid/?token=TWO");
+        assert_eq!(
+            redacted,
+            "https://one.invalid/?q=1 https://two.invalid/?token=[REDACTED]"
+        );
+        // Скобки — хвостовой разделитель того же класса.
+        let redacted = default_redact("(https://x.invalid/?token=SEC)");
+        assert_eq!(redacted, "(https://x.invalid/?token=[REDACTED])");
+        // Секретный параметр + хвостовой текст после URL.
+        let redacted = default_redact("link: https://y.invalid/?key=K ok");
+        assert_eq!(redacted, "link: https://y.invalid/?key=[REDACTED] ok");
     }
 }
