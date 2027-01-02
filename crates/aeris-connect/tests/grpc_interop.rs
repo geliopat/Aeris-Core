@@ -226,7 +226,7 @@ fn test_cert(dir: &Path) -> CertificateDer<'static> {
 #[tokio::test]
 async fn vless_grpc_against_real_xray() {
     let Ok(bin) = std::env::var("AERIS_XRAY_BIN") else {
-        eprintln!("SKIPPED: AERIS_XRAY_BIN not set; run tools/run-xray-interop.ps1");
+        eprintln!("skip: AERIS_XRAY_BIN not set; run tools/run-xray-interop.ps1");
         return;
     };
     let dir = temp_dir();
@@ -306,7 +306,7 @@ async fn vless_grpc_against_real_xray() {
 #[tokio::test]
 async fn vmess_grpc_against_real_xray() {
     let Ok(bin) = std::env::var("AERIS_XRAY_BIN") else {
-        eprintln!("SKIPPED: AERIS_XRAY_BIN not set; run tools/run-xray-interop.ps1");
+        eprintln!("skip: AERIS_XRAY_BIN not set; run tools/run-xray-interop.ps1");
         return;
     };
     let dir = temp_dir();
@@ -387,7 +387,7 @@ async fn vmess_grpc_against_real_xray() {
 #[tokio::test]
 async fn trojan_grpc_against_real_xray() {
     let Ok(bin) = std::env::var("AERIS_XRAY_BIN") else {
-        eprintln!("SKIPPED: AERIS_XRAY_BIN not set; run tools/run-xray-interop.ps1");
+        eprintln!("skip: AERIS_XRAY_BIN not set; run tools/run-xray-interop.ps1");
         return;
     };
     let dir = temp_dir();
@@ -467,7 +467,7 @@ async fn trojan_grpc_against_real_xray() {
 #[tokio::test]
 async fn vless_grpc_custom_service_name_via_opts() {
     let Ok(bin) = std::env::var("AERIS_XRAY_BIN") else {
-        eprintln!("SKIPPED: AERIS_XRAY_BIN not set; run tools/run-xray-interop.ps1");
+        eprintln!("skip: AERIS_XRAY_BIN not set; run tools/run-xray-interop.ps1");
         return;
     };
     let dir = temp_dir();
@@ -557,7 +557,7 @@ async fn vless_grpc_custom_service_name_via_opts() {
 #[tokio::test]
 async fn vless_grpc_large_payload_flow_control() {
     let Ok(bin) = std::env::var("AERIS_XRAY_BIN") else {
-        eprintln!("SKIPPED: AERIS_XRAY_BIN not set; run tools/run-xray-interop.ps1");
+        eprintln!("skip: AERIS_XRAY_BIN not set; run tools/run-xray-interop.ps1");
         return;
     };
     let dir = temp_dir();

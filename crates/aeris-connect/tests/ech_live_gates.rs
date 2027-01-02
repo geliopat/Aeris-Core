@@ -160,7 +160,7 @@ fn gated() -> bool {
     if std::env::var("AERIS_ECH_STAND").is_ok() {
         true
     } else {
-        eprintln!("SKIPPED: AERIS_ECH_STAND not set");
+        eprintln!("skip: AERIS_ECH_STAND not set");
         false
     }
 }

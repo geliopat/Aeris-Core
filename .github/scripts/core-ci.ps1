@@ -115,8 +115,14 @@ try {
         foreach ($line in $testOutput) {
             if ($line -match 'test result:.*?(\d+) ignored') { $ignored += [int]$Matches[1] }
         }
+        # AUD-T8-01: маркерное семейство шире одного «skip:» — стенды
+        # исторически печатали также «SKIPPED:»/«skipped:»/«... skipped»
+        # (основной маркер «skip:» задокументирован TESTING.md §1.1).
+        # Регулярка ловит ВСЁ семейство: честная сводка не теряет
+        # самопропуски ни в одном написании (иначе — «none detected»
+        # при реально самоскипнувшихся гейтах).
         $skipLines = @($testOutput |
-            Where-Object { $_ -match '(?i)\bskip:' } |
+            Where-Object { $_ -match '(?i)\bskip(?:ped)?\b' } |
             ForEach-Object { $_.Trim() } |
             Sort-Object -Unique)
         '' | Add-Content -Encoding utf8 $env:GITHUB_STEP_SUMMARY

@@ -15,7 +15,7 @@ async fn live_eip_through_xhttp_reality_tunnel() {
         .ok()
         .filter(|p| !p.is_empty())
     else {
-        eprintln!("AERIS_LIVE_CONFIG unset - live eip test skipped");
+        eprintln!("skip: AERIS_LIVE_CONFIG unset (live eip test skipped)");
         return;
     };
     let source = std::fs::read_to_string(&path).expect("read live config");
