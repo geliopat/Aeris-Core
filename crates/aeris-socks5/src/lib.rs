@@ -46,7 +46,9 @@
 //!   bytes outside printable ASCII (`0x21..=0x7E`) and empty domains -
 //!   such hosts are malformed on every reference server anyway.
 //! * **IPv6 unspecified bind**: mirrored from the reference adapter
-//!   (`bindUDPAddr.IP.IsUnspecified()`): see [`udp::bind_socket_addr`].
+//!   (`bindUDPAddr.IP.IsUnspecified()`): see [`udp::relay_destination`];
+//!   семейство привязки relay-сокета — [`udp::relay_bind_address`]
+//!   (AUD-T3A-05).
 //!
 //! # Out of scope (documented, паритет-фоллоу-ауты)
 //!
@@ -61,7 +63,7 @@ mod udp;
 mod wire;
 
 pub use tcp::{Socks5User, handshake_connect, handshake_udp_associate};
-pub use udp::relay_destination;
+pub use udp::{relay_bind_address, relay_destination};
 pub use wire::{MAX_AUTH_LEN, MAX_DOMAIN_LEN, Socks5Address, decode_udp_packet, encode_udp_packet};
 
 /// Stable error classification for fail-closed handling.

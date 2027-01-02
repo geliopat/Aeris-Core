@@ -37,7 +37,10 @@
 //!   level where each `ListenPacketContext` call is one association).
 //! * **UDP socket interface binding**: the reference binds the association
 //!   socket through the dialer socket policy (interface-name/routing-mark
-//!   from `BasicOption`); Aeris binds `0.0.0.0:0` (ephemeral) - the node
+//!   from `BasicOption`); the family follows the DESTINATION (AUD-T3A-05:
+//!   [`aeris_socks5::relay_bind_address`] — v6-назначение → `[::]:0`,
+//!   v4-назначение → `0.0.0.0:0`; паритет `dialer.ListenPacket` @
+//!   `dialer.go:79-86` — выбор семейства по адресу relay); the node
 //!   interface policy for the UDP socket is a паритет-фоллоу-аут (the TCP
 //!   control channel honours the full dial options via `connect_node`).
 //! * **Reply validation**: the codec rejects non-zero `REP`/bad `VER`
@@ -504,7 +507,11 @@ async fn connect_socks5_udp_with_budget(
     // Локальный сокет ассоциации: привязка "" (любой адрес, эфемерный
     // порт — паритет mihomo `ListenPacket(ctx, "udp", "", ...)`;
     // interface-привязка UDP-сокета — фоллоу-аут, модуль-док).
-    let relay = tokio::net::UdpSocket::bind("0.0.0.0:0")
+    // AUD-T3A-05: семейство привязки = семейство НАЗНАЧЕНИЯ (паритет
+    // `dialer.ListenPacket` @ dialer.go:79-86 — выбор семейства по
+    // адресу relay; жёсткий v4-wildcard ломал IPv6 BND.ADDR:
+    // `send_to` из v4-сокета на v6-адрес отказывает).
+    let relay = tokio::net::UdpSocket::bind(aeris_socks5::relay_bind_address(dest))
         .await
         .map_err(|err| {
             ConnectError::Transport(aeris_transport::Error::Io(
@@ -627,6 +634,7 @@ impl Socks5UdpRecvHalf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
 
     fn base() -> serde_json::Value {
         serde_json::json!({
@@ -843,5 +851,101 @@ mod tests {
             start.elapsed()
         );
         holder.abort();
+    }
+
+    /// AUD-T3A-05 регрессия: ASSOCIATE-ответ с конкретным IPv6
+    /// BND.ADDR — привязка relay-сокета СЛЕДУЕТ за семейством
+    /// назначения (IPv6), а не жёсткому v4-wildcard. ДО фикса:
+    /// `send_to` на IPv6-назначение из v4-сокета отказывал
+    /// (несовпадение семейств `InterNetwork → InterNetworkV6`).
+    #[tokio::test]
+    async fn udp_associate_binds_the_family_of_the_reply() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (mut stream, _peer) = listener.accept().await.expect("accept");
+            // Greeting: клиент предлагает `05 01 00` (метод NONE).
+            let mut greeting = [0u8; 3];
+            stream.read_exact(&mut greeting).await.expect("greeting");
+            stream.write_all(&[5, 0]).await.expect("selection");
+            // ASSOCIATE-запрос: `05 03 00` + ATYP 01 + 0.0.0.0 + порт 0.
+            let mut request = [0u8; 10];
+            stream.read_exact(&mut request).await.expect("request");
+            // Ответ: конкретный IPv6 BND.ADDR (подмены НЕ подлежит).
+            let mut v6 = [0u8; 16];
+            v6[0] = 0x20;
+            v6[1] = 0x01;
+            v6[2] = 0x0d;
+            v6[3] = 0xb8;
+            v6[15] = 0x01;
+            let mut reply = vec![5, 0, 0, 4];
+            reply.extend_from_slice(&v6);
+            reply.extend_from_slice(&9000u16.to_be_bytes());
+            stream.write_all(&reply).await.expect("reply");
+            // Control-канал держим открытым до конца теста.
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        });
+
+        let mut entry = base();
+        entry["server"] = serde_json::json!(addr.ip().to_string());
+        entry["port"] = serde_json::json!(addr.port());
+        entry["udp"] = serde_json::json!(true);
+        let spec = Socks5NodeSpec::from_proxy_json(&entry, target()).expect("spec");
+
+        let session =
+            connect_socks5_udp_with_budget(&spec, None, None, std::time::Duration::from_secs(5))
+                .await
+                .expect("ассоциация с IPv6-ответом");
+        // Назначение — IPv6 (конкретный ответ; подмены нет).
+        assert!(session.dest.is_ipv6(), "{:?}", session.dest);
+        // Привязка СЛЕДУЕТ за семейством назначения (AUD-T3A-05).
+        let local = session.relay.local_addr().expect("local addr");
+        assert!(local.is_ipv6(), "привязка IPv6: {local}");
+        server.abort();
+    }
+
+    /// AUD-T3A-05 (склейка с подменой): unspecified BND.ADDR
+    /// (`0.0.0.0:0`) подменяется серверным IPv4 (паритет
+    /// `resolveUDPAddr` IPv4Prefer) — назначение IPv4 → привязка
+    /// IPv4 (семейство СЛЕДУЕТ за итоговым назначением, а не за
+    /// сырым ответом).
+    #[tokio::test]
+    async fn udp_associate_unspecified_reply_binds_v4_for_v4_server() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (mut stream, _peer) = listener.accept().await.expect("accept");
+            let mut greeting = [0u8; 3];
+            stream.read_exact(&mut greeting).await.expect("greeting");
+            stream.write_all(&[5, 0]).await.expect("selection");
+            let mut request = [0u8; 10];
+            stream.read_exact(&mut request).await.expect("request");
+            // Ответ: unspecified IPv4 BND.ADDR (подменяется сервером).
+            let mut reply = vec![5, 0, 0, 1];
+            reply.extend_from_slice(&[0, 0, 0, 0]);
+            reply.extend_from_slice(&9000u16.to_be_bytes());
+            stream.write_all(&reply).await.expect("reply");
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        });
+
+        let mut entry = base();
+        entry["server"] = serde_json::json!(addr.ip().to_string());
+        entry["port"] = serde_json::json!(addr.port());
+        entry["udp"] = serde_json::json!(true);
+        let spec = Socks5NodeSpec::from_proxy_json(&entry, target()).expect("spec");
+
+        let session =
+            connect_socks5_udp_with_budget(&spec, None, None, std::time::Duration::from_secs(5))
+                .await
+                .expect("ассоциация с unspecified-ответом");
+        // Подмена: назначение — серверный IPv4 (литерал 127.0.0.1).
+        assert!(session.dest.is_ipv4(), "{:?}", session.dest);
+        let local = session.relay.local_addr().expect("local addr");
+        assert!(local.is_ipv4(), "привязка IPv4: {local}");
+        server.abort();
     }
 }

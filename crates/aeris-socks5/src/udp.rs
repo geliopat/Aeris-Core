@@ -10,7 +10,7 @@
 //! its own sockets (aeris-trojan layering discipline: codec crates never
 //! touch sockets); this module carries the pure destination rule.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use crate::wire::Socks5Address;
 use crate::{Error, ErrorKind, Result};
@@ -37,6 +37,28 @@ pub fn relay_destination(reply: &Socks5Address, server_ip: IpAddr) -> Result<Soc
         addr.set_ip(server_ip);
     }
     Ok(addr)
+}
+
+/// AUD-T3A-05: выбор семейства привязки relay-сокета ПО семейству
+/// НАЗНАЧЕНИЯ (паритет mihomo `component/dialer` `ListenPacket` @
+/// `dialer.go:79-86` — `listenConfig` получает rAddrPort ассоциации и
+/// выбирает семейство/интерфейс по адресу relay; `socks5.go:128-155` —
+/// привязка через dialer-политику, НЕ жёсткий v4-wildcard): `send_to`
+/// из IPv4-привязанного сокета на IPv6-назначение отказывает
+/// (детерминированная проверка типов `InterNetwork → InterNetworkV6` —
+/// трасса аудита), поэтому семейство привязки СЛЕДУЕТ за семейством
+/// итогового назначения (после подмены unspecified —
+/// [`relay_destination`]).
+///
+/// Wildcard + эфемерный порт сохраняются (паритет `ListenPacket("",
+/// ...)`); привязка интерфейса UDP-сокета — паритет-фоллоу-аут (док
+/// модуля `aeris-connect::socks5`).
+#[must_use]
+pub fn relay_bind_address(dest: SocketAddr) -> SocketAddr {
+    match dest {
+        SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+    }
 }
 
 #[cfg(test)]
@@ -73,5 +95,43 @@ mod tests {
                 .kind(),
             ErrorKind::InvalidBindAddress
         );
+    }
+
+    /// AUD-T3A-05: семейство привязки relay-сокета = семейство
+    /// назначения (IPv6-назначение требует IPv6-привязки —
+    /// `send_to` из v4-сокета на v6-адрес отказывает).
+    #[test]
+    fn bind_family_follows_the_destination() {
+        let v4: SocketAddr = "203.0.113.7:9000".parse().unwrap();
+        assert_eq!(
+            relay_bind_address(v4).to_string(),
+            "0.0.0.0:0",
+            "IPv4-назначение → IPv4-привязка"
+        );
+        let v6: SocketAddr = "[2001:db8::7]:9000".parse().unwrap();
+        assert_eq!(
+            relay_bind_address(v6).to_string(),
+            "[::]:0",
+            "IPv6-назначение требует IPv6-привязки"
+        );
+        // Wildcard + эфемерный порт — паритет `ListenPacket("", ...)`.
+        assert_eq!(relay_bind_address(v4).port(), 0);
+        assert_eq!(relay_bind_address(v6).port(), 0);
+    }
+
+    /// AUD-T3A-05 (склейка с подменой): unspecified `[::]`-ответ с
+    /// IPv4-сервером → назначение IPv4 → привязка IPv4 (семейство
+    /// СЛЕДУЕТ за итоговым назначением, а не за сырым ответом).
+    #[test]
+    fn bind_family_follows_the_substituted_destination() {
+        let reply = Socks5Address::parse("[::]:9000").unwrap();
+        let dest = relay_destination(&reply, IpAddr::V4([198, 51, 100, 1].into())).unwrap();
+        assert!(dest.is_ipv4());
+        assert_eq!(relay_bind_address(dest).to_string(), "0.0.0.0:0");
+        // Конкретный IPv6-ответ (НЕ unspecified) — подмены нет.
+        let reply = Socks5Address::parse("[2001:db8::7]:9000").unwrap();
+        let dest = relay_destination(&reply, IpAddr::V4([198, 51, 100, 1].into())).unwrap();
+        assert!(dest.is_ipv6());
+        assert_eq!(relay_bind_address(dest).to_string(), "[::]:0");
     }
 }

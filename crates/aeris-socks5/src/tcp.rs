@@ -106,7 +106,8 @@ where
 /// greeting -> optional auth -> ASSOCIATE request with an UNSPECIFIED
 /// IPv4 bind (`0.0.0.0:0`, reference `AddrFromStdAddrPort(IPv4Unspecified,
 /// 0)`) -> reply. Returns the server-bound UDP address; the caller turns
-/// it into a local bind via [`crate::udp::bind_socket_addr`].
+/// it into a local bind via [`crate::udp::relay_destination`] (назначение)
+/// + [`crate::udp::relay_bind_address`] (семейство привязки — AUD-T3A-05).
 pub async fn handshake_udp_associate<S>(
     stream: &mut S,
     user: Option<&Socks5User<'_>>,
