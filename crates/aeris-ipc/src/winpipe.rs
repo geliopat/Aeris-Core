@@ -44,7 +44,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, ImpersonateNamedPipeClient,
-    PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE, PIPE_WAIT, SetNamedPipeHandleState,
+    PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE, PIPE_WAIT, PeekNamedPipe, SetNamedPipeHandleState,
 };
 use windows_sys::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
 use windows_sys::Win32::System::Threading::{
@@ -650,6 +650,12 @@ pub fn accept_connection(pipe: &ServerPipe, shutdown: &AtomicBool) -> Result<(),
     Ok(())
 }
 
+/// Poll interval inside a bounded wait ([`ClientPipe::read_frame_deadline`],
+/// AUD-T6-03). Internal technical choice (D-26): the deadline itself is
+/// the contract's (5 s handshake); the poll granularity only bounds the
+/// overshoot.
+const DEADLINE_POLL: Duration = Duration::from_millis(50);
+
 /// A connected client pipe. Writes must be serialized by the caller (the
 /// library client does so internally).
 pub struct ClientPipe {
@@ -695,6 +701,52 @@ impl ClientPipe {
         }
         // Keep the reusable buffer at full size; slice out only what was read.
         ReadOutcome::Frame(buffer[..read as usize].to_vec())
+    }
+
+    /// Blocking read of exactly one message-mode frame with a BOUNDED
+    /// wait (AUD-T6-03, contract §6 — «клиент … не рвёт соединение
+    /// автоматически, кроме зависшего handshake (5 с)»). Availability
+    /// is polled with `PeekNamedPipe` (message mode: the next-message
+    /// size, 0 while none is pending); no overlapped I/O — the
+    /// skeleton client stays single-threaded blocking. A deadline
+    /// expiry surfaces as `ReadOutcome::Error` with
+    /// [`ErrorCode::Timeout`] (the contract code); a peer disconnect
+    /// during the wait classifies exactly like [`ClientPipe::read_frame`].
+    pub fn read_frame_deadline(&self, timeout: Duration) -> ReadOutcome {
+        if self.is_closed() {
+            return ReadOutcome::Closed;
+        }
+        let start = Instant::now();
+        loop {
+            let mut available = 0u32;
+            // SAFETY: `PeekNamedPipe` with a null buffer writes only the
+            // availability counters (all pointers null except the
+            // available-bytes output); the handle is live until Drop
+            // closes it, and the call is synchronous (no OVERLAPPED).
+            let ok = unsafe {
+                PeekNamedPipe(
+                    self.handle,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut available,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == FALSE {
+                return classify_pipe_error(map_last_error());
+            }
+            if available > 0 {
+                return self.read_frame();
+            }
+            if start.elapsed() >= timeout {
+                return ReadOutcome::Error(IpcError::new(
+                    ErrorCode::Timeout,
+                    "pipe read deadline exceeded",
+                ));
+            }
+            std::thread::sleep(DEADLINE_POLL);
+        }
     }
 
     /// Blocking write of one frame.

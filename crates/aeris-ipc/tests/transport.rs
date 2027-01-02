@@ -4,12 +4,13 @@
 //! indirectly: concurrent overlapped reads and writes on one duplex pipe
 //! handle must be independent of each other.
 
+use aeris_ipc::contract::ErrorCode;
 use aeris_ipc::winpipe::{
     ReadOutcome, accept_connection, connect_client, create_server_pipe, test_api_dacl_sddl,
 };
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn unique_pipe_name() -> String {
     format!(
@@ -77,4 +78,46 @@ fn server_write_during_pending_read_is_independent() {
 
     pipe.cancel_io();
     let _ = client.join();
+}
+
+/// AUD-T6-03 примитив: `read_frame_deadline` — кадр при наличии данных
+/// (поздняя запись) и честная ошибка класса `Timeout` при истечении
+/// границы (message-mode pipe: доступность через `PeekNamedPipe`).
+/// Быстрый тест границы (200 мс) — контрактные 5 с хендшейка
+/// закрепляет `handshake_deadline.rs`.
+#[test]
+fn read_frame_deadline_returns_frame_or_timeout_class_error() {
+    let name = unique_pipe_name();
+    let pipe = Arc::new(create_server_pipe(&name, &test_api_dacl_sddl(), 1).expect("create pipe"));
+    let shutdown = AtomicBool::new(false);
+
+    let client_name = name.clone();
+    let client = std::thread::spawn(move || {
+        let client = connect_client(&client_name).expect("client connect");
+        // 1. Ничего не доступно — короткая граница истекает честно.
+        let start = Instant::now();
+        let outcome = client.read_frame_deadline(Duration::from_millis(200));
+        assert!(
+            matches!(outcome, ReadOutcome::Error(ref error) if error.code == ErrorCode::Timeout),
+            "ожидался класс Timeout: {outcome:?}"
+        );
+        assert!(
+            start.elapsed() >= Duration::from_millis(200),
+            "граница выдержана: {:?}",
+            start.elapsed()
+        );
+        // 2. Поздний кадр приходит — граница его возвращает.
+        match client.read_frame_deadline(Duration::from_secs(2)) {
+            ReadOutcome::Frame(bytes) => assert_eq!(bytes, b"delayed frame"),
+            other => panic!("неожиданный исход: {other:?}"),
+        }
+    });
+
+    accept_connection(&pipe, &shutdown).expect("accept");
+    // Запись приходит во втором ожидании клиента (первое уже истекло).
+    std::thread::sleep(Duration::from_millis(350));
+    pipe.write_frame(b"delayed frame").expect("server write");
+
+    let _ = client.join();
+    pipe.cancel_io();
 }
