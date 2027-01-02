@@ -438,9 +438,12 @@ impl RelayResolver for PolicyRelayResolver {
 /// (домен под правило резолвится эндпоинтами правила — ТОТ ЖЕ
 /// трие-поиск, что и [`DnsPolicy::chain_for`]); промах правила →
 /// выделенная цепь; fallback-слоя НЕТ (у DirectResolver эталона его
-/// нет). `false` (дефолт — «не следует», config.yaml:345) или пустой
-/// `direct-nameserver` (DirectResolver эталона не существует) →
-/// выделенная/основная цепь БЕЗ policy-слоя — прежнее поведение.
+/// нет). `false` (дефолт — «не следует», config.yaml:345) →
+/// выделенная цепь БЕЗ policy-слоя. ПУСТОЙ `direct-nameserver`
+/// (эталонный DirectResolver не существует) → ОСНОВНОЙ резолвер
+/// ЦЕЛИКОМ (AUD-T2-21 — executor.go:296-300:
+/// `DirectHostResolver = r.Resolver`: правила nameserver-policy +
+/// fallback-слой — [`DnsPolicy::main_plan_for`]).
 pub struct PolicyDirectResolver {
     /// Резолвер под замком (требование `Sync` шва; живой объём
     /// однопоточен — замок инструмент заимствования, прецедент
@@ -504,24 +507,37 @@ impl PolicyDirectResolver {
     }
 
     /// План для одного имени (чистая функция — БЕЗ сетевых эффектов).
-    /// follow-policy (паритет `DirectResolver.policy = r.policy` @
-    /// resolver.go:631-633): `true` + выделенная цепь → трие-поиск
-    /// NAMESERVER-POLICY ([`DnsPolicy::rule_endpoints_for`] — ТОТ ЖЕ
-    /// матчер, что и [`DnsPolicy::chain_for`]); промах → выделенная
-    /// цепь. fallback-слоя НЕТ (у эталонного DirectResolver его нет —
-    /// resolver.go:624-634). `false`/не-выделенная цепь → выбранная
-    /// цепь (прежняя форма; эталонный дефолт «не следует» —
-    /// config.yaml:345).
+    ///
+    /// ВЫДЕЛЕННАЯ цепь (`direct-nameserver` непуст): follow-policy
+    /// (паритет `DirectResolver.policy = r.policy` @
+    /// resolver.go:631-633): `true` → трие-поиск NAMESERVER-POLICY
+    /// ([`DnsPolicy::rule_endpoints_for`] — ТОТ ЖЕ матчер, что и
+    /// [`DnsPolicy::chain_for`]); промах → выделенная цепь.
+    /// `false` → выбранная цепь (эталонный дефолт «не следует» —
+    /// config.yaml:345). Fallback-слоя НЕТ (у эталонного
+    /// DirectResolver его нет — resolver.go:624-634).
+    ///
+    /// БЕЗ выделенной цепи (AUD-T2-21 — паритет `executor.go:296-
+    /// 300`: `DirectHostResolver = r.Resolver`): ОСНОВНОЙ резолвер
+    /// ЦЕЛИКОМ — [`DnsPolicy::main_plan_for`] (правила
+    /// nameserver-policy + fallback-слой), НЕ только main-цепь.
+    /// hosts-слой — НЕ здесь (эталонный direct-путь резолвит
+    /// ЧЕРЕЗ сам Resolver: `direct.go:70-71` → `ipExchange`;
+    /// hosts — middleware серверного слоя).
     #[must_use]
     pub fn direct_plan_for(&self, name: &str) -> ResolutionPlan {
-        let endpoints = if self.follow_policy && self.dedicated {
-            self.policy
-                .rule_endpoints_for(name)
-                .unwrap_or_else(|| self.endpoints.clone())
+        if self.dedicated {
+            let endpoints = if self.follow_policy {
+                self.policy
+                    .rule_endpoints_for(name)
+                    .unwrap_or_else(|| self.endpoints.clone())
+            } else {
+                self.endpoints.clone()
+            };
+            ResolutionPlan::Chain(endpoints, Vec::new(), FallbackPolicy::Never)
         } else {
-            self.endpoints.clone()
-        };
-        ResolutionPlan::Chain(endpoints, Vec::new(), FallbackPolicy::Never)
+            self.policy.main_plan_for(name)
+        }
     }
 }
 
@@ -1152,17 +1168,49 @@ mod tests {
     }
 
     #[test]
-    fn follow_policy_without_dedicated_chain_keeps_the_main_chain() {
-        // Эталонный DirectResolver существует ЛИШЬ при непустом
-        // DirectServer (resolver.go:624): пустой `direct-nameserver` →
-        // основная цепь, follow-policy НЕ действует.
+    fn no_dedicated_chain_takes_the_whole_main_resolver() {
+        // AUD-T2-21 (паритет executor.go:296-300:
+        // `DirectHostResolver = r.Resolver`): без `direct-nameserver`
+        // DIRECT — ОСНОВНОЙ резолвер ЦЕЛИКОМ (правила
+        // nameserver-policy + fallback-слой), а НЕ только main-
+        // цепь (прежняя форма теряла оба: `Chain(main, [], false)`
+        // при совпадающем policy). `direct-nameserver-follow-
+        // policy` формы НЕ меняет: эталонная выдача policy — ЛИШЬ
+        // в ветке DirectServer (resolver.go:631-633), а не-
+        // выделенный путь ЕСТЬ сама политика.
         let mut raw = follow_policy_raw(true);
         raw.direct_nameserver = Vec::new();
+        raw.fallback = vec!["8.8.8.8".to_owned()];
         let resolver = build_direct_resolver(&raw, injections()).expect("builds");
-        assert_eq!(
-            chain_hosts(resolver.direct_plan_for("a.svc.example")),
-            vec!["223.5.5.5".to_owned()]
-        );
+        // Совпадающее правило → ТОЛЬКО эндпоинты правила,
+        // глобальный фолбэк НЕ срабатывает (AUD-T2-05 — ответ
+        // правила не дополняется).
+        match resolver.direct_plan_for("a.svc.example") {
+            ResolutionPlan::Chain(eps, fb, FallbackPolicy::Never) => {
+                assert_eq!(
+                    hosts_of(&eps),
+                    vec!["1.1.1.1".to_owned()],
+                    "правило nameserver-policy"
+                );
+                assert!(fb.is_empty());
+            }
+            other => panic!("expected a rule chain: {other:?}"),
+        }
+        // Промах → основная цепь + fallback-слой (AUD-T2-21:
+        // раньше терялся).
+        match resolver.direct_plan_for("other.example") {
+            ResolutionPlan::Chain(eps, fb, _) => {
+                assert_eq!(hosts_of(&eps), vec!["223.5.5.5".to_owned()]);
+                assert_eq!(hosts_of(&fb), vec!["8.8.8.8".to_owned()]);
+            }
+            other => panic!("expected a chain: {other:?}"),
+        }
+    }
+
+    /// Хосты списка эндпоинтов (БЕЗ гейта fallback-пустоты —
+    /// не-выделенная DIRECT-форма несёт fallback-слой).
+    fn hosts_of(endpoints: &[aeris_dns::ResolverEndpoint]) -> Vec<String> {
+        endpoints.iter().map(|e| e.host.clone()).collect()
     }
 
     // ===== (M-15б-2a, срез 15) выбор НОДНОЙ цепи =====

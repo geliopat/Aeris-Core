@@ -986,6 +986,11 @@ impl DnsPolicy {
     /// GeoIP-фильтр — ОТЛОЖЕН (D-66 п.3): `geoip_enabled`/`geoip_code`
     /// хранятся, рантайм-консумпции нет (дивергенция задокументирована
     /// — CONFIGURATION §5 defaults).
+    ///
+    ///_hosts-слой — ЕДИНСТВЕННОЕ, что добавляет [`Self::chain_for`]
+    /// поверх [`Self::main_plan_for`] (AUD-T2-21: эталонный
+    /// direct-путь резолвит вне hosts-слоя — слои политики едет
+    /// через [`Self::main_plan_for`]).
     pub fn chain_for(&self, name: &str, qtype: Qtype) -> ResolutionPlan {
         let name = name.to_lowercase();
         // use-hosts gate (mihomo adds the hosts middleware only when on).
@@ -1015,6 +1020,29 @@ impl DnsPolicy {
                 _ => {}
             }
         }
+        self.main_plan_for(&name)
+    }
+
+    /// Политические слои БЕЗ hosts-слоя (AUD-T2-21 — паритет
+    /// `executor.go:296-300`: без `direct-nameserver` DIRECT-путь
+    /// получает ОСНОВНОЙ резолвер ЦЕЛИКОМ — его `ipExchange`-
+    /// семантику (правила + fallback), а не только main-цепь;
+    /// эталонный direct-аутбаунд резолвит ЧЕРЕЗ сам Resolver
+    /// (`direct.go:70-71` → `LookupIP` → `ipExchange`), hosts —
+    /// middleware серверного слоя, в этом пути его НЕТ).
+    ///
+    /// AUD-T2-05 (паритет `ipExchange` @ resolver.go:299-343):
+    /// - policy-совпадение → ТОЛЬКО эндпоинты правила, глобальный
+    ///   фолбэк НЕ срабатывает ([`FallbackPolicy::Never`] —
+    ///   паритет `ipExchange:300-303`);
+    /// - непустой доменный fallback-filter + непустой фолбэк +
+    ///   совпадение имени → имя резолвится ТОЛЬКО через фолбэк
+    ///   (паритет `shouldOnlyQueryFallback` @ resolver.go:279-297);
+    /// - иначе — основная цепь + [`FallbackPolicy::OnFailureOrIpMatch`]
+    ///   (проверка IP ответа — на стороне оркестратора,
+    ///   паритет `resolver.go:324-342`).
+    pub fn main_plan_for(&self, name: &str) -> ResolutionPlan {
+        let name = name.to_lowercase();
         // AUD-T2-05 (паритет ipExchange:300-303): policy-совпадение →
         // ТОЛЬКО эндпоинты правила; ответ правила НЕ дополняется
         // глобальным фолбэком (эталон возвращает результат

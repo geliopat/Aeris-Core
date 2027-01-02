@@ -305,8 +305,10 @@ impl DnsHostLookup for NoHostLookup {
 /// `adapter/outbound/direct.go:70-71`): когда вердикт маршрутизации —
 /// DIRECT и metadata несёт домен, имя резолвится СПЕЦИАЛИЗИРОВАННЫМ
 /// резолвером ПЕРЕД ногой (паритет: выделенный
-/// `dns.direct-nameserver`; ПУСТОЙ — основной `nameserver` —
-/// executor.go:296-300, ловушка `Resolver.Invalid()` = «пригоден»).
+/// `dns.direct-nameserver`; ПУСТОЙ — ОСНОВНОЙ резолвер ЦЕЛИКОМ:
+/// правила nameserver-policy + fallback — AUD-T2-21; развилка —
+/// ловушка `Resolver.Invalid()` = «пригоден» —
+/// executor.go:296-300, resolver.go:386-391).
 ///
 /// Синхронная поверхность: пайплайн — синхронный памп (прецедент
 /// [`RelayResolver`](crate::dns_relay::RelayResolver)); нога пайплайна
