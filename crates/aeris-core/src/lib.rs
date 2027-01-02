@@ -490,3 +490,11 @@ pub mod zapret_runtime;
 // WinDivert-backed engine per candidate.
 #[cfg(windows)]
 pub mod zapret_lifecycle;
+// AUD-T5-13 (D-75): the watchdog scheduling bridge — the core-bridge
+// seam consuming `zapret.cadence-minutes` (D-55 правка): the cadence
+// rides the pure due-decision machine (aeris-dpi watchdog), the cycle
+// lock is SHARED with the manual cycle (fact 8). Platform-neutral
+// (pure logic over the aeris-dpi primitives + ZapretSettings — the
+// zapret_alignment/zapret_probe precedent); the async cycle EXECUTION
+// stays the composition's (service/API stage).
+pub mod zapret_watchdog;

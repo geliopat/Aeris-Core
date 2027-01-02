@@ -376,9 +376,11 @@ pub struct ZapretLists {
 /// слой»). The mapping is fail-closed on its own (it never assumes
 /// `check` ran — the tun_command precedent); unknown keys are ignored
 /// (the house section semantics — tun/dns/kill-switch).
-// All fields implement Default (the enums carry #[default] — the
-// D-55 parity values; the doc on each field states the parity).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+// All fields carry their D-55 parity default (the enums carry
+// #[default]; `cadence_minutes` rides the MANUAL `Default` impl —
+// the parity default is the escalation constant, NOT the `u64`
+// zero; the doc on each field states the parity).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZapretSettings {
     /// The processing scope (`mode`). Consumed at the engine build
     /// (D-74 п.1: `list-based` requires a non-empty list surface).
@@ -397,6 +399,35 @@ pub struct ZapretSettings {
     /// The connection-tracking timeouts (the parity defaults 60/300/
     /// 60/60 — the schema surface overrides them).
     pub ctrack_timeouts: aeris_dpi::args::CtrackTimeouts,
+    /// The watchdog-cycle cadence in minutes (`cadence-minutes`;
+    /// AUD-T5-13 — [D-75](../../docs/DECISIONS.md)). The parity
+    /// default is 15 (zapret2-gui@78bc61e useWatchdog.ts —
+    /// [`aeris_dpi::escalation::TICK_INTERVAL_DEFAULT_MINUTES`]);
+    /// the semantic layer clamps to the parity bounds 5..=120
+    /// ([`aeris_dpi::escalation::clamp_tick_interval`] — gui
+    /// `Math.min(120, Math.max(5, ...))`). Consumed by the watchdog
+    /// scheduling bridge ([`crate::zapret_watchdog::ZapretWatchdog`]).
+    /// Observation/auto stays OPTIONAL (DEFAULTS:32 — ручной выбор
+    /// по умолчанию): the cadence configures the schedule; the
+    /// activation surface rides the service/API stage.
+    pub cadence_minutes: u64,
+}
+
+/// The manual `Default` (the `u64` zero is NOT the parity default —
+/// the cadence default rides the escalation constant; every other
+/// field keeps its derived parity value).
+impl Default for ZapretSettings {
+    fn default() -> Self {
+        Self {
+            mode: ZapretMode::default(),
+            strategy_mode: StrategyMode::default(),
+            standalone: false,
+            strategies: Vec::new(),
+            lists: ZapretLists::default(),
+            ctrack_timeouts: aeris_dpi::args::CtrackTimeouts::default(),
+            cadence_minutes: aeris_dpi::escalation::TICK_INTERVAL_DEFAULT_MINUTES,
+        }
+    }
 }
 
 /// The case-insensitive enum read (the structural layer accepted CI
@@ -559,6 +590,22 @@ impl ZapretSettings {
                 }
             }
         };
+        // cadence-minutes (AUD-T5-13 — D-75): the optional integer —
+        // absent/null is the parity default (15 — useWatchdog.ts);
+        // a present non-integer refuses (the field path only — the
+        // structural layer type-checked it already, the semantic
+        // layer mirrors the discipline); the CLAMP rides the
+        // semantic layer (the parity bounds 5..=120 — the structural
+        // layer never normalizes, D-55).
+        let cadence_minutes = match section.get("cadence-minutes") {
+            None | Some(Value::Null) => aeris_dpi::escalation::TICK_INTERVAL_DEFAULT_MINUTES,
+            Some(value) => {
+                let minutes = value
+                    .as_u64()
+                    .ok_or_else(|| config_error("zapret.cadence-minutes"))?;
+                aeris_dpi::escalation::clamp_tick_interval(minutes)
+            }
+        };
         Ok(Self {
             mode,
             strategy_mode,
@@ -566,6 +613,7 @@ impl ZapretSettings {
             strategies,
             lists,
             ctrack_timeouts,
+            cadence_minutes,
         })
     }
 
@@ -1891,6 +1939,69 @@ mod tests {
             settings.ctrack_timeouts,
             aeris_dpi::args::CtrackTimeouts::default()
         );
+        // AUD-T5-13 (D-75): the cadence default is the parity 15
+        // (useWatchdog.ts) — NOT the `u64` zero.
+        assert_eq!(
+            settings.cadence_minutes,
+            aeris_dpi::escalation::TICK_INTERVAL_DEFAULT_MINUTES
+        );
+    }
+
+    #[test]
+    fn settings_cadence_reads_default_explicit_and_clamped() {
+        // AUD-T5-13 (D-75): `cadence-minutes` — опциональный int;
+        // absent/null → паритет-дефолт 15; явное значение — кламп
+        // 5..=120 на СЕМАНТИЧЕСКОМ слое (структурный не нормализует,
+        // D-55).
+        let absent = ConfigDocument::parse("mode: rule\n\nzapret: {}\n".to_owned()).expect("parse");
+        assert_eq!(
+            ZapretSettings::from_document(&absent)
+                .expect("ok")
+                .expect("present")
+                .cadence_minutes,
+            15
+        );
+        let explicit =
+            ConfigDocument::parse("mode: rule\n\nzapret:\n  cadence-minutes: 30\n".to_owned())
+                .expect("parse");
+        assert_eq!(
+            ZapretSettings::from_document(&explicit)
+                .expect("ok")
+                .expect("present")
+                .cadence_minutes,
+            30
+        );
+        // The parity bounds (gui `Math.min(120, Math.max(5, ...))`).
+        for (raw, clamped) in [
+            (0u64, 5u64),
+            (4, 5),
+            (5, 5),
+            (120, 120),
+            (200, 120),
+            (u64::MAX, 120),
+        ] {
+            let source = format!("mode: rule\n\nzapret:\n  cadence-minutes: {raw}\n");
+            let doc = ConfigDocument::parse(source).expect("parse");
+            assert_eq!(
+                ZapretSettings::from_document(&doc)
+                    .expect("ok")
+                    .expect("present")
+                    .cadence_minutes,
+                clamped,
+                "raw {raw}"
+            );
+        }
+        // Null — НЕ задано (дом-дисциплина null-equals-unset).
+        let null =
+            ConfigDocument::parse("mode: rule\n\nzapret:\n  cadence-minutes: null\n".to_owned())
+                .expect("parse");
+        assert_eq!(
+            ZapretSettings::from_document(&null)
+                .expect("ok")
+                .expect("present")
+                .cadence_minutes,
+            15
+        );
     }
 
     #[test]
@@ -1904,6 +2015,7 @@ mod tests {
             "  mode: LIST-BASED\n",
             "  strategy-mode: Full-Bypass\n",
             "  standalone: true\n",
+            "  cadence-minutes: 20\n",
             "  strategies:\n",
             "    - id: youtube\n",
             "      source: flowseal@25e5ea9\n",
@@ -1936,6 +2048,8 @@ mod tests {
         assert_eq!(settings.ctrack_timeouts.est, 120);
         assert_eq!(settings.ctrack_timeouts.fin, 15);
         assert_eq!(settings.ctrack_timeouts.udp, 20);
+        // AUD-T5-13 (D-75): the explicit cadence rides through.
+        assert_eq!(settings.cadence_minutes, 20);
     }
 
     #[test]
@@ -1970,6 +2084,18 @@ mod tests {
             (
                 "mode: rule\n\nzapret:\n  engine:\n    ctrack-timeouts:\n      syn: \"x\"\n",
                 "zapret.engine.ctrack-timeouts.syn",
+            ),
+            // AUD-T5-13 (D-75): автономная строгость — не-целый
+            // каденс отклоняется (структурный слой гейт не валидирует
+            // этот кейс: строка/дробь проходят структурно, но
+            // семантический слой отказывает).
+            (
+                "mode: rule\n\nzapret:\n  cadence-minutes: \"x\"\n",
+                "zapret.cadence-minutes",
+            ),
+            (
+                "mode: rule\n\nzapret:\n  cadence-minutes: 15.5\n",
+                "zapret.cadence-minutes",
             ),
             // Aeris-расширение (гейт ключ не валидирует): автономная
             // строгость — явный нулл в целый таймаут отклоняется.

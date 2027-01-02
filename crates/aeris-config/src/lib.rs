@@ -1742,6 +1742,16 @@ impl ConfigDocument {
             enum_field_ci(zapret, "mode", &["direct-only", "list-based"])?;
             enum_field_ci(zapret, "strategy-mode", &["strict-split", "full-bypass"])?;
             optional_bool_field(zapret, "standalone")?;
+            // cadence-minutes (AUD-T5-13 — D-75): the optional
+            // non-negative integer (the watchdog-cycle cadence; the
+            // parity default 15 + the 5..=120 clamp ride the
+            // SEMANTIC layer — the structural layer type-checks
+            // only, the ctrack-timeouts precedent).
+            if let Some(value) = zapret.get("cadence-minutes").filter(|v| !v.is_null())
+                && value.as_u64().is_none()
+            {
+                return Err(shape("zapret.cadence-minutes"));
+            }
             // strategies: a list of records {id*, source?, args?} —
             // the declarative token surface of D-31 (BAT-стратегии
             // как декларативные наборы). Token grammar validation
