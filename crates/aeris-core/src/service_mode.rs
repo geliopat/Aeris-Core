@@ -59,7 +59,8 @@
 //!   machine lives with the GENERATION (not the TUN session —
 //!   Always On, ARCHITECTURE:61) and `status.get` reports `dns`
 //!   independently (`running`/`stopped`/`unavailable`); the serving
-//!   paths (`dns.listen` — D-66 п.5 отложен; IPC-команды — T7-05)
+//!   paths (`dns.listen` — AUD-Q11-a реализован: [`crate::dns_listener`],
+//!   жизнь слушателя = поколение; IPC-команды — T7-05)
 //!   ride their own slices; the config
 //!   snapshot owner ([`RuntimeHost`](crate::runtime_host), 12-6a)
 //!   holds the pushed document — the directions consume it;

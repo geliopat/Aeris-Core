@@ -1254,12 +1254,19 @@ RawConfig переписан под факт 11-6), §7 (DPI — 🟡→✅, к�
 - `write-to-system` (элевация — STATUS; NTP и вообще);
 - dns-hijack: реле-машина ЗАКРЫТА 12-10-ii (`dns_relay` — паритет
   relayDnsPacket/RelayDnsConn, ServerFailure, лимит 2048, TCP
-  длина-префикс); живой листнер/привязка к TUN-пути + таймауты
-  на сокете — стадия 4; `dns.enable` — НЕ гейт установки TUN-реле
-  (классификация hijack безусловна, референс-факт 12-10), но гейт
-  ОБСЛУЖИВАНИЯ: при `false` эталон обнуляет `DefaultService`
-  (executor.go:238-246 → service.go:16-21 → relay.go:94-98) —
-  реле эхоит ServerFailure без консумации резолвера (AUD-T2-04);
+  длина-префикс); живой листнер `dns.listen` — ЗАКРЫТ AUD-Q11-a
+  (02.01.2027, `dns_listener` — паритет `ReCreateServer`
+  dns/server.go:64-130 + `ServeMsg` dns/service.go:17-39 +
+  `updateDNS` executor.go:238-305; жизнь слушателя = поколение,
+  сброс гасит; гейты: `dns.listen` пуст / `enable: false` /
+  Kill Switch-конфликт 53/853 — доке модуля); привязка к TUN-
+  пути — сессионный hijack-пайплайн (отдельный хвост); `dns.enable`
+  — НЕ гейт установки TUN-реле (классификация hijack безусловна,
+  референс-факт 12-10), но гейт ОБСЛУЖИВАНИЯ: при `false` эталон
+  обнуляет `DefaultService` (executor.go:238-246 → service.go:16-21
+  → relay.go:94-98) — реле эхоит ServerFailure без консумации
+  резолвера (AUD-T2-04), а внешний слушатель не создаётся
+  (паритет `updateDNS`);
 - DPI: машина владельца + событийный шов переходов DpiPlane
   ЗАКРЫТЫ 12-10-i (`dpi_runtime`, рестарт-движок D-g25); остаток
   — рантайм-сервис/CLI/инсталлятор + живая проводка (стадия 4);

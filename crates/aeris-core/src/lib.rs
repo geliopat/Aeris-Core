@@ -302,6 +302,11 @@ pub mod dns_bundle;
 // aeris-dns; находки вне среза (interface-ветка, DNS-over-ZAPRET,
 // DoQ-через-сессию) — честные отказы.
 pub mod dns_endpoint_router;
+// AUD-Q11-a (D-07/DNS-05, утверждено владельцем 02.01.2027):
+// внешний DNS-слушатель поколения `dns.listen` — Always On путь
+// обслуживания (паритет `ReCreateServer`/`updateDNS` mihomo);
+// грамматика адреса + Kill Switch-конфликт-гейт + лупы UDP/TCP.
+pub mod dns_listener;
 // 12-11 (стадия 4): the live-session orchestration owner — the
 // оркестрационный каркас ЖИВОЙ сессии воркера: композиционный объём
 // (пайплайн над BORROWED DNS-ассембли) + потребительские швы

@@ -963,6 +963,18 @@ fn run_session(
     });
     let dns = assemble_dns(document, injections, &lan_addresses)
         .map_err(|error| format!("the dns assembly: {error}"))?;
+    // AUD-Q11-a: внешний слушатель `dns.listen` — Always On путь
+    // обслуживания ПОКОЛЕНИЯ (гейты: `dns.enable` + Kill
+    // Switch-конфликт — доке `dns_listener`; отказ сборки —
+    // честный отказ поколения, «гейты до эффектов»: слушатель
+    // строится ДО публикации машины).
+    let listen_handle = crate::dns_listener::spawn_generation_listener(
+        dns.relay.clone(),
+        &mapping.listen,
+        mapping.enabled,
+        resolved_kill_switch_mode(document)?,
+    )
+    .map_err(|error| format!("the dns listen: {error}"))?;
     // AUD-T2-15 (Always On — AGENTS §2, ARCHITECTURE:61): машина
     // поколения ПУБЛИКУЕТСЯ в ячейку направления — DNS-lifecycle
     // НЕ привязан к TUN-сессии: сессия консумирует слот (пайплайн/
@@ -980,6 +992,12 @@ fn run_session(
             router: Some(recipe_router),
         },
     );
+    // AUD-Q11-a: слушатель живёт в ячейке поколения (сброс
+    // поколения его гасит; `Restart` не трогает — своп машины
+    // виден через слот).
+    if let Some(handle) = listen_handle {
+        dns_direction.attach_listener(handle);
+    }
     dns_direction.mark_state(dns.enabled);
 
     // (4) The production dialer (нода-шаблоны 12-12-iii + WG-шаблоны
@@ -1875,13 +1893,9 @@ fn run_sessionless(
             // fail-closed, честный отказ — дисциплина «гейты до
             // эффектов»); K3 — честно `false`: TUN-пайплайна в этой
             // форме нет (нога ZAPRET не существует).
-            let kill_switch_mode = match document.kill_switch_mode() {
-                Some(value) => match KillSwitchMode::parse(value) {
-                    Ok((mode, _note)) => mode,
-                    Err(error) => return Err(format!("the kill-switch mode: {error}")),
-                },
-                None => KillSwitchMode::ProxyOnly,
-            };
+            // AUD-Q11-a: резолв вынесен в `resolved_kill_switch_mode`
+            // (общий хелпер — дублей нет).
+            let kill_switch_mode = resolved_kill_switch_mode(document)?;
             let mut seam = SessionDpiPlane {
                 owner: build_dpi_owner(None, dpi_state),
                 document,
@@ -1941,6 +1955,16 @@ fn build_sessionless_dns(
         .map_err(|error| format!("the resolver bundle: {error}"))?;
     let dns = assemble_dns(document, injections, &lan_addresses)
         .map_err(|error| format!("the dns assembly: {error}"))?;
+    // AUD-Q11-a: внешний слушатель `dns.listen` — Always On путь
+    // обслуживания (сессионная-без-TUN форма — слушатель ЖИВ БЕЗ
+    // VPN-сессии; гейты те же, что у сессионного пути).
+    let listen_handle = crate::dns_listener::spawn_generation_listener(
+        dns.relay.clone(),
+        &mapping.listen,
+        mapping.enabled,
+        resolved_kill_switch_mode(document)?,
+    )
+    .map_err(|error| format!("the dns listen: {error}"))?;
     // Публикация + честное состояние (рецепт БЕЗ роутер-шва —
     // сессионная форма нод не имеет: групповой эндпоинт
     // FAIL-CLOSED, D-66 п.5).
@@ -1953,8 +1977,26 @@ fn build_sessionless_dns(
             router: None,
         },
     );
+    if let Some(handle) = listen_handle {
+        dns_direction.attach_listener(handle);
+    }
     dns_direction.mark_state(dns.enabled);
     Ok(())
+}
+
+/// AUD-Q11-a: резолв режима Kill Switch ИЗ ТОГО ЖЕ ИСТОЧНИКА
+/// документа (отсутствующий ключ = дефолт DEFAULTS `proxy-only`;
+/// неизвестное написание — fail-closed — дисциплина «гейты до
+/// эффектов»; прецедент инлайн-резолва AUD-T5-15 — вынесен в
+/// хелпер, дублей нет).
+fn resolved_kill_switch_mode(document: &ConfigDocument) -> Result<KillSwitchMode, String> {
+    match document.kill_switch_mode() {
+        Some(value) => match KillSwitchMode::parse(value) {
+            Ok((mode, _note)) => Ok(mode),
+            Err(error) => Err(format!("the kill-switch mode: {error}")),
+        },
+        None => Ok(KillSwitchMode::ProxyOnly),
+    }
 }
 
 /// AUD-T5-01/T5-03: прод-конструктор владельца DPI — резолв DLL +

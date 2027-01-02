@@ -52,15 +52,18 @@
 //! # Boundaries (documented, not silently missing)
 //!
 //! - Known reference keys WITHOUT a RawDnsConfig slot (prefer-h3,
-//!   ipv6, ipv6-timeout, fallback-lazy-query, listen,
+//!   ipv6, ipv6-timeout, fallback-lazy-query,
 //!   listen-routing-mark, fake-ip-range6, fake-ip-filter-mode,
 //!   fake-ip-disable-mapping, cache-algorithm, cache-max-size) ride
 //!   [`DnsWarning::KeyDeferred`] (the 11-1a deferral discipline: the
 //!   key identity is schema vocabulary — never the value); a later
-//!   runtime slice consumes them. TYPE-CHECK (D12, D-66 п.5, срез
-//!   12-38): the nine keys that had no structural check (prefer-h3,
-//!   ipv6-timeout, listen, listen-routing-mark, fallback-lazy-query,
-//!   cache-algorithm, cache-max-size, proxy-server-nameserver-policy,
+//!   runtime slice consumes them. AUD-Q11-a (02.01.2027): `listen`
+//!   СНЯТ с отложенных — применён рантайм-слушателем
+//!   ([`crate::dns_listener`], [`DnsMapping::listen`]). TYPE-CHECK
+//!   (D12, D-66 п.5, срез 12-38): the nine keys that had no
+//!   structural check (prefer-h3, ipv6-timeout, listen,
+//!   listen-routing-mark, fallback-lazy-query, cache-algorithm,
+//!   cache-max-size, proxy-server-nameserver-policy,
 //!   direct-nameserver-follow-policy) now ride the aeris-config gate
 //!   type-check — parity with the reference decoder, which types
 //!   every RawDNS field (config.go:222-251): a junk shape refuses at
@@ -237,7 +240,6 @@ const DEFERRED_KEYS: &[(&str, &str)] = &[
     ("fallback-lazy-query", "dns.fallback-lazy-query"),
     ("ipv6", "dns.ipv6"),
     ("ipv6-timeout", "dns.ipv6-timeout"),
-    ("listen", "dns.listen"),
     ("listen-routing-mark", "dns.listen-routing-mark"),
     ("prefer-h3", "dns.prefer-h3"),
 ];
@@ -263,6 +265,17 @@ pub struct DnsMapping {
     /// при `false` резолвер НЕ консумируется — честный
     /// `ServerFailure`-эхо; шов/классификация ставятся безусловно.
     pub enabled: bool,
+    /// AUD-Q11-a (D-07, DNS-05): `dns.listen` — адрес ВНЕШНЕГО
+    /// DNS-слушателя поколения (UDP+TCP; паритет `RawDNSConfig.Listen`
+    /// @ `config.go:234` — эталон консумирует слушателем
+    /// `ReCreateServer`/`updateDNS` @ `executor.go:238-305`, НЕ
+    /// политикой резолвера). Пустая строка = ключ отсутствует/пуст
+    /// (ноль-значение Go — слушателя нет). Грамматика и
+    /// рантайм-применение — [`crate::dns_listener`] (Q11-a);
+    /// носитель — рантайм-маппинг (слои политики `listen` НЕ
+    /// консумируют — в зеркало aeris-dns [`RawDnsConfig`] поле не
+    /// едет).
+    pub listen: String,
     /// The deferral warnings in sorted key order (the
     /// `fallback-filter.geosite` deferral lands at its key's sorted
     /// position).
@@ -568,6 +581,21 @@ pub fn map_dns_config_with_policy_order(
     // hosts (the top-level section; the lan marker via injection).
     raw.hosts = map_hosts(hosts, lan_addresses)?;
 
+    // AUD-Q11-a: `dns.listen` — адрес внешнего DNS-слушателя
+    // (паритет `RawDNSConfig.Listen` @ config.go:234). absent/null →
+    // пусто (ноль-значение Go — слушателя нет); строка — как есть
+    // (грамматика адреса — рантайм-слой `dns_listener`, честный
+    // отказ на старте слушателя); не-строка — отказ (тип-чек
+    // aeris-config на загрузке отсекает до маппера — дисциплина
+    // fail-closed-standalone маппера).
+    let listen = match dns.get("listen") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => text.clone(),
+        Some(_) => {
+            return Err(invalid("dns.listen", "expected a string"));
+        }
+    };
+
     // The deferral warnings: single sorted pass over the section keys
     // (determinism D-54). Unknown keys are ignored (the house schema
     // pattern — the module docs).
@@ -601,6 +629,7 @@ pub fn map_dns_config_with_policy_order(
     Ok(DnsMapping {
         raw,
         enabled,
+        listen,
         warnings,
     })
 }
@@ -2181,7 +2210,9 @@ dns:
         let first = map_fixture(FULL_FIXTURE, &lan).expect("maps");
         let second = map_fixture(FULL_FIXTURE, &lan).expect("maps");
         assert_eq!(first, second);
-        // The warning order rides the sorted key iteration.
+        // The warning order rides the sorted key iteration. AUD-Q11-a:
+        // `listen` СНЯТ с отложенных — применён (`DnsMapping::listen`),
+        // в warnings не едет.
         let section = json_map(
             r#"{"prefer-h3": true, "cache-max-size": 4096, "listen": ":53", "unknown-key": 1}"#,
         );
@@ -2192,12 +2223,13 @@ dns:
                 DnsWarning::KeyDeferred {
                     key: "dns.cache-max-size"
                 },
-                DnsWarning::KeyDeferred { key: "dns.listen" },
                 DnsWarning::KeyDeferred {
                     key: "dns.prefer-h3"
                 },
             ]
         );
+        // AUD-Q11-a: значение `listen` применено (не отброшено).
+        assert_eq!(mapping.listen, ":53");
     }
 
     // ===== the scalar tolerance + null discipline =====
@@ -2387,6 +2419,8 @@ dns:
         );
         let mapping = map_dns_config(Some(&section), None, &[]).expect("maps");
         // Sorted order; the unknown key is ignored (the house pattern).
+        // AUD-Q11-a: `listen` СНЯТ с отложенных (применён —
+        // `DnsMapping::listen`).
         assert_eq!(
             mapping.warnings,
             vec![
@@ -2394,16 +2428,37 @@ dns:
                     key: "dns.cache-algorithm"
                 },
                 DnsWarning::KeyDeferred { key: "dns.ipv6" },
-                DnsWarning::KeyDeferred { key: "dns.listen" },
                 DnsWarning::KeyDeferred {
                     key: "dns.prefer-h3"
                 },
             ]
         );
+        assert_eq!(mapping.listen, ":7874");
         // Null values do not defer (not set).
         let section = json_map(r#"{"prefer-h3": null}"#);
         let mapping = map_dns_config(Some(&section), None, &[]).expect("maps");
         assert!(mapping.warnings.is_empty());
+    }
+
+    /// AUD-Q11-a: `dns.listen` — матрица маппинга адреса слушателя
+    /// (absent/null → пусто — ноль-значение Go; строка — как есть;
+    /// не-строка — отказ, дисциплина fail-closed-standalone).
+    #[test]
+    fn listen_key_maps_the_address() {
+        // Absent → пусто (слушателя нет).
+        let mapping = map_dns_config(None, None, &[]).expect("maps");
+        assert_eq!(mapping.listen, "");
+        // Null → пусто (D-66 п.1 — ноль-значение).
+        let section = json_map(r#"{"listen": null}"#);
+        let mapping = map_dns_config(Some(&section), None, &[]).expect("maps");
+        assert_eq!(mapping.listen, "");
+        // Строка — как есть (грамматика адреса — рантайм-слой).
+        let section = json_map(r#"{"listen": "127.0.0.1:1053"}"#);
+        let mapping = map_dns_config(Some(&section), None, &[]).expect("maps");
+        assert_eq!(mapping.listen, "127.0.0.1:1053");
+        // Не-строка — отказ.
+        let section = json_map(r#"{"listen": 53}"#);
+        assert!(map_dns_config(Some(&section), None, &[]).is_err());
     }
 
     #[test]
@@ -2412,16 +2467,14 @@ dns:
             r#"{"fallback-filter": {"geosite": ["cn"], "domain": ["+.example"]}, "listen": ":53"}"#,
         );
         let mapping = map_dns_config(Some(&section), None, &[]).expect("maps");
-        // The geosite deferral lands at its key's sorted position
-        // (fallback-filter < listen).
+        // The geosite deferral lands at its key's sorted position.
+        // AUD-Q11-a: `listen` применён (не отложен) — в warnings не
+        // едет.
         assert_eq!(
             mapping.warnings,
-            vec![
-                DnsWarning::KeyDeferred {
-                    key: "dns.fallback-filter.geosite"
-                },
-                DnsWarning::KeyDeferred { key: "dns.listen" },
-            ]
+            vec![DnsWarning::KeyDeferred {
+                key: "dns.fallback-filter.geosite"
+            }]
         );
         // An empty geosite list does not defer.
         let section = json_map(r#"{"fallback-filter": {"geosite": []}}"#);

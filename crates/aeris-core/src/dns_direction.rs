@@ -21,11 +21,12 @@
 //!
 //! Машина — синхронная услуга (потока/OS-объектов не держит — доке
 //! `OrchestratedDnsModule`); пути, которые доставляют запросы к машине,
-//! — отдельные модули: TUN-hijack (сессия), `dns.listen` (D-66 п.5 —
-//! ОТЛОЖЕН), IPC/CLI-команды (T7-05 — ожидает решения владельца).
+//! — отдельные модули: TUN-hijack (сессия), `dns.listen` (AUD-Q11-a —
+//! РЕАЛИЗОВАН: [`crate::dns_listener`], слушатель живёт в ячейке
+//! поколения — [`DnsDirection::attach_listener`], сброс поколения его
+//! гасит), IPC/CLI-команды (T7-05 — ожидает решения владельца).
 //! Направление даёт DNS собственный lifecycle, статус и операции —
-//! пути обслуживания подключаются своими срезами (здесь их НЕТ —
-//! состояние не выдумывается).
+//! пути обслуживания подключаются своими срезами.
 //!
 //! # Состояние (честные ячейки — `status.get` читает их НЕЗАВИСИМО
 //! от сессии TUN)
@@ -73,6 +74,7 @@ use std::thread::JoinHandle;
 use aeris_dns::{EndpointRouter, RawDnsConfig};
 
 use crate::dns_bundle::compose_resolver_injections;
+use crate::dns_listener::DnsListenerHandle;
 use crate::dns_relay::DnsRelay;
 use crate::dns_runtime::{DnsRelaySlot, PolicyRelayResolver, build_relay_resolver};
 
@@ -173,6 +175,10 @@ impl std::fmt::Debug for DnsLiveMachine {
 pub struct DnsDirection {
     state: Arc<AtomicU8>,
     machine: Arc<Mutex<Option<DnsLiveMachine>>>,
+    /// AUD-Q11-a: слушатель `dns.listen` поколения (жизнь =
+    /// поколение — `reset` гасит; `Restart` его НЕ трогает:
+    /// слушатель консумирует слот, своп машины виден через слот).
+    listener: Arc<Mutex<Option<DnsListenerHandle>>>,
     ctl_tx: Sender<DnsControlOp>,
 }
 
@@ -182,6 +188,7 @@ impl DnsDirection {
     pub fn spawn() -> (Self, JoinHandle<()>) {
         let state = Arc::new(AtomicU8::new(DNS_STATE_ABSENT));
         let machine = Arc::new(Mutex::new(None));
+        let listener = Arc::new(Mutex::new(None));
         let (ctl_tx, ctl_rx) = channel::<DnsControlOp>();
         let thread_machine = Arc::clone(&machine);
         let owner = std::thread::Builder::new()
@@ -192,6 +199,7 @@ impl DnsDirection {
             Self {
                 state,
                 machine,
+                listener,
                 ctl_tx,
             },
             owner,
@@ -208,6 +216,7 @@ impl DnsDirection {
         Self {
             state: Arc::new(AtomicU8::new(DNS_STATE_ABSENT)),
             machine: Arc::new(Mutex::new(None)),
+            listener: Arc::new(Mutex::new(None)),
             ctl_tx,
         }
     }
@@ -218,6 +227,27 @@ impl DnsDirection {
     pub fn reset(&self) {
         self.state.store(DNS_STATE_ABSENT, Ordering::Release);
         *self.machine.lock().expect("the dns machine lock") = None;
+        // AUD-Q11-a: конец поколения гасит слушатель `dns.listen`
+        // (жизнь слушателя = жизнь поколения — доке модуля).
+        if let Some(handle) = self.listener.lock().expect("the dns listener lock").take() {
+            handle.stop();
+        }
+    }
+
+    /// AUD-Q11-a: прикрепить слушатель `dns.listen` поколения
+    /// (вызов — после публикации машины; [`Self::reset`] гасит).
+    pub fn attach_listener(&self, handle: DnsListenerHandle) {
+        *self.listener.lock().expect("the dns listener lock") = Some(handle);
+    }
+
+    /// AUD-Q11-a: слушатель поколения прикреплён (наблюдаемая
+    /// честность ячейки).
+    #[must_use]
+    pub fn has_listener(&self) -> bool {
+        self.listener
+            .lock()
+            .expect("the dns listener lock")
+            .is_some()
     }
 
     /// Публикация машины поколения (сессионный и сессионный-без-TUN
@@ -462,6 +492,30 @@ mod tests {
         direction.reset();
         assert!(!direction.has_machine());
         assert!(!direction.dns_running() && !direction.dns_stopped());
+    }
+
+    /// AUD-Q11-a: слушатель `dns.listen` живёт В ЯЧЕЙКЕ ПОКОЛЕНИЯ —
+    /// attach после публикации, сброс поколения гасит (жизнь =
+    /// поколение; `Restart` слушатель НЕ трогает — своп машины
+    /// виден через слот).
+    #[test]
+    fn the_generation_listener_is_attached_and_reset_stops_it() {
+        let direction = DnsDirection::detached();
+        assert!(!direction.has_listener(), "до attach — слушателя нет");
+        let recipe = recipe_of("dns:\n  enable: true\n");
+        let slot = slot_of(&recipe);
+        // Реальный слушатель на эфемерном loopback-порту (фабрика
+        // чистая — сокетов машины не требует; сокет слушателя —
+        // тестовый эффект).
+        let handle =
+            crate::dns_listener::DnsListener::start(slot, "127.0.0.1:0").expect("слушатель");
+        direction.attach_listener(handle);
+        assert!(direction.has_listener());
+        direction.reset();
+        assert!(
+            !direction.has_listener(),
+            "сброс поколения погасил слушатель"
+        );
     }
 
     #[test]

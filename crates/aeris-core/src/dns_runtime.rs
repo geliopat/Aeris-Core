@@ -903,6 +903,21 @@ impl DnsRelaySlot {
             .accept_datagram(bytes)
     }
 
+    /// AUD-Q11-a: один TCP-стрим через реле (делегат
+    /// [`DnsRelay::serve_tcp`] — внешний слушатель `dns.listen`
+    /// консумирует ту же машину поколения; длина-префикс + цикл
+    /// сообщений до EOF — грамматика [`crate::dns_relay::TcpFraming`]).
+    pub fn serve_tcp<R: std::io::Read, W: std::io::Write>(
+        &self,
+        reader: &mut R,
+        writer: &mut W,
+    ) -> Result<(), crate::dns_relay::DnsRelayError> {
+        self.inner
+            .lock()
+            .expect("the dns relay slot lock")
+            .serve_tcp(reader, writer)
+    }
+
     /// The fake-IP reverse read (хост-фид живого объёма — ЕДИНСТВЕННАЯ
     /// таблица; делегат [`PolicyRelayResolver::fake_reverse`]).
     #[must_use]
