@@ -35,6 +35,15 @@
 //! call). `ERROR_IO_PENDING` maps to the `Pending` outcome, never to
 //! an error.
 //!
+//! AUD-T5-09 (защита времени жизни аргументов): `Pending` несёт
+//! [`ExPending`] — токен, привязанный к лайфтайму аргументов
+//! операции (буфер/пакет/адрес): ПОКА токен жив, заимствование
+//! аргументов живо (чекер заимствований = статическая защита —
+//! переиспользование/освобождение аргумента до наблюдения
+//! завершения — ошибка компиляции). Дроп токена РАНЬШЕ наблюдения
+//! завершения — ответственность вызывающего (сырой Win32-контракт
+//! overlapped-API; типы-эргономика — 10e, док ниже).
+//!
 //! # Deferred surface
 //!
 //! - The Helper API (`WinDivertHelper*`) stays UNBOUND by requirement:
@@ -49,6 +58,7 @@
 
 #![allow(unsafe_code)] // M-06: boundary-модуль — SAFETY на каждый сайт
 use std::ffi::c_void;
+use std::marker::PhantomData;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr;
@@ -621,8 +631,13 @@ struct WinDivertFns {
 }
 
 /// Outcome of an overlapped or flag-augmented Ex entry point.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExOutcome {
+///
+/// AUD-T5-09: лайфтайм `'a` связан с аргументами операции —
+/// [`ExPending`] удерживает заимствование буфера/пакета/адреса,
+/// переданного драйверу, ДО дропа токена (статическая защита
+/// времени жизни — чекер заимствований).
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExOutcome<'a> {
     /// The operation completed synchronously.
     Completed {
         /// Bytes received (recv) or sent (send).
@@ -631,8 +646,34 @@ pub enum ExOutcome {
         address: Address,
     },
     /// The operation is pending on the caller-owned overlapped event
-    /// (`ERROR_IO_PENDING`); completion is observed through that event.
-    Pending,
+    /// (`ERROR_IO_PENDING`); completion is observed through that
+    /// event. [`ExPending`] keeps the operation's arguments borrowed
+    /// until dropped — drop it ONLY after the completion was observed
+    /// (earlier drop hands the arguments back to the caller while the
+    /// driver may still read/write them — the raw Win32 overlapped
+    /// contract; the ergonomic ownership types land with 10e).
+    Pending(ExPending<'a>),
+}
+
+/// Keep-alive токен незавершённой Ex-операции (AUD-T5-09): пинит
+/// лайфтайм `'a` аргументов, отданных драйверу (`&mut [u8]` буфера
+/// recv / `&[u8]`+`&Address` пакета send). Токен — нулевой
+/// размерности, move-only: защита ВРЕМЕНИ ЖИЗНИ статическая (чекер
+/// заимствований), рантайм-стоимости нет.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ExPending<'a> {
+    _keep: PhantomData<&'a [u8]>,
+}
+
+impl<'a> Drop for ExPending<'a> {
+    /// RAII-рамка удержания (AUD-T5-09): НАЛИЧИЕ импл. `Drop`
+    /// растягивает область заимствования аргументов до конца
+    /// области видимости токена — «пока токен жив, аргумент
+    /// заимствован» (иначе NLL гасил бы заимствование на последнем
+    /// использовании). Тело пустое: токен нулевой размерности,
+    /// высвобождение — семантика чекера, не рантайм-действия.
+    #[allow(clippy::empty_drop)] // обоснование: RAII-область заимствования (см. док)
+    fn drop(&mut self) {}
 }
 
 /// Outcome of one sliced receive ([`WinDivertHandle::recv_sliced`],
@@ -1110,12 +1151,18 @@ impl WinDivertHandle {
     ///
     /// `ERROR_IO_PENDING` maps to [`ExOutcome::Pending`], never to an
     /// error.
-    pub fn recv_ex(
+    ///
+    /// AUD-T5-09 (время жизни аргументов): `'a` связывает заим-
+    /// стование `buffer` с [`ExPending`] в [`ExOutcome::Pending`] —
+    /// пока токен не дропнут (после наблюдения завершения на
+    /// `hEvent`), буфер заимствован: переиспользование/освобождение
+    /// — ошибка компиляции.
+    pub fn recv_ex<'a>(
         &self,
-        buffer: &mut [u8],
+        buffer: &'a mut [u8],
         flags: HandleFlags,
         overlapped: Option<*mut c_void>,
-    ) -> Result<ExOutcome, WinDivertError> {
+    ) -> Result<ExOutcome<'a>, WinDivertError> {
         let handle = self.handle.ok_or(WinDivertError::HandleClosed)?;
         if buffer.is_empty() {
             return Err(WinDivertError::InvalidInput {
@@ -1152,7 +1199,9 @@ impl WinDivertHandle {
         if ok == 0 {
             let code = last_error();
             if code == ERROR_IO_PENDING {
-                return Ok(ExOutcome::Pending);
+                // AUD-T5-09: токен держит заимствование `buffer` —
+                // нулевой стоимости, защита статическая.
+                return Ok(ExOutcome::Pending(ExPending { _keep: PhantomData }));
             }
             return Err(if code == ERROR_INSUFFICIENT_BUFFER {
                 WinDivertError::RecvBufferTooSmall { code }
@@ -1369,13 +1418,18 @@ impl WinDivertHandle {
     /// [`WinDivertHandle::recv_ex`]; `ERROR_IO_PENDING` maps to
     /// [`ExOutcome::Pending`]. The declared `addrLen` is
     /// [`Address::RAW_LEN`] (the pinned struct size).
-    pub fn send_ex(
+    ///
+    /// AUD-T5-09 (время жизни аргументов): `'a` связывает заим-
+    /// стования `packet`/`address` с [`ExPending`] в
+    /// [`ExOutcome::Pending`] — пока токен не дропнут (после
+    /// наблюдения завершения на `hEvent`), аргументы заимствованы.
+    pub fn send_ex<'a>(
         &self,
-        packet: &[u8],
-        address: &Address,
+        packet: &'a [u8],
+        address: &'a Address,
         flags: HandleFlags,
         overlapped: Option<*mut c_void>,
-    ) -> Result<ExOutcome, WinDivertError> {
+    ) -> Result<ExOutcome<'a>, WinDivertError> {
         let handle = self.handle.ok_or(WinDivertError::HandleClosed)?;
         let mut send_len: u32 = 0;
         // SAFETY: live handle owned exclusively by this value; `packet`,
@@ -1396,7 +1450,9 @@ impl WinDivertHandle {
         if ok == 0 {
             let code = last_error();
             if code == ERROR_IO_PENDING {
-                return Ok(ExOutcome::Pending);
+                // AUD-T5-09: токен держит заимствования `packet`/
+                // `address` — нулевой стоимости, защита статическая.
+                return Ok(ExOutcome::Pending(ExPending { _keep: PhantomData }));
             }
             return Err(WinDivertError::SendFailed { code });
         }
@@ -1940,19 +1996,24 @@ mod tests {
             handle: Some(0x1234 as Handle),
         };
 
-        // recv_ex (the flag-augmented receive path).
+        // recv_ex (the flag-augmented receive path). AUD-T5-09: исход
+        // в OWN-блоке — RAII-дроп исхода гасит заимствование буфера;
+        // следующий вызов переиспользует буфер легально (без блока
+        // чекер бы отверг переиспользование — защита работает).
         let mut buf = [0u8; 64];
         ADDR_LEN_DECLARED.store(u64::MAX, Ordering::SeqCst);
-        let outcome = handle
-            .recv_ex(&mut buf, HandleFlags::empty(), None)
-            .unwrap();
-        assert_eq!(
-            outcome,
-            ExOutcome::Completed {
-                len: 4,
-                address: Address::zeroed()
-            }
-        );
+        {
+            let outcome = handle
+                .recv_ex(&mut buf, HandleFlags::empty(), None)
+                .unwrap();
+            assert_eq!(
+                outcome,
+                ExOutcome::Completed {
+                    len: 4,
+                    address: Address::zeroed()
+                }
+            );
+        }
         assert_eq!(
             ADDR_LEN_DECLARED.load(Ordering::SeqCst),
             Address::RAW_LEN as u64,
@@ -1973,18 +2034,23 @@ mod tests {
         );
 
         // send_ex (the injection discipline — the reference pattern the
-        // receive paths now ride).
+        // receive paths now ride). AUD-T5-09: адрес — `let`-связка, не
+        // временное значение (чекер поймал бы временное — лайфтайм `'a`
+        // связан с исходом); исход — в own-блоке (RAII-область буфера).
         ADDR_LEN_DECLARED.store(u64::MAX, Ordering::SeqCst);
-        let outcome = handle
-            .send_ex(&buf, &Address::zeroed(), HandleFlags::empty(), None)
-            .unwrap();
-        assert_eq!(
-            outcome,
-            ExOutcome::Completed {
-                len: 4,
-                address: Address::zeroed()
-            }
-        );
+        let addr = Address::zeroed();
+        {
+            let outcome = handle
+                .send_ex(&buf, &addr, HandleFlags::empty(), None)
+                .unwrap();
+            assert_eq!(
+                outcome,
+                ExOutcome::Completed {
+                    len: 4,
+                    address: Address::zeroed()
+                }
+            );
+        }
         assert_eq!(
             ADDR_LEN_DECLARED.load(Ordering::SeqCst),
             Address::RAW_LEN as u64,
@@ -2090,5 +2156,86 @@ mod tests {
             0,
             "the completion retrieval must use bWait=0"
         );
+    }
+
+    // -- AUD-T5-09: Pending-токен держит аргументы заимствованными -----------
+
+    /// AUD-T5-09: `ERROR_IO_PENDING` на прямой Ex-поверхности несёт
+    /// [`ExPending`] — токен, пинящий лайфтайм аргументов. Защита
+    /// СТАТИЧЕСКАЯ (чекер заимствований): пока исход с токеном жив,
+    /// `buffer` заимствован — переиспользование/освобождение буфера
+    /// до дропа токена есть ошибка компиляции (негативная форма не
+    /// выражается в зелёном тесте — гарантия выразительна самим
+    /// типом). Тест — compile-pass демонстрация: токен получен и
+    /// удержан, буфер освобождён только после его дропа (порядок
+    /// вызывающего: наблюдение завершения на `hEvent` → дроп токена).
+    #[test]
+    fn recv_ex_pending_carries_the_keepalive_token() {
+        use std::sync::atomic::{AtomicI32, Ordering};
+
+        static PENDING_SEEN: AtomicI32 = AtomicI32::new(0);
+
+        // Прямой pending-ответ: FALSE + ERROR_IO_PENDING (событие не
+        // сигналится — тест не ждёт завершения; драйвер-фейк).
+        unsafe extern "system" fn fake_recv_ex_pending(
+            _handle: Handle,
+            _packet: *mut c_void,
+            _packet_len: u32,
+            _recv_len: *mut u32,
+            _flags: u64,
+            _addr: *mut Address,
+            _addr_len: *mut u32,
+            _overlapped: *mut c_void,
+        ) -> i32 {
+            PENDING_SEEN.fetch_add(1, Ordering::SeqCst);
+            // SAFETY: SetLastError — тред-локальный статус-код возврата
+            // FFI-вызова; метод читает `last_error()` сразу после
+            // возврата — запись должна быть ПОСЛЕДНЕЙ (дисциплина
+            // существующего pending-фейка выше).
+            unsafe {
+                // LAST — метод читает `last_error()` сразу после возврата.
+                windows_sys::Win32::Foundation::SetLastError(ERROR_IO_PENDING);
+            }
+            0
+        }
+
+        let library = WinDivertLibrary {
+            module: ptr::null_mut(),
+            fns: WinDivertFns {
+                open: inert_open,
+                recv: inert_recv,
+                recv_ex: fake_recv_ex_pending,
+                send: inert_send,
+                send_ex: inert_send_ex,
+                shutdown: inert_shutdown,
+                close: inert_close,
+                set_param: inert_set_param,
+                get_param: inert_get_param,
+                get_overlapped_result: inert_get_overlapped_result,
+            },
+        };
+        let handle = WinDivertHandle {
+            library,
+            handle: Some(0x1234 as Handle),
+        };
+
+        let mut buf = [0u8; 64];
+        let outcome = handle
+            .recv_ex(&mut buf, HandleFlags::empty(), None)
+            .unwrap();
+        assert!(
+            matches!(outcome, ExOutcome::Pending(_)),
+            "ERROR_IO_PENDING маппится в Pending, got {outcome:?}"
+        );
+        // Компиляционная форма защиты: до этого места `buf`
+        // заимствован исходом (токен жив) — любая мутация/перемещение
+        // `buf` здесь были бы ошибкой компиляции.
+        drop(outcome);
+        // После дропа токена буфер свободен (порядок вызывающего —
+        // сырой Win32-контракт: наблюдение завершения на hEvent →
+        // дроп → переиспользование).
+        buf[0] = 1;
+        assert_eq!(buf[0], 1);
+        assert_eq!(PENDING_SEEN.load(Ordering::SeqCst), 1);
     }
 }

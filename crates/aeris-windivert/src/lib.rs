@@ -63,9 +63,9 @@ mod platform;
 
 #[cfg(windows)]
 pub use platform::{
-    Address, BATCH_MAX, Event, HandleFlags, Layer, MTU_MAX, PARAM_QUEUE_LENGTH_DEFAULT,
-    PARAM_QUEUE_LENGTH_MAX, PARAM_QUEUE_LENGTH_MIN, PARAM_QUEUE_SIZE_DEFAULT, PARAM_QUEUE_SIZE_MAX,
-    PARAM_QUEUE_SIZE_MIN, PARAM_QUEUE_TIME_DEFAULT, PARAM_QUEUE_TIME_MAX, PARAM_QUEUE_TIME_MIN,
-    PRIORITY_HIGHEST, PRIORITY_LOWEST, Param, Shutdown, SliceOutcome, WinDivertError,
-    WinDivertHandle, WinDivertLibrary, default_candidate_paths,
+    Address, BATCH_MAX, Event, ExOutcome, ExPending, HandleFlags, Layer, MTU_MAX,
+    PARAM_QUEUE_LENGTH_DEFAULT, PARAM_QUEUE_LENGTH_MAX, PARAM_QUEUE_LENGTH_MIN,
+    PARAM_QUEUE_SIZE_DEFAULT, PARAM_QUEUE_SIZE_MAX, PARAM_QUEUE_SIZE_MIN, PARAM_QUEUE_TIME_DEFAULT,
+    PARAM_QUEUE_TIME_MAX, PARAM_QUEUE_TIME_MIN, PRIORITY_HIGHEST, PRIORITY_LOWEST, Param, Shutdown,
+    SliceOutcome, WinDivertError, WinDivertHandle, WinDivertLibrary, default_candidate_paths,
 };
