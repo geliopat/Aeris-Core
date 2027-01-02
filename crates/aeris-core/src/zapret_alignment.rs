@@ -33,6 +33,7 @@
 //! the `tun_pipeline`/`zapret_outbound` precedent).
 
 use aeris_dpi::capture::CaptureParams;
+use aeris_routing::{GroupSet, RuleChain};
 use aeris_tun::KillSwitchMode;
 
 /// One honest overlap class between the active planes. A report's
@@ -102,6 +103,46 @@ pub fn check_alignment(input: &AlignmentInput<'_>) -> Vec<AlignmentIntersection>
         report.push(AlignmentIntersection::TunPacketLegWithDpi);
     }
     report
+}
+
+/// AUD-T5-15: the K3 CONFIG-LEVEL input — whether the routing
+/// surface CAN route flows to the ZAPRET leg: a rule targeting the
+/// reserved `ZAPRET` spelling directly, or naming a group whose
+/// transitive membership contains it (the runtime expansion
+/// discipline 12-22 A1 — nested groups resolve through to the
+/// member level; membership cycles fail closed at runtime, so the
+/// scan treats a revisit as exhausted). The report errs on the
+/// conservative side (visibility, never silence — D-g16);
+/// flow-level certainty stays with the pipeline counters
+/// (`tcp/udp_zapret_leg_relayed`).
+#[must_use]
+pub fn tun_zapret_leg_configured(chain: &RuleChain, groups: &GroupSet) -> bool {
+    chain
+        .rule_targets()
+        .iter()
+        .any(|target| reaches_zapret(groups, target, &mut Vec::new()))
+}
+
+/// The recursive reachability core: the reserved `ZAPRET` spelling
+/// ends the walk; a group name descends into its members; anything
+/// else (a proxy name, an unknown spelling) never reaches the leg.
+fn reaches_zapret(groups: &GroupSet, name: &str, visited: &mut Vec<String>) -> bool {
+    if name == "ZAPRET" {
+        return true;
+    }
+    // cycle guard (12-22 A1: a membership cycle fails closed at
+    // runtime — a revisit never adds reachability here either)
+    if visited.iter().any(|seen| seen == name) {
+        return false;
+    }
+    let Some(group) = groups.get(name) else {
+        return false;
+    };
+    visited.push(name.to_owned());
+    group
+        .members()
+        .iter()
+        .any(|member| reaches_zapret(groups, member, visited))
 }
 
 // ---------------------------------------------------------------------------
@@ -208,5 +249,98 @@ mod tests {
                 AlignmentIntersection::TunPacketLegWithDpi,
             ]
         );
+    }
+
+    // -- AUD-T5-15: K3 конфигурационный вход (`tun_zapret_leg_configured`) --
+
+    use aeris_routing::{ChainRule, GroupKind, GroupSet, GroupSpec, RuleProviderSet, RuleSource};
+    use std::collections::BTreeMap;
+
+    /// Цепь из ONE правила `IP-CIDR,203.0.113.0/24,<target>`.
+    fn chain_with(target: &str) -> RuleChain {
+        RuleChain::compile(
+            &[ChainRule::new(
+                format!("IP-CIDR,203.0.113.0/24,{target}"),
+                RuleSource::Provider,
+            )],
+            &BTreeMap::new(),
+            &RuleProviderSet::new(),
+        )
+        .expect("chain compiles")
+    }
+
+    /// Набор групп: `name -> members` (select).
+    fn groups_of(specs: &[(&str, Vec<&str>)]) -> GroupSet {
+        GroupSet::compile(
+            &specs
+                .iter()
+                .map(|(name, members)| {
+                    GroupSpec::new(
+                        *name,
+                        GroupKind::Select,
+                        members.iter().map(|m| m.to_string()).collect(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )
+        .expect("groups compile")
+    }
+
+    #[test]
+    fn k3_config_input_direct_target() {
+        // Прямая цель ZAPRET → нога сконфигурирована.
+        let chain = chain_with("ZAPRET");
+        let groups = groups_of(&[]);
+        assert!(tun_zapret_leg_configured(&chain, &groups));
+        // Чистая цель (прокси) → нет.
+        let chain = chain_with("proxy-a");
+        assert!(!tun_zapret_leg_configured(&chain, &groups));
+    }
+
+    #[test]
+    fn k3_config_input_group_mediated() {
+        let groups = groups_of(&[("g1", vec!["ZAPRET"]), ("g2", vec!["node-a", "node-b"])]);
+        // Правило → группа g1 (содержит ZAPRET) → нога есть.
+        let chain = chain_with("g1");
+        assert!(tun_zapret_leg_configured(&chain, &groups));
+        // Правило → группа g2 (без ZAPRET) → ноги нет.
+        let chain = chain_with("g2");
+        assert!(!tun_zapret_leg_configured(&chain, &groups));
+    }
+
+    #[test]
+    fn k3_config_input_nested_group_and_cycle_safety() {
+        // Вложенная Reachability: g-outer → g-inner → ZAPRET.
+        let groups = groups_of(&[("g-outer", vec!["g-inner"]), ("g-inner", vec!["ZAPRET"])]);
+        let chain = chain_with("g-outer");
+        assert!(tun_zapret_leg_configured(&chain, &groups));
+
+        // Цикл членства (g-a → g-b → g-a, без ZAPRET) — обход
+        // завершается (не зацикливается), reachability нет.
+        let cyclic = groups_of(&[("g-a", vec!["g-b"]), ("g-b", vec!["g-a"])]);
+        let chain = chain_with("g-a");
+        assert!(!tun_zapret_leg_configured(&chain, &cyclic));
+    }
+
+    #[test]
+    fn k3_config_input_subrule_payload_target() {
+        // SUB-RULE: вкладная цель ZAPRET ловится рекурсией
+        // `rule_targets` (имя набора — метка, не цель).
+        let mut sub_rules: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        sub_rules.insert(
+            "set-a".to_owned(),
+            vec!["DOMAIN-SUFFIX,example,ZAPRET".to_owned()],
+        );
+        let chain = RuleChain::compile(
+            &[ChainRule::new(
+                "SUB-RULE,(DOMAIN-SUFFIX,example),set-a".to_owned(),
+                RuleSource::Provider,
+            )],
+            &sub_rules,
+            &RuleProviderSet::new(),
+        )
+        .expect("chain with sub-rule compiles");
+        let groups = groups_of(&[]);
+        assert!(tun_zapret_leg_configured(&chain, &groups));
     }
 }

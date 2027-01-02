@@ -82,8 +82,9 @@ use std::time::Duration;
 use aeris_config::ConfigDocument;
 use aeris_dpi::lua_runtime::DlogSink;
 use aeris_tun::{
-    DEFAULT_TUN_MTU, DeviceStartRequest, FrameDispatch, IphlpapiInterfaceOps, RandomIss,
-    TcpTerminationProfile, TcpTerminator, WfpRuntimeSession, WintunTunDevice, resolve_device_name,
+    DEFAULT_TUN_MTU, DeviceStartRequest, FrameDispatch, IphlpapiInterfaceOps, KillSwitchMode,
+    RandomIss, TcpTerminationProfile, TcpTerminator, WfpRuntimeSession, WintunTunDevice,
+    resolve_device_name,
 };
 
 use crate::core_root::{ModuleState, WindowsDpiModule, resolve_windivert_library};
@@ -150,6 +151,15 @@ struct SessionDpiPlane<'a> {
     document: &'a ConfigDocument,
     /// Сессионная ячейка плоскости (общая с хэндлом направления).
     dpi_state: &'a AtomicU8,
+    /// AUD-T5-15: вход K1 диагностики выравнивания — режим
+    /// Kill Switch в силе (полная сессия — из ассембли; сессионная-
+    /// без-TUN форма — из документа, тот же источник).
+    kill_switch_mode: KillSwitchMode,
+    /// AUD-T5-15: вход K3 — TUN-нога ZAPRET сконфигурирована
+    /// (полная сессия — статический обход поверхности маршрутизации
+    /// ДО консюма композицией; сессионная-без-TUN форма — честно
+    /// `false`: TUN-пайплайна в форме нет).
+    tun_zapret_leg_active: bool,
     /// Последнее НАБЛЮДЕННОЕ состояние (переход-детектор; `None` —
     /// движок не стартовал: фаза инертна).
     last: Option<ModuleState>,
@@ -169,6 +179,54 @@ impl DpiPlaneSeam for SessionDpiPlane<'_> {
             Ok(_) if owner.state() == ModuleState::Running => {
                 self.dpi_state.store(DPI_STATE_RUNNING, Ordering::Release);
                 eprintln!("aeris-core: the DPI plane is up");
+                // AUD-T5-15: диагностика выравнивания (D-g16 —
+                // «тихое пересечение запрещено»): точка встраивания —
+                // ЕДИНАЯ для обоих путей запуска, ПОСЛЕ WFP-коммита и
+                // ячейки RUNNING (контракт §3: оба плоскостных входа
+                // честны на момент вызова). Поведение при обнаружении
+                // — VIDIMOST', не отказ: все три класса — выбор
+                // оператора (запрет противоречил бы семантике).
+                // K2-вход: поверхность захвата — из ТОГО ЖЕ потока
+                // токенов, что и движок (`ZapretEngine::build` шаг 1-2):
+                // лёгкий грамматический проход (без lua/списков/io —
+                // детерминированное равенство). Провал парса здесь
+                // — внутренняя несогласованность (движок стартовал
+                // тем же набором): честная диагностика, K2 едет
+                // пропущенным (видимость вместо молчания).
+                let token_stream: Vec<String> = owner
+                    .applied()
+                    .map(|settings| {
+                        settings
+                            .strategies
+                            .iter()
+                            .flat_map(|strategy| strategy.args.iter().cloned())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let capture_set = match aeris_dpi::args::StrategySet::from_tokens(&token_stream) {
+                    Ok(set) => Some(set),
+                    Err(err) => {
+                        eprintln!(
+                            "aeris-core: DPI/kill-switch alignment: the capture-scope re-parse refused ({err}); the K2 check rides skipped"
+                        );
+                        None
+                    }
+                };
+                let report = crate::zapret_alignment::check_alignment(
+                    &crate::zapret_alignment::AlignmentInput {
+                        kill_switch_mode: self.kill_switch_mode,
+                        dpi_active: true,
+                        capture: capture_set.as_ref().map(|set| &set.engine.capture),
+                        tun_zapret_leg_active: self.tun_zapret_leg_active,
+                    },
+                );
+                for intersection in report {
+                    eprintln!(
+                        "aeris-core: DPI/kill-switch alignment: {intersection:?} — \
+                         the planes intersect (a visibility report, not a refusal; \
+                         zapret_alignment)"
+                    );
+                }
             }
             Ok(_) => {
                 // Теоретическая ветка (свежий владелец +
@@ -1407,6 +1465,14 @@ fn run_session(
         routing.groups.clone(),
     );
 
+    // AUD-T5-15: K3-вход диагностики выравнивания — СТАТИЧЕСКИЙ
+    // обход поверхности маршрутизации ДО консюма композицией (1410 —
+    // дисциплина «снимок до консюма», шаг (5a0)): нога ZAPRET
+    // считается сконфигурированной, если любая цель цепи — ZAPRET
+    // или группа, транзитивно содержащая его.
+    let tun_zapret_leg_active =
+        crate::zapret_alignment::tun_zapret_leg_configured(&routing.chain, &routing.groups);
+
     let mut session = WorkerSession::compose(
         &dns,
         routing.chain,
@@ -1656,6 +1722,8 @@ fn run_session(
         owner: Some(owner),
         document,
         dpi_state,
+        kill_switch_mode,
+        tun_zapret_leg_active,
         last: None,
     });
     let dpi_seam_arg: Option<&mut dyn crate::dpi_runtime::DpiPlaneSeam> = match dpi_seam.as_mut() {
@@ -1800,10 +1868,26 @@ fn run_sessionless(
         // переход-детектор шва — без пайплайна и наблюдателя
         // плоскости: наблюдатель шва `None`).
         Some(_) => {
+            // AUD-T5-15: входы диагностики выравнивания для
+            // сессионной-без-TUN формы — режим Kill Switch из ТОГО ЖЕ
+            // источника документа (отсутствующий ключ = дефолт
+            // DEFAULTS `proxy-only`; неизвестное написание —
+            // fail-closed, честный отказ — дисциплина «гейты до
+            // эффектов»); K3 — честно `false`: TUN-пайплайна в этой
+            // форме нет (нога ZAPRET не существует).
+            let kill_switch_mode = match document.kill_switch_mode() {
+                Some(value) => match KillSwitchMode::parse(value) {
+                    Ok((mode, _note)) => mode,
+                    Err(error) => return Err(format!("the kill-switch mode: {error}")),
+                },
+                None => KillSwitchMode::ProxyOnly,
+            };
             let mut seam = SessionDpiPlane {
                 owner: build_dpi_owner(None, dpi_state),
                 document,
                 dpi_state,
+                kill_switch_mode,
+                tun_zapret_leg_active: false,
                 last: None,
             };
             if seam.owner.is_none() {
@@ -2511,6 +2595,10 @@ mod tests {
             owner: Some(owner),
             document: &doc,
             dpi_state: &cell,
+            // AUD-T5-15: входы выравнивания — в тесте нет ни
+            // сессии, ни TUN-пайплайна: дефолт DEFAULTS + K3=false.
+            kill_switch_mode: KillSwitchMode::ProxyOnly,
+            tun_zapret_leg_active: false,
             last: None,
         };
         // Реальный поток старта: apply → start → пинг Active +

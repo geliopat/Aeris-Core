@@ -336,6 +336,55 @@ impl RuleChain {
                 .any(tree_requires_process)
     }
 
+    /// AUD-T5-15: every decision target written in the compiled
+    /// surface — chain entries, sub-rule sets and the provider
+    /// classical lists (the `requires_process` scan scope), with the
+    /// logic trees (`AND`/`OR`/`NOT`) and `SUB-RULE` payloads scanned
+    /// recursively. The integration layer asks «can this configuration
+    /// route a flow to the built-in target?» (the K3 alignment report —
+    /// `zapret_alignment::tun_zapret_leg_configured`) WITHOUT re-parsing
+    /// rule text or replaying flows. `SUB-RULE` contributes its nested
+    /// rule's target only — the set NAME is a diagnostic label, never a
+    /// decision target.
+    #[must_use]
+    pub fn rule_targets(&self) -> Vec<&str> {
+        fn collect<'a>(rule: &'a Rule, out: &mut Vec<&'a str>) {
+            match rule {
+                // the set name is a label, not a target — descend only
+                Rule::SubRule { rule: inner, .. } => collect(inner, out),
+                _ => {
+                    out.push(rule.target());
+                    match rule {
+                        Rule::And { rules, .. } | Rule::Or { rules, .. } => {
+                            for nested in rules {
+                                collect(nested, out);
+                            }
+                        }
+                        Rule::Not { rule: inner, .. } => collect(inner, out),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for entry in &self.entries {
+            collect(&entry.rule, &mut out);
+        }
+        for rules in self.sub_rules.values() {
+            for rule in rules {
+                collect(rule, &mut out);
+            }
+        }
+        for provider in self.providers.values() {
+            if let Some(classical) = provider.classical_rules() {
+                for rule in classical {
+                    collect(rule, &mut out);
+                }
+            }
+        }
+        out
+    }
+
     /// Number of chain entries.
     pub fn len(&self) -> usize {
         self.entries.len()
