@@ -812,6 +812,10 @@ impl VlessTunDialer {
     /// поток пампа, дом-граница решения 7). НЕактивный набор →
     /// общий [`Self::tls`] (нулевое изменение поведения).
     ///
+    /// AUD-T3A-09: plaintext-нода (`tls: false` — CONFIGURATION
+    /// дефолт) → общий [`Self::tls`] БЕЗ пер-нодовой сборки (диал-
+    /// путь берёт сырой TCP; конфиг инертен).
+    ///
     /// REALITY-композиция `ClientConfig` НЕ принимает (прецедент C6):
     /// на REALITY-ветвях поля НЕ распространяются (граница — доки
     /// полей спеки).
@@ -820,6 +824,15 @@ impl VlessTunDialer {
     /// Отказ билдера ([`aeris_connect::ConnectError`]: траст-стоп,
     /// ECH-резолв, сборка TLS); отравление кэша.
     fn tls_for(&self, proxy: &str, spec: &NodeSpec) -> io::Result<Arc<ClientConfig>> {
+        // AUD-T3A-09: plaintext-нода (`tls: false` — CONFIGURATION
+        // дефолт) — TLS-конфиг ИНЕРТЕН (диал-путь берёт сырой TCP;
+        // паритет mihomo `streamTLSConn` @ `vless.go:308-339`):
+        // пер-нодовая сборка НЕ выполняется (ECH-резолв/trust-поля —
+        // лишняя работа; security-режимы без TLS отселены на разборе
+        // спеки — «%s requires TLS»).
+        if !spec.tls {
+            return Ok(Arc::clone(&self.tls));
+        }
         if !spec.tls_overrides_active() {
             return Ok(Arc::clone(&self.tls));
         }
@@ -2078,6 +2091,7 @@ mod tests {
             uuid: "11223344-5566-7788-9900-aabbccddeeff".to_owned(),
             server: server.to_owned(),
             port,
+            tls: true,
             server_name: None,
             reality: None,
             network: aeris_connect::NodeNetwork::Tcp,

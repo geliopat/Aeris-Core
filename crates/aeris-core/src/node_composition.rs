@@ -1349,7 +1349,10 @@ mod tests {
         let mut with_smux = vmess("vm-smux", "s.example");
         with_smux["smux"] = serde_json::json!({ "enabled": true });
         let mut broken = vmess("vm-bad", "b.example");
-        broken["tls"] = serde_json::json!(false);
+        // AUD-T3A-09: `tls: false` БОЛЬШЕ НЕ провал разбора
+        // (CONFIGURATION дефолт `false` — plaintext легален);
+        // провал моделируется строгой формой порта.
+        broken["port"] = serde_json::json!("8443");
         let doc = document(serde_json::json!([
             vmess("vm-good", "g.example"),
             with_carrier,
@@ -1826,9 +1829,12 @@ mod tests {
 
     #[test]
     fn a_refused_entry_defers_and_the_siblings_survive() {
-        // tls: false → ParseRefused (отложен), валидные соседи живут.
+        // AUD-T3A-09: `tls: false` БОЛЬШЕ НЕ провал разбора
+        // (CONFIGURATION дефолт `false` — plaintext легален);
+        // отложение моделируется строгой формой порта — валидные
+        // соседи живут.
         let mut broken = vless("bad", "b.example");
-        broken["tls"] = serde_json::json!(false);
+        broken["port"] = serde_json::json!("443");
         let doc = document(serde_json::json!([broken, vless("good", "g.example")]));
         let comp = compose_nodes(&doc).expect("compose");
         assert_eq!(comp.nodes().len(), 1);

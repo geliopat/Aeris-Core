@@ -23,8 +23,13 @@
 //!   (mekya/quic) — [`ConnectError::Unsupported`]; Mihomo transport parity
 //!   is the P2 queue (PARITY §8), the gap is Aeris-level and identical
 //!   across protocols.
-//! * `tls: false` (plaintext) — [`ConnectError::Unsupported`], mirroring the
-//!   VLESS slice precedent (TLS is mandatory on this surface).
+//! * `tls: false` (plaintext) — ЛЕГАЛЕН с AUD-T3A-09 (CONFIGURATION
+//!   дефолт `false`; паритет mihomo `streamTLSConn` @
+//!   `vmess.go:346-379`: `if v.option.TLS {...}` — иначе сырой конн):
+//!   сырой TCP без хендшейка, ТОЛЬКО TCP-сеть ([`dial_stream`];
+//!   прочие сети — честный Unsupported). Security-режимы
+//!   (reality/shadow-tls/ech) ТРЕБУЮТ `tls: true` (mihomo «requires
+//!   TLS» @ `vmess.go:558-560`).
 //! * `reality-opts` на VMess-узле — ОБСЛУЖИВАЕТСЯ (A1): VMess+REALITY
 //!   композиция поверх TCP ([`connect_vmess_reality`] и UDP-семейство;
 //!   пумп-туннель [`aeris_reality::reality_dial`] — owned-дуплекс
@@ -171,6 +176,13 @@ pub struct VmessNodeSpec {
     pub server: String,
     /// Node server port (TLS port for the TCP transport).
     pub port: u16,
+    /// Нодный `tls` (AUD-T3A-09 — CONFIGURATION: допустим для ВСЕХ
+    /// протоколов, дефолт `false`): строгий bool; absent/null →
+    /// `false` (паритет mihomo `streamTLSConn` @ `vmess.go:346-379`).
+    /// Гейты: security-режимы требуют TLS («%s requires TLS» @
+    /// `vmess.go:558-560`); plaintext-диал — [`dial_stream`] (только
+    /// TCP-сеть; ограниченная поверхность T3A-09).
+    pub tls: bool,
     /// TLS SNI / certificate-verification name. `None` defaults to
     /// [`Self::server`].
     pub server_name: Option<String>,
@@ -178,7 +190,8 @@ pub struct VmessNodeSpec {
     /// паритет mihomo `vmess.go` `reality-opts` + Xray
     /// `streamSettings`. Инертен при `None`; при `Some` транспорт
     /// обязан быть `network: tcp` (гейт разбора) и `tls: true`
-    /// (существующий гейт — mihomo «requires TLS»).
+    /// (явный гейт разбора — mihomo «requires TLS» @
+    /// `vmess.go:558-560`).
     pub reality: Option<crate::RealityOpts>,
     /// `client-fingerprint` (A1): профиль формовки `ClientHello`
     /// REALITY-хендшейка ([`aeris_reality::RealityConfig`]).
@@ -271,6 +284,7 @@ impl std::fmt::Debug for VmessNodeSpec {
             .field("uuid", &"<redacted>")
             .field("server", &self.server)
             .field("port", &self.port)
+            .field("tls", &self.tls)
             .field("server_name", &self.server_name)
             .field("reality", &self.reality)
             .field("fingerprint", &self.fingerprint)
@@ -304,12 +318,16 @@ impl VmessNodeSpec {
     /// concern from node identity.
     ///
     /// Fail-closed on this slice's scope (see the module docs): VMess over
-    /// TCP / WebSocket / plain HTTP / GUN / h2 / mKCP with TLS is served; a
-    /// `network` outside that set (quic/…), `tls: false`, a `reality-opts`
-    /// over a non-tcp `network`, an unknown `cipher`/`packet-encoding`
-    /// value, a missing `uuid`/`cipher`, or a malformed field is rejected
-    /// rather than silently downgraded. `reality-opts` на `network: tcp` —
-    /// обслуживается A1-композицией ([`connect_vmess_reality`]).
+    /// TCP / WebSocket / plain HTTP / GUN / h2 / mKCP is served; a
+    /// `network` outside that set (quic/…), a `reality-opts` over a
+    /// non-tcp `network`, a security mode (reality/shadow-tls/ech) WITHOUT
+    /// `tls: true` (mihomo «requires TLS» @ `vmess.go:558-560`), an
+    /// unknown `cipher`/`packet-encoding` value, a missing `uuid`/`cipher`,
+    /// or a malformed field is rejected rather than silently downgraded.
+    /// `reality-opts` на `network: tcp` — обслуживается A1-композицией
+    /// ([`connect_vmess_reality`]). `tls` — AUD-T3A-09 (CONFIGURATION
+    /// дефолт `false`): absent/null → plaintext (диал-гейт: только
+    /// TCP-сеть — [`dial_stream`]).
     pub fn from_proxy_json(
         value: &serde_json::Value,
         target: TargetSpec,
@@ -358,15 +376,19 @@ impl VmessNodeSpec {
             _ => return Err(ConnectError::Unsupported("network")),
         };
 
-        // TLS: mandatory on this surface (plaintext fails closed, VLESS
-        // precedent). REALITY composition (A1) additionally REQUIRES
-        // `tls: true` — mihomo «requires TLS» семантика
-        // (vmess.go securityMode-гейт); этот гейт его уже покрывает.
-        match obj.get("tls").and_then(serde_json::Value::as_bool) {
-            Some(true) => {}
-            Some(false) => return Err(ConnectError::Unsupported("tls (plaintext)")),
-            None => return Err(ConnectError::MissingField("proxies[].tls")),
-        }
+        // TLS (AUD-T3A-09 — CONFIGURATION: дефолт `false`, допустим
+        // для ВСЕХ протоколов): строгий bool; absent/null → `false`
+        // (plaintext TCP — паритет mihomo `streamTLSConn` @
+        // `vmess.go:346-379`: `if v.option.TLS {...}` — иначе сырой
+        // конн). Не-bool → InvalidField. REALITY-композиция (A1)
+        // дополнительно ТРЕБУЕТ `tls: true` — mihomo «requires TLS»
+        // семантика (`vmess.go:558-560`): гейт ниже (после разбора
+        // reality/ech/shadow-tls).
+        let tls = match obj.get("tls") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(serde_json::Value::Bool(b)) => *b,
+            Some(_) => return Err(ConnectError::InvalidField("proxies[].tls")),
+        };
         // A1: REALITY-композиция VMess+REALITY (паритет mihomo
         // `vmess.go` `reality-opts` + Xray `streamSettings`).
         // Единый парсер ([`crate::parse_reality_opts`]); транспорт —
@@ -440,6 +462,27 @@ impl VmessNodeSpec {
             return Err(ConnectError::Unsupported(
                 "reality-opts with ech-opts (vmess)",
             ));
+        }
+        // AUD-T3A-09: security-режимы ТРЕБУЮТ TLS (паритет mihomo
+        // `vmess.go:558-560`: `securityMode != "" && !option.TLS` →
+        // «%s requires TLS»). restls/jls/tlsmirror — всегда
+        // Unsupported выше (контент-гейт/nil-гейт), поэтому в гейт
+        // не входят. ECH — НЕ securityMode эталона (без TLS инертен),
+        // но Aeris ОТКЛОНЯЕТ вместо тихой инертности (дисциплина
+        // client-fingerprint/reality+ws: отклонять, а не тихо
+        // ухудшать).
+        if reality.is_some() && !tls {
+            return Err(ConnectError::Unsupported(
+                "reality-opts requires tls (vmess)",
+            ));
+        }
+        if shadow_tls.is_some() && !tls {
+            return Err(ConnectError::Unsupported(
+                "shadow-tls-opts requires tls (vmess)",
+            ));
+        }
+        if ech.is_some() && !tls {
+            return Err(ConnectError::Unsupported("ech-opts requires tls (vmess)"));
         }
         // Паритет mihomo vmess.go:565-570: `ShadowTLS` на mkcp/kcp
         // сети → ошибка («only supports TCP transports» — эталон
@@ -530,6 +573,7 @@ impl VmessNodeSpec {
             uuid,
             server: server.to_owned(),
             port,
+            tls,
             server_name,
             reality,
             fingerprint,
@@ -693,12 +737,32 @@ fn vmess_target_address(host: &str) -> Result<aeris_vmess::Address, ConnectError
 /// WS/HTTPUpgrade или plain HTTP — [`crate::dial_transport`]). Протокольный
 /// отказ на доступном адресе авторитетен (без cross-family retry), matching
 /// `connect_node`.
+///
+/// AUD-T3A-09: plaintext (`tls: false` — CONFIGURATION дефолт) — сырой
+/// TCP БЕЗ хендшейка (паритет `streamTLSConn` @ `vmess.go:346-379`);
+/// ограниченная поверхность: только TCP-сеть, прочие сети — честный
+/// Unsupported (фоллоу-аут — PARITY/вопрос-лист T3A-09).
 async fn dial_stream(
     spec: &VmessNodeSpec,
     transport: &Transport,
     tls: &Arc<ClientConfig>,
     node_resolver: Option<&NodeResolver>,
 ) -> Result<VmessStream, ConnectError> {
+    // AUD-T3A-09: plaintext-ветка — ДО плана TLS (SNI/ALPN инертны).
+    if !spec.tls {
+        if spec.network != NodeNetwork::Tcp {
+            return Err(ConnectError::Unsupported("plaintext network (dial path)"));
+        }
+        let stream = crate::dial_plaintext_tcp(
+            transport,
+            &spec.server,
+            spec.port,
+            &spec.dial,
+            node_resolver,
+        )
+        .await?;
+        return Ok(VmessStream::Plain(stream));
+    }
     // TLS SNI по сети (mihomo vmess.go @ af0c8cd6): ws → servername →
     // кастомный Host из ws-opts → хост узла (`ws_tls_sni`); tcp/http →
     // servername → хост узла (существующая семантика `server_name_for`).
@@ -868,9 +932,10 @@ fn vmess_client(spec: &VmessNodeSpec) -> Result<aeris_vmess::VmessClient, Connec
 /// Establish a VMess TCP stream session (command 1) to `spec` using
 /// `transport` and the caller-supplied TLS configuration `tls`.
 ///
-/// Flow: target address → resolve → transport TCP connect → TLS upgrade →
-/// VMess handshake. The session owns the upgraded stream; the caller reads
-/// and writes the target's bytes through it.
+/// Flow: target address → resolve → transport TCP connect → TLS upgrade
+/// (AUD-T3A-09: plaintext `tls: false` — сырой TCP без хендшейка,
+/// [`dial_stream`]) → VMess handshake. The session owns the upgraded
+/// stream; the caller reads and writes the target's bytes through it.
 pub async fn connect_vmess(
     spec: &VmessNodeSpec,
     transport: &Transport,
@@ -1613,10 +1678,11 @@ mod tests {
         let opts = spec.grpc_opts.expect("opts");
         assert_eq!(opts.service_name, "Svc");
         assert_eq!(opts.ping_interval, 30);
-        assert!(matches!(
-            VmessNodeSpec::from_proxy_json(&vmess_json(json!({ "tls": false })), target()),
-            Err(ConnectError::Unsupported("tls (plaintext)"))
-        ));
+        // AUD-T3A-09: `tls: false` — легальная plaintext-нода
+        // (CONFIGURATION дефолт `false`): парсится, `tls == false`.
+        let spec = VmessNodeSpec::from_proxy_json(&vmess_json(json!({ "tls": false })), target())
+            .expect("plaintext parses");
+        assert!(!spec.tls);
         // A1: `reality-opts` БОЛЬШЕ НЕ отклоняется — активный блок
         // парсится в RealityOpts (композция VMess+REALITY, TCP);
         // шейп-ошибки fail-closed там же.
@@ -1698,16 +1764,21 @@ mod tests {
             );
         }
 
-        // `tls: false` + reality → существующий гейт plaintext
-        // срабатывает ПЕРЕД reality-парсингом (mihomo «requires
-        // TLS» покрыт гейтом `tls`).
+        // AUD-T3A-09: `tls: false` + reality → ЯВНЫЙ гейт
+        // «reality-opts requires tls» (паритет mihomo «%s requires
+        // TLS» @ vmess.go:558-560). До фикса комбинацию отклонял
+        // неявный гейт `tls` (plaintext → Unsupported) — поведение
+        // класса «комбинация отклонена» сохранено.
         let mut no_tls = vmess_json(json!({ "reality-opts": { "public-key": TEST_REALITY_KEY } }));
         no_tls
             .as_object_mut()
             .expect("obj")
             .insert("tls".into(), json!(false));
         let err = VmessNodeSpec::from_proxy_json(&no_tls, target()).unwrap_err();
-        assert!(matches!(err, ConnectError::Unsupported("tls (plaintext)")));
+        assert!(matches!(
+            err,
+            ConnectError::Unsupported("reality-opts requires tls (vmess)")
+        ));
 
         // Шейп-ошибки блока — fail-closed (единый парсер).
         assert!(matches!(
@@ -1767,6 +1838,66 @@ mod tests {
         let dbg = format!("{spec:?}");
         assert!(dbg.contains("<redacted>"), "{dbg}");
         assert!(!dbg.contains(TEST_REALITY_KEY), "{dbg}");
+    }
+
+    /// AUD-T3A-09: `tls` — строгий bool с CONFIGURATION-дефолтом
+    /// `false` (absent/null → `false`); не-bool → InvalidField;
+    /// plaintext + security-режимы → явный «requires TLS»-гейт
+    /// (паритет mihomo «%s requires TLS» @ vmess.go:558-560).
+    #[test]
+    fn tls_strict_bool_defaults_and_security_gates() {
+        // Дефолты: absent/null → false.
+        let mut absent = vmess_json(json!({}));
+        absent.as_object_mut().expect("obj").remove("tls");
+        assert!(
+            !VmessNodeSpec::from_proxy_json(&absent, target())
+                .expect("absent tls")
+                .tls
+        );
+        let mut null = vmess_json(json!({}));
+        null.as_object_mut()
+            .expect("obj")
+            .insert("tls".into(), json!(null));
+        assert!(
+            !VmessNodeSpec::from_proxy_json(&null, target())
+                .expect("null tls")
+                .tls
+        );
+        // Не-bool — fail-closed (дисциплина строгого парсинга).
+        for bad in [json!("yes"), json!(1), json!([]), json!({})] {
+            let err = VmessNodeSpec::from_proxy_json(
+                &vmess_json(json!({ "tls": bad.clone() })),
+                target(),
+            )
+            .expect_err("non-bool tls");
+            assert!(
+                matches!(err, ConnectError::InvalidField("proxies[].tls")),
+                "tls={bad} → InvalidField, got {err:?}"
+            );
+        }
+        // Plaintext + shadow-tls/ech → явный гейт (реали-гейт — в
+        // reality-тесте выше).
+        let shadowtls = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({ "tls": false, "shadow-tls-opts": { "password": "pw" } })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            shadowtls,
+            ConnectError::Unsupported("shadow-tls-opts requires tls (vmess)")
+        ));
+        let ech = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({
+                "tls": false,
+                "ech-opts": { "enable": true, "query-server-name": "node.example" }
+            })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            ech,
+            ConnectError::Unsupported("ech-opts requires tls (vmess)")
+        ));
     }
 
     #[test]

@@ -541,6 +541,7 @@ mod tests {
             uuid: "11223344-5566-7788-9900-aabbccddeeff".to_owned(),
             server: server.to_owned(),
             port,
+            tls: true,
             server_name: None,
             reality: None,
             network: aeris_connect::NodeNetwork::Tcp,

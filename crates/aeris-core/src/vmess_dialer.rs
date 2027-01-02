@@ -14,7 +14,8 @@
 //! Таблица решений спеки (модуль-док `aeris-connect::vmess`):
 //! `reality-opts` → REALITY-туннель (дедлайн
 //! [`REALITY_HANDSHAKE_DEADLINE`]); иначе TLS вызывающей стороны
-//! (VMess требует `tls: true` — гейт `aeris-config`); транспортная
+//! (AUD-T3A-09: `tls: false` — легальная plaintext-нода, CONFIGURATION
+//! дефолт; гейты security-режимов — на разборе спеки); транспортная
 //! сеть узла (ws/http/grpc/h2/mkcp) консумируется ВНУТРИ
 //! `dial_stream` (аэрейс-проводка не дублирует апгрейды).
 //!
@@ -38,7 +39,9 @@
 //!   `tun_bridge` контракт решение 7).
 //! * VMess+`tls` — TLS-конфиг вызывающей стороны (системный траст —
 //!   `tun_direction`); `None` при требующемся TLS — честный io-отказ
-//!   (прецедент ss2022+`tls`).
+//!   (прецедент ss2022+`tls`). AUD-T3A-09: plaintext-нода
+//!   (`tls: false`) конфиг вызывающей стороны НЕ требует (диал
+//!   инертен к нему — [`VmessTunDialer::node_tls`]).
 //! * XUDP globalID — ВСЕГДА нулевой (документированная аппроксимация,
 //!   прецедент vless `connect_node_xudp`: мост не протакивает
 //!   source-адрес → поле опущено = семантика эталона «источник
@@ -340,11 +343,32 @@ impl VmessTunDialer {
     /// 01.01.2027): активный гейт `tls_overrides_active()` → пер-нода
     /// [`vmess_client_tls`] (кэш — строится ОДИН раз на ноду);
     /// инертный набор → конфиг вызывающей стороны (честный отказ при
-    /// `None` — VMess требует `tls: true`; гейт спеки —
-    /// `aeris-config`). REALITY-ветка конфиг НЕ консумирует
-    /// (туннель самодостаточен) — метод вызывается ТОЛЬКО из
-    /// не-REALITY ветки.
+    /// `None` — гейт спеки — `aeris-config`). REALITY-ветка конфиг НЕ
+    /// консумирует (туннель самодостаточен) — метод вызывается ТОЛЬКО
+    /// из не-REALITY ветки.
+    ///
+    /// AUD-T3A-09: plaintext-нода (`tls: false` — CONFIGURATION
+    /// дефолт) — TLS-конфиг ИНЕРТЕН (диал-путь берёт сырой TCP;
+    /// паритет mihomo `streamTLSConn` @ `vmess.go:346-379`): конфиг
+    /// вызывающей стороны НЕ требуется (прежний «VMess требует
+    /// `tls: true`» — СНЯТ); если он есть — возвращаем его (диал его
+    /// проигнорирует), иначе — инертный конфиг с ПУТЫМ хранилищем
+    /// корней (в хендшейк НИКОГДА не уходит).
     fn node_tls(&mut self, proxy: &str, spec: &VmessNodeSpec) -> io::Result<Arc<ClientConfig>> {
+        if !spec.tls {
+            if let Some(tls) = self.tls.clone() {
+                return Ok(tls);
+            }
+            return Ok(Arc::new(
+                rustls::ClientConfig::builder_with_provider(Arc::new(
+                    rustls::crypto::aws_lc_rs::default_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .map_err(|_| io::Error::other("inert plaintext tls config"))?
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth(),
+            ));
+        }
         if spec.tls_overrides_active() {
             if let Some(tls) = self.tls_cache.get(proxy) {
                 return Ok(Arc::clone(tls));

@@ -551,6 +551,13 @@ fn err_field_path(err: &aeris_kcp::Error) -> &'static str {
 pub enum TransportStream {
     /// TCP + TLS.
     Tls(tokio_rustls::client::TlsStream<aeris_transport::TcpStreamHandle>),
+    /// AUD-T3A-09: plaintext TCP (`tls: false` — CONFIGURATION
+    /// дефолт): сырой TCP-стрим БЕЗ TLS-хендшейка (паритет mihomo
+    /// `streamTLSConn` @ `vless.go:308-339` / `vmess.go:346-379`:
+    /// `if option.TLS {...}` — иначе конн как есть). Ограниченная
+    /// поверхность T3A-09: только TCP-сеть (прочие сети с
+    /// `tls: false` — честный Unsupported в диал-пути).
+    Plain(aeris_transport::TcpStreamHandle),
     /// WebSocket / HTTPUpgrade-дуплекс после 101-апгрейда.
     Ws(
         aeris_websocket::Upgraded<
@@ -701,6 +708,7 @@ impl AsyncRead for TransportStream {
         // V2Stream — при Unpin внутреннего стрима).
         match self.get_mut() {
             Self::Tls(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            Self::Plain(s) => std::pin::Pin::new(s).poll_read(cx, buf),
             Self::Ws(s) => std::pin::Pin::new(s).poll_read(cx, buf),
             Self::Http(s) => std::pin::Pin::new(s).poll_read(cx, buf),
             Self::Gun(s) => std::pin::Pin::new(s).poll_read(cx, buf),
@@ -729,6 +737,7 @@ impl AsyncWrite for TransportStream {
     ) -> std::task::Poll<std::io::Result<usize>> {
         match self.get_mut() {
             Self::Tls(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            Self::Plain(s) => std::pin::Pin::new(s).poll_write(cx, buf),
             Self::Ws(s) => std::pin::Pin::new(s).poll_write(cx, buf),
             Self::Http(s) => std::pin::Pin::new(s).poll_write(cx, buf),
             Self::Gun(s) => std::pin::Pin::new(s).poll_write(cx, buf),
@@ -749,6 +758,7 @@ impl AsyncWrite for TransportStream {
     ) -> std::task::Poll<std::io::Result<()>> {
         match self.get_mut() {
             Self::Tls(s) => std::pin::Pin::new(s).poll_flush(cx),
+            Self::Plain(s) => std::pin::Pin::new(s).poll_flush(cx),
             Self::Ws(s) => std::pin::Pin::new(s).poll_flush(cx),
             Self::Http(s) => std::pin::Pin::new(s).poll_flush(cx),
             Self::Gun(s) => std::pin::Pin::new(s).poll_flush(cx),
@@ -769,6 +779,7 @@ impl AsyncWrite for TransportStream {
     ) -> std::task::Poll<std::io::Result<()>> {
         match self.get_mut() {
             Self::Tls(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            Self::Plain(s) => std::pin::Pin::new(s).poll_shutdown(cx),
             Self::Ws(s) => std::pin::Pin::new(s).poll_shutdown(cx),
             Self::Http(s) => std::pin::Pin::new(s).poll_shutdown(cx),
             Self::Gun(s) => std::pin::Pin::new(s).poll_shutdown(cx),
@@ -795,6 +806,15 @@ pub struct NodeSpec {
     pub server: String,
     /// Node server port (TLS port for the TCP transport).
     pub port: u16,
+    /// Нодный `tls` (AUD-T3A-09 — CONFIGURATION: допустим для ВСЕХ
+    /// протоколов, дефолт `false`): строгий bool; absent/null →
+    /// `false` (PARITY mihomo `streamTLSConn` @ `vless.go:308-339`:
+    /// `if v.option.TLS {...}` — иначе сырой конн). Консумпция:
+    /// гейты security-режимов на разборе («%s requires TLS» @
+    /// `vless.go:558-560`) + диал-путь (plaintext — только TCP-
+    /// сеть; прочие сети с `tls: false` — честный Unsupported,
+    /// ограниченная поверхность T3A-09).
+    pub tls: bool,
     /// TLS SNI / certificate-verification name. `None` defaults to [`Self::server`].
     pub server_name: Option<String>,
     /// REALITY credentials; `None` means plain VLESS-over-TLS.
@@ -1051,7 +1071,10 @@ pub enum ConnectError {
     /// A config field is present but of the wrong type or format.
     InvalidField(&'static str),
     /// A config requests a feature not supported by this connect slice
-    /// (plaintext TLS, non-TCP transport, Vision flow, REALITY, VMess
+    /// (plaintext TLS on TLS-mandatory protocols — trojan/anytls/
+    /// hysteria2/tuic; VLESS/VMess plaintext — легален с AUD-T3A-09
+    /// (CONFIGURATION дефолт `false`), поверхность — TCP-сеть;
+    /// non-TCP transport, Vision flow, REALITY, VMess
     /// `packet-encoding`/`reality-opts`, Trojan add-on blocks). Fail-closed.
     Unsupported(&'static str),
 }
@@ -1218,11 +1241,21 @@ impl NodeSpec {
                 "reality-opts over ws/http/grpc/h2",
             ));
         }
-        match obj.get("tls").and_then(serde_json::Value::as_bool) {
-            Some(true) => {}
-            Some(false) => return Err(ConnectError::Unsupported("tls (plaintext)")),
-            None => return Err(ConnectError::MissingField("proxies[].tls")),
-        }
+        // AUD-T3A-09: `tls` — CONFIGURATION (допустим для ВСЕХ
+        // протоколов, дефолт `false`): строгий bool; absent/null →
+        // `false` (plaintext TCP — паритет mihomo `streamTLSConn` @
+        // `vless.go:308-339`: `if v.option.TLS {...}` — иначе сырой
+        // конн; `NewVless` НЕ требует ключ — Go-дефолт false).
+        // Не-bool → InvalidField (дисциплина строгого парсинга).
+        // Гейты security-режимов («%s requires TLS» @
+        // `vless.go:558-560`) — ниже (после разбора reality/ech/
+        // shadow-tls). Plaintext-диал: [`dial_node_stream`] (только
+        // TCP-сеть; ограниченная поверхность T3A-09).
+        let tls = match obj.get("tls") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(serde_json::Value::Bool(b)) => *b,
+            Some(_) => return Err(ConnectError::InvalidField("proxies[].tls")),
+        };
         // 12-49C P5: `encryption` — строка конфигурации VLESS-шифрования
         // (mihomo `vless.go:71`; фабричный `NewClient` при
         // конструировании адаптера). absent/null/`""`/`"none"` → `None`
@@ -1275,6 +1308,32 @@ impl NodeSpec {
         }
         if crate::content_gated(obj, "jls-opts", "proxies[].jls-opts")? {
             return Err(ConnectError::Unsupported("jls-opts"));
+        }
+        // AUD-T3A-09: security-режимы ТРЕБУЮТ TLS (паритет mihomo
+        // `vless.go:558-560`: `securityMode != "" && !option.TLS` →
+        // «%s requires TLS»). restls/jls — всегда Unsupported выше
+        // (контент-гейт), поэтому в гейт не входят. ECH — НЕ
+        // securityMode эталона (без TLS инертен), но Aeris ОТКЛОНЯЕТ
+        // вместо тихой инертности (дисциплина client-fingerprint/
+        // reality+ws: отклонять, а не тихо ухудшать).
+        if reality.is_some() && !tls {
+            return Err(ConnectError::Unsupported("reality-opts requires tls"));
+        }
+        if shadow_tls.is_some() && !tls {
+            return Err(ConnectError::Unsupported("shadow-tls-opts requires tls"));
+        }
+        if ech.is_some() && !tls {
+            return Err(ConnectError::Unsupported("ech-opts requires tls"));
+        }
+        // AUD-T3A-09 + документированный разрыв
+        // ([`crate`] тест `tls_encryption_interop` — модуль-док):
+        // plaintext + VLESS Encryption — ОТДЕЛЬНАЯ комбинация
+        // owner-decision; она остаётся ОТКЛОНЁННОЙ (fail-closed).
+        // До фикса T3A-09 отклонение было неявным (гейт `tls`);
+        // теперь, когда plaintext легален (CONFIGURATION дефолт
+        // `false`), гейт ЯВНЫЙ — поведение комбинации НЕ изменилось.
+        if encryption.is_some() && !tls {
+            return Err(ConnectError::Unsupported("encryption requires tls"));
         }
         // Взаимоисключения securityModes (паритет mihomo
         // vless.go:538-553: ShadowTLS/REALITY >1 → ошибка; restls/
@@ -1336,6 +1395,7 @@ impl NodeSpec {
             uuid: uuid.to_owned(),
             server: server.to_owned(),
             port,
+            tls,
             server_name,
             reality,
             network,
@@ -2656,6 +2716,33 @@ pub(crate) struct TransportUpgrade<'a> {
     pub mkcp: Option<aeris_kcp::MkcpConfig>,
 }
 
+/// AUD-T3A-09: plaintext TCP-диал (`tls: false` — CONFIGURATION
+/// дефолт): тот же цикл адресов/политика что и [`dial_transport`]
+/// (резолв с фильтром семейств → индекс интерфейса → гонка/серийно
+/// `tcp-concurrent`), НО БЕЗ TLS-хендшейка (паритет mihomo
+/// `streamTLSConn` @ `vless.go:308-339`: `if option.TLS {...}` —
+/// иначе сырой конн).
+async fn dial_plaintext_tcp(
+    transport: &Transport,
+    server: &str,
+    port: u16,
+    dial: &basic_dial::DialOptions,
+    node_resolver: Option<&NodeResolver>,
+) -> Result<aeris_transport::TcpStreamHandle, ConnectError> {
+    let addrs = resolve_server_with(server, port, dial.ip_version, node_resolver).await?;
+    let bind_index = basic_dial::resolve_bind_index(dial)?;
+    basic_dial::race_dial(addrs, crate::dial_policy::tcp_concurrent(), |addr| {
+        let transport = transport.clone();
+        let dial = dial.clone();
+        async move {
+            basic_dial::connect_transport_stream(&transport, addr, &dial, bind_index)
+                .await
+                .map_err(ConnectError::Transport)
+        }
+    })
+    .await
+}
+
 /// Задиспаться к узлу по его транспортная сеть (dual-stack, адрес за
 /// адресом) и вернуть стрим сессии: TCP+TLS, TCP+TLS+WS/HTTPUpgrade-апгрейд
 /// или TCP+TLS+plain HTTP. Протокольный отказ на доступном адресе
@@ -3234,6 +3321,13 @@ pub(crate) fn sugar_udp_encoding(
 /// `Base.UDP`; прецедент [`crate::connect_trojan_udp`] /
 /// [`crate::connect_shadowsocks2022_udp`]) — нода без заявленной UDP-
 /// способности отклоняется [`ConnectError::Unsupported`] ДО диала.
+///
+/// AUD-T3A-06: `spec.packet_addr` — честный [`ConnectError::Unsupported`]
+/// ДО диала (док [`NodeSpec::packet_addr`]: packetaddr-фрейминг —
+/// отдельный трек; PARITY VLESS-строка: «документированный
+/// Unsupported-гейт»). Без гейта узел `packet-encoding: packetaddr`
+/// (sugar → `packet_addr=true, xudp=false`) СКРЫТНО падал бы в
+/// обычный UDP-датаграммный фрейминг вместо обещанного отказа.
 pub async fn connect_node_udp(
     spec: &NodeSpec,
     transport: &Transport,
@@ -3247,6 +3341,11 @@ pub async fn connect_node_udp(
         return Err(ConnectError::Unsupported(
             "UDP connection requires udp: true",
         ));
+    }
+    // AUD-T3A-06: packet-addr-ветка — честный Unsupported ДО диала
+    // (зеркало гейта [`connect_node_xudp`]; сообщение то же).
+    if spec.packet_addr {
+        return Err(ConnectError::Unsupported("packet-addr framing (dial path)"));
     }
     let account_id = parse_account_id(&spec.uuid)?;
     let address = target_address(&spec.target.host)?;
@@ -3416,6 +3515,27 @@ async fn dial_node_stream(
     node_resolver: Option<&NodeResolver>,
     pool: Option<Arc<XhttpPool>>,
 ) -> Result<TransportStream, ConnectError> {
+    // AUD-T3A-09: plaintext (`tls: false` — CONFIGURATION дефолт):
+    // сырой TCP БЕЗ хендшейка (паритет `streamTLSConn` @
+    // `vless.go:308-339`). Ограниченная поверхность: только
+    // TCP-сеть; прочие сети с `tls: false` (включая xhttp — сессия
+    // владеет собственным TCP+TLS+h2 диалом) — честный
+    // Unsupported (plaintext-транспорты ws/http/grpc/h2/mkcp —
+    // фоллоу-аут, PARITY/вопрос-лист T3A-09).
+    if !spec.tls {
+        if spec.network != NodeNetwork::Tcp {
+            return Err(ConnectError::Unsupported("plaintext network (dial path)"));
+        }
+        let stream = dial_plaintext_tcp(
+            transport,
+            &spec.server,
+            spec.port,
+            &spec.dial,
+            node_resolver,
+        )
+        .await?;
+        return Ok(TransportStream::Plain(stream));
+    }
     // Destructure: `tls_sni`/`tls_cfg` уходят в диал, опции апгрейда —
     // в `TransportUpgrade` (VLESS kcp-ветку не имеет — `network ==
     // Mkcp` отсекается на разборе (`from_proxy_json`); блок инертен).
@@ -3499,6 +3619,18 @@ async fn dial_node_stream_carried<S>(
 where
     S: CarriedStream,
 {
+    // AUD-T3A-09: plaintext carried (`tls: false`) — стрим несущего
+    // консумируется КАК ЕСТЬ (паритет `streamTLSConn`: без TLS-
+    // обёртки); сеть — только TCP (ограниченная поверхность та же,
+    // что и [`dial_node_stream`]).
+    if !spec.tls {
+        if spec.network != NodeNetwork::Tcp {
+            return Err(ConnectError::Unsupported(
+                "plaintext network (carried dial path)",
+            ));
+        }
+        return Ok(TransportStream::Carried(Box::new(carrier)));
+    }
     let VlessDialPlan {
         tls_sni,
         tls_cfg,
@@ -3618,6 +3750,9 @@ where
 ///
 /// 12-43 P1: нодный флаг `udp` гейтит путь (зеркало [`connect_node_udp`])
 /// — отказ [`ConnectError::Unsupported`] ДО диала несущего стрима.
+///
+/// AUD-T3A-06: `spec.packet_addr` — честный [`ConnectError::Unsupported`]
+/// ДО диала несущего стрима (зеркало гейта [`connect_node_udp`]).
 pub async fn connect_node_udp_carried<S>(
     spec: &NodeSpec,
     carrier: S,
@@ -3632,6 +3767,11 @@ where
         return Err(ConnectError::Unsupported(
             "UDP connection requires udp: true",
         ));
+    }
+    // AUD-T3A-06: packet-addr-ветка — честный Unsupported ДО диала
+    // несущего стрима (зеркало [`connect_node_udp`]).
+    if spec.packet_addr {
+        return Err(ConnectError::Unsupported("packet-addr framing (dial path)"));
     }
     let account_id = parse_account_id(&spec.uuid)?;
     let address = target_address(&spec.target.host)?;
@@ -4653,6 +4793,117 @@ mod tests {
         }
     }
 
+    /// AUD-T3A-06: узел `packet-encoding: packetaddr` (sugar →
+    /// `packet_addr=true, xudp=false`) — UDP-путь отклоняет ЧЕСТНЫМ
+    /// [`ConnectError::Unsupported`] ДО диала, а не падает СКРЫТНО в
+    /// обычный UDP-датаграммный фрейминг (док [`NodeSpec::packet_addr`]:
+    /// «до него — Unsupported-гейт на UDP-диале»; PARITY VLESS-строка:
+    /// packetaddr-фрейминг — отдельный трек, документированный гейт).
+    /// Зеркало: прямой путь + каскадный (`dialer-proxy`).
+    #[tokio::test]
+    async fn connect_node_udp_rejects_packet_addr_before_dialing() {
+        let card = {
+            let mut card = minimal_vless();
+            card["packet-encoding"] = serde_json::json!("packetaddr");
+            card_with_udp(card, serde_json::Value::Bool(true))
+        };
+        let spec = NodeSpec::from_proxy_json(&proxy_json(card), target()).expect("spec");
+        // Sugar-вердикт ноды: packet-addr-ветка (xudp=false).
+        assert!(spec.packet_addr && !spec.xudp);
+        let (transport, tls) = inert_transport_and_tls();
+        // 1) Прямой путь: гейт — первое утверждение после `!udp`;
+        // инертный транспорт/TLS не трогается.
+        let err = match connect_node_udp(&spec, &transport, tls.clone(), None, None).await {
+            Err(err) => err,
+            Ok(_) => panic!("packet-addr must fail closed"),
+        };
+        assert!(matches!(
+            err,
+            ConnectError::Unsupported("packet-addr framing (dial path)")
+        ));
+        // 2) Каскадный путь (dialer-proxy): зеркало гейта — отказ ДО
+        // диала несущего стрима (пустой duplex не консумируется).
+        let (carrier, _sink) = tokio::io::duplex(64);
+        let err = match connect_node_udp_carried(&spec, carrier, tls).await {
+            Err(err) => err,
+            Ok(_) => panic!("carried packet-addr must fail closed"),
+        };
+        assert!(matches!(
+            err,
+            ConnectError::Unsupported("packet-addr framing (dial path)")
+        ));
+    }
+
+    /// AUD-T3A-09: plaintext (`tls: false`) — ограниченная поверхность:
+    /// только TCP-сеть. Прочие сети (включая xhttp — сессия владеет
+    /// собственным TCP+TLS+h2 диалом) отклоняются ЧЕСТНЫМ
+    /// [`ConnectError::Unsupported`] ДО диала (зеркало: прямой путь +
+    /// каскадный `dialer-proxy`).
+    #[tokio::test]
+    async fn plaintext_dial_gates_non_tcp_networks_before_dialing() {
+        let mut card = minimal_vless();
+        card["tls"] = serde_json::json!(false);
+        card["network"] = serde_json::json!("ws");
+        let spec = NodeSpec::from_proxy_json(&proxy_json(card), target()).expect("spec");
+        assert!(!spec.tls);
+        let (transport, tls) = inert_transport_and_tls();
+        // 1) Прямой путь: гейт — первое утверждение plaintext-ветки;
+        // инертный транспорт/TLS не трогается.
+        let err = match dial_node_stream(&spec, &transport, &tls, None, None).await {
+            Err(err) => err,
+            Ok(_) => panic!("plaintext ws must fail closed"),
+        };
+        assert!(matches!(
+            err,
+            ConnectError::Unsupported("plaintext network (dial path)")
+        ));
+        // 2) Каскадный путь (dialer-proxy): зеркало гейта — отказ ДО
+        // консумации стрима несущего (пустой duplex не читается).
+        let (carrier, _sink) = tokio::io::duplex(64);
+        let err = match dial_node_stream_carried(&spec, carrier, &tls).await {
+            Err(err) => err,
+            Ok(_) => panic!("carried plaintext ws must fail closed"),
+        };
+        assert!(matches!(
+            err,
+            ConnectError::Unsupported("plaintext network (carried dial path)")
+        ));
+    }
+
+    /// AUD-T3A-09: plaintext (`tls: false`) — диал-путь берёт СЫРОЙ
+    /// TCP БЕЗ TLS-хендшейка (паритет mihomo `streamTLSConn` @
+    /// `vless.go:308-339`: `if v.option.TLS {...}` — иначе конн как
+    /// есть). Живая проверка на loopback: байты клиента доходят до
+    /// пассивного слушателя дословно (никакого клиентского hello —
+    /// при TLS-ветке здесь был бы хендшейк).
+    #[tokio::test]
+    async fn plaintext_dial_rides_raw_tcp_without_handshake() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            use std::io::{Read, Write};
+            let mut buf = [0u8; 5];
+            stream.read_exact(&mut buf).expect("read 5 bytes");
+            stream.write_all(&buf).expect("echo back");
+        });
+        let mut card = minimal_vless();
+        card["tls"] = serde_json::json!(false);
+        card["server"] = serde_json::json!(addr.ip().to_string());
+        card["port"] = serde_json::json!(addr.port());
+        let spec = NodeSpec::from_proxy_json(&proxy_json(card), target()).expect("plaintext spec");
+        let (transport, tls) = inert_transport_and_tls();
+        let mut stream = dial_node_stream(&spec, &transport, &tls, None, None)
+            .await
+            .expect("plaintext dial");
+        stream.write_all(b"HELLO").await.expect("write");
+        let mut buf = [0u8; 5];
+        stream.read_exact(&mut buf).await.expect("read echo");
+        assert_eq!(&buf, b"HELLO", "сырой TCP — байты без трансформаций");
+        server.join().expect("server thread");
+    }
+
     #[test]
     fn udp_flag_parses_strict_bool() {
         // 12-43 P1: строгий bool — двухчастный паттерн (прецедент
@@ -4686,6 +4937,7 @@ mod tests {
             uuid: "11223344-5566-7788-9900-aabbccddeeff".to_owned(),
             server: "node.example".to_owned(),
             port: 443,
+            tls: true,
             server_name: None,
             reality: None,
             network: NodeNetwork::Tcp,
@@ -5349,19 +5601,19 @@ mod tests {
     }
 
     #[test]
-    fn from_proxy_json_requires_uuid_server_port_tls() {
+    fn from_proxy_json_requires_uuid_server_port() {
         let mut no_uuid = minimal_vless();
         no_uuid.as_object_mut().unwrap().remove("uuid");
         assert!(matches!(
             NodeSpec::from_proxy_json(&no_uuid, target()),
             Err(ConnectError::MissingField("proxies[].uuid"))
         ));
+        // AUD-T3A-09: `tls` БОЛЬШЕ НЕ обязателен — CONFIGURATION
+        // дефолт `false` (absent/null → plaintext).
         let mut no_tls = minimal_vless();
         no_tls.as_object_mut().unwrap().remove("tls");
-        assert!(matches!(
-            NodeSpec::from_proxy_json(&no_tls, target()),
-            Err(ConnectError::MissingField("proxies[].tls"))
-        ));
+        let spec = NodeSpec::from_proxy_json(&no_tls, target()).expect("tls defaults false");
+        assert!(!spec.tls, "absent `tls` → false (CONFIGURATION дефолт)");
         let bad_port = serde_json::json!({
             "uuid": "11223344-5566-7788-9900-aabbccddeeff",
             "server": "node.example",
@@ -5374,18 +5626,116 @@ mod tests {
         ));
     }
 
+    /// AUD-T3A-09: `tls` — строгий bool с CONFIGURATION-дефолтом
+    /// `false` (absent/null → `false`); не-bool → InvalidField.
+    /// Plaintext-композиции, требующие TLS, отклоняются явно
+    /// (security-режимы — mihomo «%s requires TLS»; VLESS
+    /// Encryption — документированный разрыв owner-decision).
+    #[test]
+    fn from_proxy_json_tls_strict_bool_and_plaintext_gates() {
+        // Дефолты: absent/null → false; явный bool — как есть.
+        let mut absent = minimal_vless();
+        absent.as_object_mut().unwrap().remove("tls");
+        assert!(
+            !NodeSpec::from_proxy_json(&absent, target())
+                .expect("absent tls")
+                .tls
+        );
+        let mut null = minimal_vless();
+        null["tls"] = serde_json::Value::Null;
+        assert!(
+            !NodeSpec::from_proxy_json(&null, target())
+                .expect("null tls")
+                .tls
+        );
+        let mut off = minimal_vless();
+        off["tls"] = serde_json::json!(false);
+        assert!(
+            !NodeSpec::from_proxy_json(&off, target())
+                .expect("plaintext parses")
+                .tls
+        );
+        // Не-bool — fail-closed (дисциплина строгого парсинга).
+        for bad in [
+            serde_json::json!("yes"),
+            serde_json::json!(1),
+            serde_json::json!([]),
+            serde_json::json!({}),
+        ] {
+            let mut proxy = minimal_vless();
+            proxy["tls"] = bad.clone();
+            assert!(
+                matches!(
+                    NodeSpec::from_proxy_json(&proxy, target()),
+                    Err(ConnectError::InvalidField("proxies[].tls"))
+                ),
+                "tls={bad} → InvalidField"
+            );
+        }
+        // Plaintext + security-режим → Unsupported (mihomo
+        // «%s requires TLS» @ vless.go:558-560).
+        let reality_plaintext = serde_json::json!({
+            "uuid": "11223344-5566-7788-9900-aabbccddeeff",
+            "server": "node.example",
+            "port": 443,
+            "tls": false,
+            "reality-opts": {
+                "public-key": "QRFJmRDB5q4YqI2XmB4kR4kq4kq4kq4kq4kq4kq4kq4",
+                "short-id": "0123456789abcdef"
+            }
+        });
+        assert!(matches!(
+            NodeSpec::from_proxy_json(&reality_plaintext, target()),
+            Err(ConnectError::Unsupported("reality-opts requires tls"))
+        ));
+        let shadowtls_plaintext = serde_json::json!({
+            "uuid": "11223344-5566-7788-9900-aabbccddeeff",
+            "server": "node.example",
+            "port": 443,
+            "tls": false,
+            "shadow-tls-opts": { "password": "pw" }
+        });
+        assert!(matches!(
+            NodeSpec::from_proxy_json(&shadowtls_plaintext, target()),
+            Err(ConnectError::Unsupported("shadow-tls-opts requires tls"))
+        ));
+        let ech_plaintext = serde_json::json!({
+            "uuid": "11223344-5566-7788-9900-aabbccddeeff",
+            "server": "node.example",
+            "port": 443,
+            "tls": false,
+            "ech-opts": { "enable": true, "query-server-name": "node.example" }
+        });
+        assert!(matches!(
+            NodeSpec::from_proxy_json(&ech_plaintext, target()),
+            Err(ConnectError::Unsupported("ech-opts requires tls"))
+        ));
+        // Plaintext + VLESS Encryption — документированный разрыв
+        // (tls_encryption_interop модуль-док): ОТКЛОНЁН (поведение
+        // комбинации НЕ изменилось — раньше отклонял неявный `tls`-
+        // гейт; ослабление — owner-decision).
+        let mut enc_plaintext = minimal_vless();
+        enc_plaintext["tls"] = serde_json::json!(false);
+        enc_plaintext["encryption"] = serde_json::json!(encryption_string());
+        assert!(matches!(
+            NodeSpec::from_proxy_json(&enc_plaintext, target()),
+            Err(ConnectError::Unsupported("encryption requires tls"))
+        ));
+        // Plaintext + TLS-trust поля — шейп валиден, диал их не
+        // консумирует (пер-нодовая сборка отсечена — `tls_for`).
+        let mut trust_plaintext = minimal_vless();
+        trust_plaintext["tls"] = serde_json::json!(false);
+        trust_plaintext["skip-cert-verify"] = serde_json::json!(true);
+        let spec = NodeSpec::from_proxy_json(&trust_plaintext, target())
+            .expect("plaintext + trust shape parses");
+        assert!(!spec.tls);
+    }
+
     #[test]
     fn from_proxy_json_rejects_unsupported_features_fail_closed() {
-        // Plaintext TLS is unsupported on this slice.
-        let mut plaintext = minimal_vless();
-        plaintext
-            .as_object_mut()
-            .unwrap()
-            .insert("tls".into(), serde_json::json!(false));
-        assert!(matches!(
-            NodeSpec::from_proxy_json(&plaintext, target()),
-            Err(ConnectError::Unsupported(_))
-        ));
+        // AUD-T3A-09: plaintext (`tls: false`) БОЛЬШЕ НЕ отклоняется
+        // (CONFIGURATION дефолт `false`) — гейты см.
+        // `from_proxy_json_tls_strict_bool_and_plaintext_gates`.
         // Сети вне подаваемого набора (P2 срезы H/I/J/K: tcp/ws/http/grpc/
         // h2/mkcp) — fail-closed.
         for net in ["gun", "quic", "mekya"] {

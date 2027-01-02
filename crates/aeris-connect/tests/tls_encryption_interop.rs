@@ -16,10 +16,12 @@
 //! TLS" shape is the separate 12-49B slice, tested in `aeris-vless`).
 //!
 //! Known documented gap (owner-visible, P-queue candidate): plaintext
-//! (`tls: false`) + encryption is rejected fail-closed by the connect
-//! slice's `tls` gate (`Unsupported("tls (plaintext)")`) — the reference
+//! (`tls: false`) + encryption REMAINS rejected fail-closed — с AUD-T3A-09
+//! (`tls` стал легальным CONFIGURATION-дефолтом) это покрывает ЯВНЫЙ
+//! гейт разбора `Unsupported("encryption requires tls")`. The reference
 //! allows encryption on a raw transport, Aeris requires TLS for the
-//! node-level encryption field. Relaxing the gate needs an owner decision.
+//! node-level encryption field. Relaxing the gate needs an owner
+//! decision (фикс T3A-09 поведение этой комбинации НЕ менял).
 //!
 //! Provenance: the server binary is built from the pinned Xray-core
 //! baseline by `tools/run-xray-interop.ps1` (see `upstream/sources.json`).
