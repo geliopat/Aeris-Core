@@ -136,7 +136,7 @@ Error {
 - **Handshake** — первое сообщение соединения; любой другой фрейм до `HelloOk`/`HelloReject` — разрыв соединения.
 - **Correlation id**: u64, генерирует клиент в рамках соединения; сервер возвращает его в `Result`/`Pong`. Дубликаты in-flight — ошибка `InvalidParams`.
 - **Таймауты**: клиентский deadline запроса по умолчанию 15 с (для `profile.refresh`/`config.test` — 120 с, сеть/парсинг); серверный execution deadline на класс методов; превышение → `Timeout`, operación отменить. Клиент по timeout не рвёт соединение автоматически, кроме зависшего handshake (5 с).
-- **Отмена**: `Cancel { correlation_id }` отменяет in-flight операцию через CancellationToken ядра; ответ — `Result` с `Cancelled`. После обрыва канала все in-flight запросы сессии отменяются.
+- **Отмена**: `Cancel { correlation_id }` отменяет in-flight операцию через CancellationToken ядра; ответ — `Result` с `Cancelled`. Исключение (AUD-T6-04): если config-мутация уже зафиксирована (инкремент generation — факт, §8.2), отмена, замеченная после коммита, НЕ переписывает её исход — мутация сохраняет честный `Result` и публикует `config`-событие (§8.3); повтор с устаревшим `expected_generation` получает `Conflict`. После обрыва канала все in-flight запросы сессии отменяются.
 - **Heartbeat**: клиент шлёт `Ping` каждые 15 с; два пропуска → сервер закрывает сессию (`Io`). Сервер не шлёт ping; живость ядра для GUI видна по `Event{stream:"status"}` и heartbeat-статусу в `status.get`.
 - **Backpressure событий**: на клиента — две полосы:
   - control (сразу, не отбрасываются): `status`, `errors`, `config`, сессийные события; ограничена 64, при переполнении control — разрыв клиента (клиент обязан потреблять);

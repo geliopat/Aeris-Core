@@ -506,6 +506,90 @@ fn cancellation_reports_cancelled() {
     assert_eq!(error.code, ErrorCode::Cancelled);
 }
 
+/// AUD-T6-04 — инвариант «коммит ⇒ честный исход + событие» на проводе:
+/// отмена, гонящаяся с config-мутацией, НЕ оставляет клиента при лжи.
+/// Либо мутация зафиксировалась и клиент получает её честный исход ВМЕСТЕ
+/// с config-событием (повтор со старым generation тогда Conflicts — коммит
+/// виден), либо операция заброшена ДО коммита (Cancelled; generation не
+/// тронут, события нет, та же мутация повторяема). Гонка сама по себе
+/// тайминг-зависима, но оба честных исхода проверяются условно —
+/// матрица дисциплины юнит-тестится в `contract.rs`
+/// (`finalize_cancelled_discipline_matrix`).
+#[test]
+fn committed_mutation_is_never_rewritten_as_cancelled() {
+    let (_server, pipe) = start_test_server(ServerOptions::default());
+    let mut client = connect(&pipe);
+    client.subscribe(&[streams::CONFIG]).expect("subscribe");
+
+    let correlation = client
+        .begin_invoke(
+            methods::RULES_USER_ADD,
+            json!({
+                "rule": "DOMAIN-SUFFIX,example.com,DIRECT",
+                "expected_generation": 1
+            }),
+        )
+        .expect("begin_invoke");
+    // Гонка с коммитом: cancel может прийти до старта воркера
+    // (заброс), во время мутации или после неё (но до считывания
+    // пост-проверки) — все ветки обязаны остаться честными.
+    client.cancel(correlation).expect("cancel");
+
+    match client.await_result(correlation) {
+        Ok(value) => {
+            // Коммит состоялся: честный исход + config-событие (§8.3).
+            assert_eq!(
+                value["generation"],
+                json!(2),
+                "a committed mutation reports its honest outcome"
+            );
+            let events = client.drain_events();
+            assert_eq!(
+                events.len(),
+                1,
+                "the committed mutation must publish its config event"
+            );
+            match &events[0] {
+                ServerMessage::Event {
+                    stream, payload, ..
+                } => {
+                    assert_eq!(stream, streams::CONFIG);
+                    assert_eq!(payload["generation"], json!(2));
+                }
+                other => panic!("unexpected message {other:?}"),
+            }
+            // Коммит — факт: повтор со старым generation Conflicts.
+            let error = invoke_error(
+                &mut client,
+                methods::RULES_USER_ADD,
+                json!({
+                    "rule": "DOMAIN-SUFFIX,other.example.com,DIRECT",
+                    "expected_generation": 1
+                }),
+            );
+            assert_eq!(error, ErrorCode::Conflict);
+        }
+        Err(error) => {
+            // Заброс ДО коммита: generation не тронут.
+            assert_eq!(error.code, ErrorCode::Cancelled);
+            assert!(
+                client.drain_events().is_empty(),
+                "no config event without a commit"
+            );
+            let retried = client
+                .invoke(
+                    methods::RULES_USER_ADD,
+                    json!({
+                        "rule": "DOMAIN-SUFFIX,example.com,DIRECT",
+                        "expected_generation": 1
+                    }),
+                )
+                .expect("abandonment leaves the snapshot untouched — the retry succeeds");
+            assert_eq!(retried["generation"], json!(2));
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Events
 // ---------------------------------------------------------------------------

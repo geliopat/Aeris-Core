@@ -69,9 +69,12 @@ pub struct DispatchContext {
     pub core_forward: Option<Arc<dyn CoreForward>>,
 }
 
-/// Executes one allowlisted method. `cancel` is checked before any work and by
-/// the session after the call returns, so a cancelled operation reports
-/// `Cancelled` instead of a result.
+/// Executes one allowlisted method. `cancel` is checked before any work, and
+/// the session reads it again after the call returns, so an abandoned
+/// operation reports `Cancelled` instead of a result — WITH ONE exception
+/// (AUD-T6-04): a committed config mutation keeps its honest outcome (the
+/// snapshot fact cannot be un-done; the config event publishes it —
+/// `contract::finalize_cancelled`).
 pub fn execute(
     ctx: &DispatchContext,
     method: &str,

@@ -21,7 +21,7 @@ use crate::codec;
 use crate::contract::{
     Capability, ClientKind, ClientMessage, ErrorCode, HelloOk, HelloReject, IpcError,
     REJECT_VERSION_MISMATCH, RunMode, SUPPORTED_CONTRACT_VERSIONS, ServerIdentity, ServerMessage,
-    is_config_mutating, methods, required_capability, streams,
+    finalize_cancelled, is_config_mutating, methods, required_capability, streams,
 };
 use crate::dispatch::{self, DispatchContext};
 use crate::lanes::{EventQueue, Lane, PushOutcome};
@@ -858,11 +858,12 @@ impl Session {
                 Err(IpcError::new(ErrorCode::Cancelled, "operation cancelled"))
             } else {
                 let outcome = dispatch::execute(&shared.ctx, &method, &params, &token);
-                if token.load(Ordering::Relaxed) {
-                    Err(IpcError::new(ErrorCode::Cancelled, "operation cancelled"))
-                } else {
-                    outcome
-                }
+                // AUD-T6-04: отмена, замеченная после диспетча, НЕ
+                // переписывает зафиксированную config-мутацию — её
+                // честный исход проходит и публикует config-событие
+                // (дисциплина — `contract::finalize_cancelled`);
+                // немутирующие методы сохраняют пост-проверку.
+                finalize_cancelled(&method, outcome, token.load(Ordering::Relaxed))
             };
             inflight.lock().expect("inflight").remove(&correlation_id);
             let message = match result {

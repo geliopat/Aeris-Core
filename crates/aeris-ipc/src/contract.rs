@@ -501,3 +501,128 @@ pub fn is_config_mutating(method: &str) -> bool {
             | RULES_USER_REMOVE
     )
 }
+
+/// Cancellation finalization discipline (AUD-T6-04; contract §6
+/// «Отмена» + §8.2 CFG-03/generation + §8.3 config-события): a
+/// cancellation noticed after the dispatch returned reports
+/// `Cancelled` — WITH ONE exception: a config-mutating method whose
+/// outcome is `Ok` has already COMMITTED the mutation, and it keeps
+/// its honest outcome:
+///
+/// - the generation bump is a FACT (CFG-03): rewriting the outcome to
+///   `Cancelled` would hide it twice — the config event (§8.3 «сразу
+///   при изменении снимка») would be skipped, and a client retry with
+///   the stale `expected_generation` would then receive `Conflict`
+///   (§8.2) — the client would be told a lie about a snapshot that
+///   already changed;
+/// - a committed mutation therefore passes its outcome through, and
+///   the event publication rides it.
+///
+/// Non-mutating methods (e.g. `config.test`) KEEP the post-check:
+/// nothing committed, so `Cancelled` is the honest report — the
+/// skeleton guarantee «Cancel → Cancelled» (§6) holds for every
+/// operation that can still be abandoned. A mutating method whose
+/// dispatch returned `Err` committed nothing either (the mutations are
+/// atomic inside the store, §6 «Гарантии сериализации»), so the
+/// cancellation may honestly replace that error as well.
+pub fn finalize_cancelled(
+    method: &str,
+    outcome: Result<serde_json::Value, IpcError>,
+    cancelled: bool,
+) -> Result<serde_json::Value, IpcError> {
+    if cancelled && !(outcome.is_ok() && is_config_mutating(method)) {
+        Err(IpcError::new(ErrorCode::Cancelled, "operation cancelled"))
+    } else {
+        outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// AUD-T6-04 — the cancellation finalization discipline matrix:
+    /// «коммит ⇒ честный исход + событие» for committed mutations,
+    /// «отмена ⇒ Cancelled» for everything abandonable.
+    #[test]
+    fn finalize_cancelled_discipline_matrix() {
+        // A committed config mutation keeps its honest outcome even
+        // though the cancellation was noticed after the commit: the
+        // generation bump is a fact (§8.2) and the config event must
+        // publish it (§8.3).
+        assert_eq!(
+            finalize_cancelled(
+                methods::RULES_USER_ADD,
+                Ok(json!({ "generation": 2 })),
+                true,
+            ),
+            Ok(json!({ "generation": 2 }))
+        );
+
+        // EVERY mutating method shares the discipline (the same
+        // discriminator the event publication keys on).
+        for method in [
+            methods::PROFILE_REFRESH,
+            methods::PROFILE_ROLLBACK,
+            methods::RULES_USER_ADD,
+            methods::RULES_USER_UPDATE,
+            methods::RULES_USER_MOVE,
+            methods::RULES_USER_REMOVE,
+        ] {
+            assert_eq!(
+                finalize_cancelled(method, Ok(json!({ "generation": 2 })), true),
+                Ok(json!({ "generation": 2 })),
+                "{method} must keep the committed outcome"
+            );
+        }
+
+        // A non-mutating outcome is replaced by the cancellation:
+        // nothing committed (§6 «Cancel → Cancelled» — the skeleton
+        // guarantee holds for every abandonable operation).
+        let cancelled_error = Err(IpcError::new(ErrorCode::Cancelled, "operation cancelled"));
+        assert_eq!(
+            finalize_cancelled(methods::CONFIG_TEST, Ok(json!({ "ok": true })), true),
+            cancelled_error
+        );
+
+        // PROFILE_SELECT is NOT a mutating method for the discriminator
+        // (the generation does not change) — the cancellation replaces.
+        assert_eq!(
+            finalize_cancelled(
+                methods::PROFILE_SELECT,
+                Ok(json!({ "generation": 1 })),
+                true,
+            ),
+            cancelled_error
+        );
+
+        // A mutating method whose dispatch returned Err committed
+        // nothing (atomic replace) — the cancellation may honestly
+        // replace that error as well (the pre-existing behaviour).
+        assert_eq!(
+            finalize_cancelled(
+                methods::RULES_USER_ADD,
+                Err(IpcError::new(ErrorCode::Conflict, "stale generation")),
+                true,
+            ),
+            cancelled_error
+        );
+
+        // Without the cancellation the outcome passes through
+        // unchanged (both methods, both polarities).
+        assert_eq!(
+            finalize_cancelled(
+                methods::RULES_USER_ADD,
+                Ok(json!({ "generation": 2 })),
+                false
+            ),
+            Ok(json!({ "generation": 2 }))
+        );
+        let conflict = Err(IpcError::new(ErrorCode::Conflict, "stale generation"));
+        assert_eq!(
+            finalize_cancelled(methods::RULES_USER_ADD, conflict, false),
+            Err(IpcError::new(ErrorCode::Conflict, "stale generation"))
+        );
+    }
+}
