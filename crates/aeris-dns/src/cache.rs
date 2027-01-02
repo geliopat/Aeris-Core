@@ -337,8 +337,11 @@ mod tests {
         c.put("t.example", Qtype::A, resp(0, vec![60]));
         c.advance(Duration::from_secs(30));
         let served = c.get("t.example", Qtype::A).expect("entry alive");
+        // AUD-T2-09: остаток жизни ≤ 30 с (исходный TTL 60 уже не
+        // едет). `<= 30` строго сильнее «не 60» — второе сравнение
+        // избыточно (clippy redundant_comparisons).
         assert!(
-            served.answers[0].ttl <= 30 && served.answers[0].ttl < 60,
+            served.answers[0].ttl <= 30,
             "the remaining lifetime rides: {}",
             served.answers[0].ttl
         );
