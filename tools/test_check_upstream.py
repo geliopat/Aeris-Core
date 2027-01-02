@@ -3,8 +3,14 @@ import io
 import json
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 import check_upstream
+
+
+def http_error(code):
+    """HTTPError-конструктор для офлайн-моков (AUD-T8-02)."""
+    return HTTPError("https://api.github.com/mock", code, "mock error", {}, io.BytesIO(b""))
 
 
 class UpstreamReportTests(unittest.TestCase):
@@ -142,6 +148,67 @@ class UpstreamReportTests(unittest.TestCase):
         self.assertIn("/repos/owner/repo/commits?sha=", fetch.call_args.args[0].full_url)
         self.assertTrue(fetch.call_args.args[0].full_url.endswith("per_page=10"))
         self.assertNotIn("body secret", str(subjects))
+
+    # AUD-T8-02: замороженный пин-тег — не ветка. Heads 404 → разбор
+    # через tags; аннотированный тег разыменовывается до SHA коммита;
+    # реально отсутствующий ref по-прежнему валит прогон.
+    def test_pinned_tag_resolves_after_heads_404(self):
+        tag_payload = io.BytesIO(
+            json.dumps({"object": {"type": "commit", "sha": "9" * 40}}).encode()
+        )
+        with patch.object(
+            check_upstream, "urlopen", side_effect=[http_error(404), tag_payload]
+        ) as fetch:
+            head = check_upstream.fetch_head("XTLS/Xray-core", "v24.11.30", "test-token")
+        self.assertEqual(head, "9" * 40)
+        urls = [call.args[0].full_url for call in fetch.call_args_list]
+        self.assertTrue(urls[0].endswith("/git/ref/heads/v24.11.30"))
+        self.assertTrue(urls[1].endswith("/git/ref/tags/v24.11.30"))
+
+    def test_annotated_tag_is_dereferenced_to_its_commit(self):
+        tag_object = io.BytesIO(
+            json.dumps({
+                "object": {
+                    "type": "tag",
+                    "sha": "t" * 40,
+                    "url": f"https://api.github.com/repos/owner/repo/git/tags/{'t' * 40}",
+                }
+            }).encode()
+        )
+        commit_object = io.BytesIO(
+            json.dumps({"object": {"type": "commit", "sha": "e" * 40}}).encode()
+        )
+        with patch.object(
+            check_upstream, "urlopen",
+            side_effect=[http_error(404), tag_object, commit_object],
+        ) as fetch:
+            head = check_upstream.fetch_head("owner/repo", "v1.0", "test-token")
+        self.assertEqual(head, "e" * 40)
+        self.assertEqual(fetch.call_count, 3)
+        self.assertEqual(
+            fetch.call_args_list[2].args[0].full_url,
+            f"https://api.github.com/repos/owner/repo/git/tags/{'t' * 40}",
+        )
+
+    def test_truly_missing_ref_still_fails_the_run(self):
+        def always_404(*_args, **_kwargs):
+            raise http_error(404)
+
+        with patch.object(check_upstream, "urlopen", side_effect=always_404):
+            report, failed = check_upstream.make_report(
+                self.sources, "all",
+                lambda repo, ref: check_upstream.fetch_head(repo, ref, "test-token"),
+            )
+        self.assertTrue(failed)
+        self.assertEqual(report.count("unavailable | HTTPError"), 2)
+
+    def test_non_404_heads_failure_does_not_fall_through_to_tags(self):
+        with patch.object(
+            check_upstream, "urlopen", side_effect=[http_error(403)]
+        ) as fetch:
+            with self.assertRaises(HTTPError):
+                check_upstream.fetch_head("owner/repo", "main", "test-token")
+        self.assertEqual(fetch.call_count, 1)
 
 
 if __name__ == "__main__":

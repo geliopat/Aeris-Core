@@ -2,14 +2,12 @@ import json
 import os
 import re
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 
-def fetch_head(repository, ref, token):
-    if not token:
-        raise ValueError("GH_TOKEN is required")
-    url = f"https://api.github.com/repos/{repository}/git/ref/heads/{quote(ref, safe='/')}"
+def _api_json(url, token):
     request = Request(
         url,
         headers={
@@ -19,7 +17,34 @@ def fetch_head(repository, ref, token):
         },
     )
     with urlopen(request, timeout=30) as response:
-        return json.load(response)["object"]["sha"]
+        return json.load(response)
+
+
+def fetch_head(repository, ref, token):
+    if not token:
+        raise ValueError("GH_TOKEN is required")
+    # AUD-T8-02: записанный ref — ВЕТКА ИЛИ замороженный пин-тег
+    # (напр. стендовый орл Xray v24.11.30 — релизный тег, не ветка).
+    # Heads-only-запрос отвечал 404 на тег и валил ВЕСЬ прогон
+    # (запись → unavailable, exit 1). Разрешаем сначала heads, затем
+    # tags; аннотированный тег разыменовываем ОДИН раз до SHA коммита.
+    # Реально отсутствующий ref — ошибка как прежде (404 на обеих
+    # ветках запроса).
+    try:
+        data = _api_json(
+            f"https://api.github.com/repos/{repository}/git/ref/heads/{quote(ref, safe='/')}",
+            token,
+        )
+    except HTTPError as error:
+        if error.code != 404:
+            raise
+        data = _api_json(
+            f"https://api.github.com/repos/{repository}/git/ref/tags/{quote(ref, safe='/')}",
+            token,
+        )
+        if data["object"]["type"] != "commit":
+            data = _api_json(data["object"]["url"], token)
+    return data["object"]["sha"]
 
 
 def fetch_recent_subjects(repository, head, token):
