@@ -109,6 +109,31 @@ impl CoreProcess for RealChild {
 /// control handler only sets the flag; the loop terminates the child).
 const STOP_POLL: Duration = Duration::from_millis(250);
 
+/// AUD-T6-08: bounded `kill` retry for the Stop/Fatal paths — `kill`
+/// идемпотентен (TerminateProcess на уже завершённом процессе
+/// успешен), транзиентная ошибка Win32 лечится повтором. Итоговый
+/// провал ЧЕСТНО виден через `on_safe_mode` (Event Log + stderr):
+/// осиротевшее ядро после остановки службы — диагностика, а не
+/// молчаливый пропуск (`let _ =`). Пауза между попытками —
+/// внутренняя техническая величина (D-26), не параметр контракта.
+const KILL_RETRIES: usize = 3;
+const KILL_RETRY_DELAY: Duration = Duration::from_millis(50);
+
+/// [`CoreProcess::kill`] с ограниченным повтором (AUD-T6-08).
+fn kill_with_retry(child: &mut dyn CoreProcess) -> io::Result<()> {
+    let mut last_error = None;
+    for _ in 0..KILL_RETRIES {
+        match child.kill() {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                last_error = Some(error);
+                std::thread::sleep(KILL_RETRY_DELAY);
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| io::Error::other("kill failed")))
+}
+
 /// How the run loop ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SupervisorOutcome {
@@ -192,6 +217,26 @@ pub fn run<L: CoreLauncher>(
                         }
                     }
                     ChildOutcome::WaitError => {
+                        // AUD-T6-08 (SYS-01 — служба «контролирует»
+                        // ядро): ошибка ожидания при возможно-живом
+                        // потомке — состояние процесса НЕИЗВЕСТНО.
+                        // Дефенсивный `kill` ОСТАНАВЛИВАЕТ старый
+                        // процесс прежде, чем луп запустит новый
+                        // (drop `Child` процесс НЕ убивает — старый
+                        // потомок терялся без остановки, и следующий
+                        // `launch` оставлял два ядра).
+                        if let Err(error) = child.kill() {
+                            // Убить не удалось: запускать второе ядро
+                            // поверх возможно-живого недопустимо —
+                            // честный терминал: safe mode (причина
+                            // уходит в Event Log через `on_safe_mode`).
+                            let reason = format!(
+                                "core wait error and kill failed ({error}); \
+                                 the core process state is unknown"
+                            );
+                            hooks.on_safe_mode(&reason);
+                            return SupervisorOutcome::SafeMode { reason };
+                        }
                         // A failed wait is treated as an unexpected exit
                         // with zero uptime (the state machine pins this).
                         hooks.on_core_exited(Duration::ZERO);
@@ -207,7 +252,17 @@ pub fn run<L: CoreLauncher>(
                         }
                     }
                     ChildOutcome::StopRequested => {
-                        let _ = child.kill();
+                        // AUD-T6-08: ошибка `kill` БОЛЬШЕ не
+                        // игнорируется — ограниченный повтор; итоговый
+                        // провал виден через `on_safe_mode`. Исход
+                        // лупа не меняется (жизненный цикл SCM
+                        // завершается как запрошено).
+                        if let Err(error) = kill_with_retry(child.as_mut()) {
+                            hooks.on_safe_mode(&format!(
+                                "stop: the core kill failed ({error}); \
+                                 the core process may still be running"
+                            ));
+                        }
                         hooks.on_action(&policy::on_stop_requested());
                         return SupervisorOutcome::Stopped;
                     }
@@ -215,7 +270,14 @@ pub fn run<L: CoreLauncher>(
                         // Fatal while the child was live: the kill is
                         // defensive (the mismatched worker exits by
                         // itself — §7 rejection ends its session).
-                        let _ = child.kill();
+                        // AUD-T6-08: ошибка `kill` — ограниченный
+                        // повтор + честная видимость (как на Stop).
+                        if let Err(error) = kill_with_retry(child.as_mut()) {
+                            hooks.on_safe_mode(&format!(
+                                "fatal: the core kill failed ({error}); \
+                                 the core process may still be running"
+                            ));
+                        }
                         hooks.on_safe_mode(&reason);
                         return SupervisorOutcome::SafeMode { reason };
                     }
@@ -354,22 +416,48 @@ fn sleep_interruptible(
 mod tests {
     use super::*;
     use std::sync::Arc;
+    use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
 
     /// Mock child: reports exited after `exits_after` polls.
+    /// AUD-T6-08 инъекции: `wait_error_first` — первый
+    /// `wait_timeout` возвращает Err (ошибка ожидания при
+    /// возможно-живом потомке); `kill_fails` — `kill` всегда Err;
+    /// `log` — упорядоченный журнал событий (инвариант
+    /// «kill ДО нового запуска»).
     struct MockChild {
         polls: u32,
         exits_after: u32,
+        wait_error_first: bool,
+        kill_fails: bool,
+        tag: usize,
+        log: Option<Arc<Mutex<Vec<String>>>>,
     }
 
     impl CoreProcess for MockChild {
         fn wait_timeout(&mut self, timeout: Duration) -> io::Result<bool> {
             std::thread::sleep(timeout.min(Duration::from_millis(10)));
+            if self.wait_error_first && self.polls == 0 {
+                self.polls += 1;
+                if let Some(log) = &self.log {
+                    log.lock()
+                        .expect("log")
+                        .push(format!("wait-err-{}", self.tag));
+                }
+                return Err(io::Error::other("mock: wait error"));
+            }
             self.polls += 1;
             Ok(self.polls >= self.exits_after)
         }
         fn kill(&mut self) -> io::Result<()> {
-            Ok(())
+            if let Some(log) = &self.log {
+                log.lock().expect("log").push(format!("kill-{}", self.tag));
+            }
+            if self.kill_fails {
+                Err(io::Error::other("mock: kill error"))
+            } else {
+                Ok(())
+            }
         }
     }
 
@@ -377,11 +465,18 @@ mod tests {
         exits_after: u32,
         launches: Arc<AtomicUsize>,
         fail_first: bool,
+        // AUD-T6-08 инъекции.
+        wait_error_first: bool,
+        kill_fails: bool,
+        log: Option<Arc<Mutex<Vec<String>>>>,
     }
 
     impl CoreLauncher for MockLauncher {
         fn launch(&mut self) -> io::Result<Box<dyn CoreProcess>> {
             let n = self.launches.fetch_add(1, Ordering::Relaxed);
+            if let Some(log) = &self.log {
+                log.lock().expect("log").push(format!("launch-{n}"));
+            }
             if self.fail_first && n == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
@@ -391,6 +486,10 @@ mod tests {
             Ok(Box::new(MockChild {
                 polls: 0,
                 exits_after: self.exits_after,
+                wait_error_first: self.wait_error_first && n == 0,
+                kill_fails: self.kill_fails,
+                tag: n,
+                log: self.log.clone(),
             }))
         }
     }
@@ -410,6 +509,9 @@ mod tests {
             exits_after: 1,
             launches: Arc::new(AtomicUsize::new(0)),
             fail_first: false,
+            wait_error_first: false,
+            kill_fails: false,
+            log: None,
         };
         let stop = Arc::new(AtomicBool::new(false));
         let outcome = run(&mut launcher, &fast_policy(), &stop, &mut NullHooks);
@@ -429,6 +531,9 @@ mod tests {
             exits_after: 1,
             launches: Arc::new(AtomicUsize::new(0)),
             fail_first: true,
+            wait_error_first: false,
+            kill_fails: false,
+            log: None,
         };
         let stop = Arc::new(AtomicBool::new(false));
         let outcome = run(&mut launcher, &fast_policy(), &stop, &mut NullHooks);
@@ -443,6 +548,9 @@ mod tests {
             exits_after: u32::MAX, // child never exits on its own
             launches: Arc::new(AtomicUsize::new(0)),
             fail_first: false,
+            wait_error_first: false,
+            kill_fails: false,
+            log: None,
         };
         let stop = Arc::new(AtomicBool::new(false));
         let stop_clone = stop.clone();
@@ -461,6 +569,9 @@ mod tests {
             exits_after: 1,
             launches: Arc::new(AtomicUsize::new(0)),
             fail_first: false,
+            wait_error_first: false,
+            kill_fails: false,
+            log: None,
         };
         let stop = Arc::new(AtomicBool::new(false));
         stop.store(true, Ordering::Relaxed);
@@ -509,6 +620,9 @@ mod tests {
             exits_after: u32::MAX, // the child never exits on its own
             launches: Arc::new(AtomicUsize::new(0)),
             fail_first: false,
+            wait_error_first: false,
+            kill_fails: false,
+            log: None,
         };
         let stop = Arc::new(AtomicBool::new(false));
         // Call 1: the top-of-iteration check (before the launch);
@@ -535,6 +649,9 @@ mod tests {
             exits_after: 1,
             launches: Arc::new(AtomicUsize::new(0)),
             fail_first: false,
+            wait_error_first: false,
+            kill_fails: false,
+            log: None,
         };
         let policy = RestartPolicy {
             initial_delay: Duration::from_millis(400),
@@ -576,6 +693,9 @@ mod tests {
             exits_after: 1,
             launches: Arc::new(AtomicUsize::new(0)),
             fail_first: true, // launch 0 fails, then crashes follow
+            wait_error_first: false,
+            kill_fails: false,
+            log: None,
         };
         let stop = Arc::new(AtomicBool::new(false));
         let mut hooks = RecordingHooks::default();
@@ -585,5 +705,160 @@ mod tests {
         assert!(!hooks.exits.is_empty());
         assert_eq!(hooks.exits[0], Duration::ZERO);
         assert!(hooks.exits.len() >= 4, "{:?}", hooks.exits);
+    }
+
+    // -- AUD-T6-08: ошибка ожидания / ошибка kill при живом потомке --
+
+    /// Хуки, пишущие причины `on_safe_mode` (видимость провала kill).
+    #[derive(Default)]
+    struct SafeModeRecorder {
+        reasons: Vec<String>,
+    }
+
+    impl SupervisorHooks for SafeModeRecorder {
+        fn on_action(&mut self, _action: &SupervisorAction) {}
+        fn on_safe_mode(&mut self, reason: &str) {
+            self.reasons.push(reason.to_owned());
+        }
+    }
+
+    #[test]
+    fn wait_error_kills_the_child_before_relaunching() {
+        // AUD-T6-08 (SYS-01): ошибка ожидания при возможно-живом
+        // потомке — дефенсивный kill ОСТАНАВЛИВАЕТ старый процесс
+        // ПЕРЕД следующим запуском (drop `Child` процесс не убивает:
+        // старый потомок терялся без остановки — два ядра).
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut launcher = MockLauncher {
+            exits_after: 1,
+            launches: Arc::new(AtomicUsize::new(0)),
+            fail_first: false,
+            wait_error_first: true, // потомок 0: wait → Err
+            kill_fails: false,
+            log: Some(Arc::clone(&log)),
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let outcome = run(&mut launcher, &fast_policy(), &stop, &mut NullHooks);
+        // Потомок 0 убит по ошибке ожидания; луп продолжил
+        // (перезапуски до safe mode — бюджет).
+        assert!(matches!(outcome, SupervisorOutcome::SafeMode { .. }));
+        let log = log.lock().expect("log");
+        let pos = |needle: &str| log.iter().position(|e| e == needle);
+        let wait = pos("wait-err-0").expect("wait-err-0");
+        let kill = pos("kill-0").expect("kill-0");
+        let second = pos("launch-1").expect("launch-1");
+        assert!(
+            wait < kill && kill < second,
+            "the old child must be killed BEFORE the second launch: {log:?}"
+        );
+    }
+
+    #[test]
+    fn wait_error_with_kill_failure_halts_without_a_second_core() {
+        // AUD-T6-08: убить возможно-живое ядро не удалось —
+        // запускать второе поверх недопустимо: честный терминал
+        // (safe mode), ВТОРОГО ядра нет.
+        let mut launcher = MockLauncher {
+            exits_after: u32::MAX,
+            launches: Arc::new(AtomicUsize::new(0)),
+            fail_first: false,
+            wait_error_first: true,
+            kill_fails: true,
+            log: None,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut hooks = SafeModeRecorder::default();
+        let outcome = run(&mut launcher, &fast_policy(), &stop, &mut hooks);
+        match outcome {
+            SupervisorOutcome::SafeMode { reason } => {
+                assert!(reason.contains("kill failed"), "{reason}");
+            }
+            other => panic!("expected safe mode, got {other:?}"),
+        }
+        assert_eq!(launcher.launches.load(Ordering::Relaxed), 1);
+        assert_eq!(hooks.reasons.len(), 1, "{:?}", hooks.reasons);
+    }
+
+    #[test]
+    fn stop_with_kill_failure_is_reported_not_silent() {
+        // AUD-T6-08: на Stop-пути ошибка `kill` БОЛЬШЕ не
+        // игнорируется (`let _ =`) — ограниченный повтор + честная
+        // видимость через `on_safe_mode`; исход лупа не меняется
+        // (жизненный цикл SCM завершается как запрошено).
+        let mut launcher = MockLauncher {
+            exits_after: u32::MAX, // потомок сам не завершается
+            launches: Arc::new(AtomicUsize::new(0)),
+            fail_first: false,
+            wait_error_first: false,
+            kill_fails: true,
+            log: None,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            stop_clone.store(true, Ordering::Relaxed);
+        });
+        let mut hooks = SafeModeRecorder::default();
+        let outcome = run(&mut launcher, &fast_policy(), &stop, &mut hooks);
+        assert_eq!(outcome, SupervisorOutcome::Stopped);
+        // Провал kill виден: KILL_RETRIES попыток, затем рапорт.
+        assert_eq!(hooks.reasons.len(), 1, "{:?}", hooks.reasons);
+        assert!(
+            hooks.reasons[0].starts_with("stop:"),
+            "{}",
+            hooks.reasons[0]
+        );
+        assert!(
+            hooks.reasons[0].contains("kill failed"),
+            "{}",
+            hooks.reasons[0]
+        );
+    }
+
+    #[test]
+    fn fatal_with_kill_failure_reports_both_events() {
+        // AUD-T6-08: Fatal при живом потомке + провал kill — два
+        // честных события (провал kill + принесённая причина);
+        // исход SafeMode{reason} (бюджет не тратится).
+        struct FatalWithRecorder(FatalHooks, SafeModeRecorder);
+        impl SupervisorHooks for FatalWithRecorder {
+            fn on_action(&mut self, action: &SupervisorAction) {
+                self.0.on_action(action);
+            }
+            fn on_safe_mode(&mut self, reason: &str) {
+                self.1.on_safe_mode(reason);
+            }
+            fn fatal_reason(&mut self) -> Option<String> {
+                self.0.fatal_reason()
+            }
+        }
+        let mut launcher = MockLauncher {
+            exits_after: u32::MAX,
+            launches: Arc::new(AtomicUsize::new(0)),
+            fail_first: false,
+            wait_error_first: false,
+            kill_fails: true,
+            log: None,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        // Call 1: проверка начала итерации; вызовы 2-3: опросы
+        // wait_child → срабатывание внутри опроса.
+        let mut hooks = FatalWithRecorder(FatalHooks::new(3), SafeModeRecorder::default());
+        let outcome = run(&mut launcher, &fast_policy(), &stop, &mut hooks);
+        match outcome {
+            SupervisorOutcome::SafeMode { reason } => {
+                assert_eq!(reason, "mock fatal", "{reason}");
+            }
+            other => panic!("expected safe mode, got {other:?}"),
+        }
+        assert_eq!(launcher.launches.load(Ordering::Relaxed), 1);
+        assert_eq!(hooks.1.reasons.len(), 2, "{:?}", hooks.1.reasons);
+        assert!(
+            hooks.1.reasons[0].starts_with("fatal:"),
+            "{}",
+            hooks.1.reasons[0]
+        );
+        assert_eq!(hooks.1.reasons[1], "mock fatal");
     }
 }
