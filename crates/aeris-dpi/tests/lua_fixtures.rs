@@ -350,6 +350,17 @@ fn blobs_lua_distribution_loader() {
         err.to_string().contains("blobs.lua: 28 of 28 blobs failed"),
         "negative path must surface the script error: {err}"
     );
+    // AUD-T5-05: агрегат несёт ОСМЫСЛЕННУЮ причину по каждому файлу
+    // (второй ретёрн io.open `nil, err` доходит до скрипта — раньше
+    // `call::<Value>` терял err и в агрегате было «... : nil»)
+    assert!(
+        !err.to_string().contains(": nil"),
+        "per-file reason must be the io.open error text, not nil: {err}"
+    );
+    assert!(
+        err.to_string().contains("ACTIVE_DISCORD_UDP.bin"),
+        "per-file reason must name the missing resource: {err}"
+    );
 
     // positive: synthetic content for every blob file
     for name in bins {

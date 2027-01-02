@@ -359,6 +359,41 @@ fn io_open_without_writable_dir() {
     );
 }
 
+/// AUD-T5-05: оба значения нативного `io.open` доходят до скрипта —
+/// при отсутствии файла внутри root первый ретёрн `nil`, второй —
+/// текст ошибки (раньше `call::<Value>` терял второй ретёрн, и
+/// загрузчики вида `blobs.lua` получали `err == nil`).
+#[test]
+fn io_open_missing_file_returns_nil_and_err() {
+    let dir = TempDir::new("iook_err");
+    let cfg = LuaRuntimeConfig {
+        writable_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    let rt = LuaRuntime::new(cfg).unwrap();
+    rt.init(&BlobCollection::new(), &[], &[]).unwrap();
+
+    // первый ретёрн: nil (файл отсутствует)
+    eval_ok(
+        &rt,
+        "local f = io.open('nope.bin', 'rb'); assert(f == nil, 'f must be nil')",
+    );
+    // второй ретёрн: осмысленный текст с именем пути (паритет
+    // (file, err) нативного io.open — MultiValue-проведка)
+    let err = eval_string(&rt, "local f, err = io.open('nope.bin', 'rb'); return err");
+    assert!(
+        err.contains("nope.bin"),
+        "err must carry the path, got: {err}"
+    );
+    // успех: только файл (второй ретёрн отсутствует — f ~= nil)
+    std::fs::write(dir.join("ok.bin"), b"x").unwrap();
+    eval_ok(
+        &rt,
+        "local f, err = io.open('ok.bin', 'rb'); assert(f ~= nil and err == nil, \
+         'success must be (file, nil)')",
+    );
+}
+
 #[test]
 fn lexical_normalize_unit() {
     let n = lexical_normalize(Path::new("a/./b/../c")).unwrap();

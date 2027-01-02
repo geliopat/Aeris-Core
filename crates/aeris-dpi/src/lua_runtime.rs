@@ -1522,6 +1522,12 @@ impl LuaRuntime {
     /// The guarded `io.open` wrapper (divergence 16): modes "rb"/"wb"
     /// only; paths confined to the writable dir. Sandbox violations
     /// raise the typed error's display text.
+    ///
+    /// AUD-T5-05: возврат — `MultiValue`, оба значения нативного
+    /// `io.open` (`file` + `err`) проходят скрипту без потерь:
+    /// `call::<Value>` брал бы только первый ретёрн, и `nil, err`
+    /// схлопывалось в `nil` (загрузчик `blobs.lua` терял текст
+    /// ошибки чтения ресурса).
     fn io_open_guard(&self, orig_open: Function) -> LuaResult<Function> {
         let writable_dir = self.config.writable_dir.clone();
         self.lua
@@ -1555,7 +1561,9 @@ impl LuaRuntime {
                 let path_lua =
                     _lua.create_string(resolved.as_os_str().to_string_lossy().as_bytes())?;
                 let mode_lua = _lua.create_string(mode_str.as_bytes())?;
-                orig_open.call::<Value>((path_lua, mode_lua))
+                // AUD-T5-05: MultiValue — паритет (file, err) нативного
+                // io.open (прецедент: stat_fn/clock_gettime_fn).
+                orig_open.call::<MultiValue>((path_lua, mode_lua))
             })
     }
 
