@@ -580,7 +580,8 @@ pub trait NodeResolver: Send + Sync {
     /// vless-семейства: выбор семейства/гонка — на стороне вызывающего).
     /// Дефолт — обёртка одиночного адреса (для имплементаторов с
     /// детерминированной одиночной семантикой); [`PolicyProxyResolver`]
-    /// оверрайдит честным списком (hosts → A → AAAA).
+    /// оверрайдит честным списком (hosts → A + AAAA — слияние ОБЕИХ
+    /// семей, AUD-T2-24).
     fn resolve_node_addrs(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
         self.resolve_node_addr(host, port).map(|addr| vec![addr])
     }
@@ -762,28 +763,34 @@ impl NodeResolver for PolicyProxyResolver {
         {
             return system_node_addrs(&name, port);
         }
-        // A прежде (полный список); при NODATA — AAAA (прецедент
-        // [`PolicyDirectResolver`]).
+        // A + AAAA — ОБЕ семьи, списки ОБЪЕДИНЯЮТСЯ (паритет
+        // `LookupIP`, resolver.go:77-108: A и AAAA запрашиваются,
+        // A-список — прежде, AAAA-хвост; ранний возврат на успехе A
+        // терял AAAA — dual-stack имя в IPv6-приоритете вызывающего
+        // давало NotFound при существующем AAAA (AUD-T2-24); выбор
+        // семейства — НА стороне вызывающего, M-15б-2б). Timeout-
+        // гонка эталона (ipv6Timeout) — ОТЛОЖЕНА (D12 Q5: ключ
+        // парсится, применение — с предупреждением): последовательный
+        // запрос обеих семей.
+        let mut addrs: Vec<SocketAddr> = Vec::new();
         for qtype in [Qtype::A, Qtype::Aaaa] {
             let Ok(response) = guard.resolve(&plan, &name, qtype) else {
                 continue;
             };
-            let addrs: Vec<SocketAddr> = response
-                .answers
-                .iter()
-                .filter_map(|record| match (&record.data, qtype) {
+            addrs.extend(response.answers.iter().filter_map(|record| {
+                match (&record.data, qtype) {
                     (RecordData::A(v4), Qtype::A) => Some(SocketAddr::new(IpAddr::V4(*v4), port)),
                     (RecordData::Aaaa(v6), Qtype::Aaaa) => {
                         Some(SocketAddr::new(IpAddr::V6(*v6), port))
                     }
                     _ => None,
-                })
-                .collect();
-            if !addrs.is_empty() {
-                return Ok(addrs);
-            }
+                }
+            }));
         }
-        Err(io::Error::other("the node resolver answered no address"))
+        if addrs.is_empty() {
+            return Err(io::Error::other("the node resolver answered no address"));
+        }
+        Ok(addrs)
     }
 }
 
@@ -1180,6 +1187,138 @@ mod tests {
         assert!(dedicated[0].group.is_none());
         let main_policy = DnsPolicy::from_config(&raw).expect("policy");
         assert!(main_policy.nameserver[0].group.is_some());
+    }
+
+    // ===== (AUD-T2-24) слияние A + AAAA в полном нодном резолве =====
+
+    /// Офлайн DNS-респондер (AUD-T2-24): один UDP-адрес отвечает на
+    /// A-запрос A-записью (`v4`) и AAAA-запрос AAAA-записью (`v6`) —
+    /// `None` для семьи = NODATA (ancount=0, rcode 3); прочие qtypes —
+    /// NODATA. ID + вопрос эхо-ятся (гейты оркестратора). Выходит
+    /// после бюджета запросов (поток не утекает).
+    fn dns_responder(v4: Option<[u8; 4]>, v6: Option<[u8; 16]>) -> std::net::SocketAddr {
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let addr = sock.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            for _ in 0..8 {
+                let Ok((n, peer)) = sock.recv_from(&mut buf) else {
+                    break;
+                };
+                if n < 14 {
+                    continue;
+                }
+                // Имя вопроса (не-сжатая форма запроса) + qtype.
+                let mut pos = 12;
+                while pos < n && buf[pos] != 0 {
+                    pos += 1 + (buf[pos] & 0x3F) as usize;
+                }
+                pos += 1; // root-метка
+                if pos + 4 > n {
+                    continue;
+                }
+                let qtype = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
+                let question_end = pos + 4;
+                let answer: &[u8] = match qtype {
+                    1 => match v4.as_ref() {
+                        Some(bytes) => bytes.as_slice(),
+                        None => &[],
+                    },
+                    28 => match v6.as_ref() {
+                        Some(bytes) => bytes.as_slice(),
+                        None => &[],
+                    },
+                    _ => &[],
+                };
+                let mut resp = Vec::new();
+                resp.extend_from_slice(&buf[..2]); // ID эхо
+                if answer.is_empty() {
+                    // NODATA: rcode 3, только вопрос.
+                    resp.extend_from_slice(&[
+                        0x81, 0x83, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                    ]);
+                    resp.extend_from_slice(&buf[12..question_end]);
+                } else {
+                    resp.extend_from_slice(&[
+                        0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+                    ]);
+                    resp.extend_from_slice(&buf[12..question_end]);
+                    let (rtype, rdlen): (u16, u16) = if qtype == 1 {
+                        (0x0001, 4)
+                    } else {
+                        (0x001C, 16)
+                    };
+                    resp.extend_from_slice(&[0xC0, 0x0C]); // указатель на имя вопроса
+                    resp.extend_from_slice(&rtype.to_be_bytes());
+                    resp.extend_from_slice(&1u16.to_be_bytes()); // класс IN
+                    resp.extend_from_slice(&60u32.to_be_bytes());
+                    resp.extend_from_slice(&rdlen.to_be_bytes());
+                    resp.extend_from_slice(answer);
+                }
+                if sock.send_to(&resp, peer).is_err() {
+                    break;
+                }
+            }
+        });
+        addr
+    }
+
+    #[test]
+    fn node_addrs_merge_both_families() {
+        // AUD-T2-24 (паритет `LookupIP`, resolver.go:77-108):
+        // dual-stack имя — ПОЛНЫЙ список (A прежде, AAAA-хвост).
+        // Ранний возврат на успехе A терял AAAA — вызывающий
+        // IPv6-приоритет (aeris-connect `prefer.select`, M-15б-2б)
+        // фильтровал один v4-список → NotFound при существующем AAAA.
+        let server = dns_responder(
+            Some([93, 184, 216, 34]),
+            Some([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+        );
+        let raw = RawDnsConfig {
+            nameserver: vec![format!("udp://{server}")],
+            ..Default::default()
+        };
+        let resolver = build_proxy_resolver(&raw, injections()).expect("builds");
+        let addrs = resolver
+            .resolve_node_addrs("dual.example", 443)
+            .expect("dual-stack answer");
+        assert_eq!(
+            addrs,
+            vec![
+                "93.184.216.34:443".parse().expect("v4"),
+                "[2001:db8::1]:443".parse().expect("v6"),
+            ]
+        );
+    }
+
+    #[test]
+    fn node_addrs_single_family_answers_and_nodata_stays_honest() {
+        // A-only: v4-список прежний; AAAA NODATA цепь НЕ ломает.
+        // v6-only: AAAA-хвост выживает (семья отвечает).
+        let v4_only = dns_responder(Some([1, 1, 1, 1]), None);
+        let raw = RawDnsConfig {
+            nameserver: vec![format!("udp://{v4_only}")],
+            ..Default::default()
+        };
+        let resolver = build_proxy_resolver(&raw, injections()).expect("builds");
+        let addrs = resolver
+            .resolve_node_addrs("v4.example", 853)
+            .expect("v4 answer");
+        assert_eq!(addrs, vec!["1.1.1.1:853".parse().expect("v4")]);
+
+        let v6_only = dns_responder(
+            None,
+            Some([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
+        );
+        let raw = RawDnsConfig {
+            nameserver: vec![format!("udp://{v6_only}")],
+            ..Default::default()
+        };
+        let resolver = build_proxy_resolver(&raw, injections()).expect("builds");
+        let addrs = resolver
+            .resolve_node_addrs("v6.example", 853)
+            .expect("v6 answer");
+        assert_eq!(addrs, vec!["[2001:db8::2]:853".parse().expect("v6")]);
     }
 
     #[test]
