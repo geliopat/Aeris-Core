@@ -29,6 +29,12 @@ pub enum DnsTransportError {
     /// HTTP status from a DoH endpoint was not 200.
     #[error("dns doh: unexpected HTTP status {0}")]
     BadStatus(u16),
+    /// HTTP body framing violated its own grammar (AUD-T2-18): e.g. a
+    /// `Transfer-Encoding: chunked` body with a non-hex chunk size or a
+    /// chunk data section not followed by CRLF. Fail-closed — the DNS
+    /// parser must never receive framing syntax.
+    #[error("dns doh: malformed body framing")]
+    MalformedFraming,
     /// Operation timed out.
     #[error("dns transport: timeout")]
     Timeout,
@@ -305,7 +311,12 @@ fn doh_request(path: &str, host: &str, wire: &[u8]) -> String {
 }
 
 /// Extract the body of a minimal HTTP/1.1 response (status + headers +
-/// body). Fail-closed on non-200 and malformed framing.
+/// body). Fail-closed on non-200 and malformed framing. AUD-T2-18:
+/// `Transfer-Encoding: chunked` (RFC 9113 §7.1) is DE-CHUNKED here —
+/// the reference client (`http.Client` + `io.ReadAll`,
+/// mihomo dns/doh.go:219-237) never surfaces chunk syntax to the DNS
+/// parser; a `200` + chunked response used to leave the chunk-size line
+/// in front of the DNS message.
 fn parse_doh_response(raw: &[u8]) -> Result<Vec<u8>, DnsTransportError> {
     let sep = raw
         .windows(4)
@@ -321,11 +332,90 @@ fn parse_doh_response(raw: &[u8]) -> Result<Vec<u8>, DnsTransportError> {
     if status != 200 {
         return Err(DnsTransportError::BadStatus(status));
     }
+    // AUD-T2-18: header names are case-insensitive (RFC 9114 §4.2 /
+    // RFC 9112 §6.3); the transfer-coding list may carry several
+    // tokens (`gzip, chunked`) — `chunked` in the list frames the body.
+    let mut chunked = false;
+    for line in head.lines().skip(1) {
+        chunked |= line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
+        });
+    }
     let body = &raw[sep + 4..];
     if body.is_empty() {
         return Err(DnsTransportError::ClosedEarly);
     }
-    Ok(body.to_vec())
+    if chunked {
+        decode_chunked_body(body)
+    } else {
+        Ok(body.to_vec())
+    }
+}
+
+/// Decode a `Transfer-Encoding: chunked` body (RFC 9113 §7.1):
+/// `[hex-size][chunk-ext] CRLF [chunk-data] CRLF` repeated, terminated
+/// by a zero-size chunk; trailing trailer fields (RFC 9113 §7.1.2) are
+/// ignored (ignorable metadata — the body itself is complete before
+/// them). Malformed framing fails closed ([`DnsTransportError::
+/// MalformedFraming`] on grammar violations, [`DnsTransportError::
+/// ClosedEarly`] on truncation).
+fn decode_chunked_body(body: &[u8]) -> Result<Vec<u8>, DnsTransportError> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        // Chunk size line up to CRLF; extensions after ';' are ignored
+        // (RFC 9113 §7.1.1).
+        let line_end = body[pos..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or(DnsTransportError::ClosedEarly)?;
+        let line = &body[pos..pos + line_end];
+        pos += line_end + 2;
+        let size_field = line
+            .iter()
+            .position(|b| *b == b';')
+            .map_or(line, |semi| &line[..semi]);
+        // Overflow / не-ASCII в размере — нарушение грамматики,
+        // fail-closed.
+        let size = std::str::from_utf8(size_field)
+            .ok()
+            .and_then(|s| usize::from_str_radix(s.trim_ascii(), 16).ok())
+            .ok_or(DnsTransportError::MalformedFraming)?;
+        if size == 0 {
+            break;
+        }
+        if pos + size > body.len() {
+            return Err(DnsTransportError::ClosedEarly);
+        }
+        out.extend_from_slice(&body[pos..pos + size]);
+        pos += size;
+        // Chunk data must be followed by CRLF.
+        if pos + 2 > body.len() || body[pos..pos + 2] != *b"\r\n" {
+            return Err(DnsTransportError::MalformedFraming);
+        }
+        pos += 2;
+    }
+    // Trailer part (RFC 9113 §7.1.2): zero or more header fields
+    // terminated by an empty line. A server may also close right after
+    // the final chunk — a clean stop, NOT a failure (the DNS body is
+    // complete by then); trailer syntax is ignorable metadata.
+    while pos < body.len() {
+        // Trailer field line up to CRLF; EOF mid-trailer ends the scan
+        // (the body itself is already complete).
+        let line_end = match body[pos..].windows(2).position(|w| w == b"\r\n") {
+            Some(offset) => offset,
+            None => break,
+        };
+        let line = &body[pos..pos + line_end];
+        pos += line_end + 2;
+        if line.is_empty() {
+            break; // Empty line = end of the trailer part.
+        }
+    }
+    Ok(out)
 }
 
 fn connect_tcp(addr: &SocketAddr) -> Result<TcpStream, DnsTransportError> {
@@ -414,6 +504,66 @@ mod tests {
         assert_eq!(parse_doh_response(&raw).expect("ok"), b"DNSBODY");
     }
 
+    #[test]
+    fn doh_chunked_body_is_dechunked() {
+        // AUD-T2-18 (форма аудита «200 + Transfer-Encoding: chunked
+        // оставила перед DNS-ответом строку размера чанка»): чанки
+        // снимаются, DNS-парсер получает ТОЛЬКО тело.
+        let mut raw =
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nTransfer-Encoding: chunked\r\n\r\n"
+                .to_vec();
+        raw.extend_from_slice(b"3\r\nDNS\r\n");
+        raw.extend_from_slice(b"4\r\nBODY\r\n");
+        raw.extend_from_slice(b"0\r\n\r\n");
+        assert_eq!(parse_doh_response(&raw).expect("ok"), b"DNSBODY");
+    }
+
+    #[test]
+    fn doh_chunked_header_case_and_extensions_and_trailers() {
+        // Имя заголовка и токен — регистронезависимы; chunk-ext после
+        // ';' и trailer-секция после последнего чанка — не ломают тело.
+        let mut raw = b"HTTP/1.1 200 OK\r\ntransfer-encoding: Chunked\r\n\r\n".to_vec();
+        raw.extend_from_slice(b"3;ext=1\r\nDNS\r\n");
+        raw.extend_from_slice(b"4\r\nBODY\r\n");
+        raw.extend_from_slice(b"0\r\nX-Trail: ignored\r\n\r\n");
+        assert_eq!(parse_doh_response(&raw).expect("ok"), b"DNSBODY");
+        // Сервер закрыл соединение сразу после последнего чанка —
+        // ЧИСТАЯ остановка (тело уже полное), НЕ провал.
+        let mut raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        raw.extend_from_slice(b"7\r\nDNSBODY\r\n0\r\n");
+        assert_eq!(parse_doh_response(&raw).expect("ok"), b"DNSBODY");
+    }
+
+    #[test]
+    fn doh_chunked_malformed_framing_fails_closed() {
+        // Не-hex размер чанка / отсутствие CRLF после данных —
+        // MalformedFraming; обрезанное тело — ClosedEarly. DNS-парсер
+        // НИКОГДА не получает синтаксис фрейминга.
+        let bad_hex =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nDNSBODY\r\n0\r\n\r\n";
+        assert!(matches!(
+            parse_doh_response(bad_hex),
+            Err(DnsTransportError::MalformedFraming)
+        ));
+        let no_crlf =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nDNSXXBODY0\r\n\r\n";
+        assert!(matches!(
+            parse_doh_response(no_crlf),
+            Err(DnsTransportError::MalformedFraming)
+        ));
+        let truncated = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\nDNS\r\n";
+        assert!(matches!(
+            parse_doh_response(truncated),
+            Err(DnsTransportError::ClosedEarly)
+        ));
+        // Пустое тело при chunked — по-прежнему ClosedEarly (до декода).
+        let empty = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        assert!(matches!(
+            parse_doh_response(empty),
+            Err(DnsTransportError::ClosedEarly)
+        ));
+    }
+
     // --- Stream-generic cores (срез 12-38b, D13) -------------------------
     //
     // The cores speak their framing over ANY `Read + Write` stream; the
@@ -473,6 +623,36 @@ mod tests {
             let mut response =
                 b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n\r\n".to_vec();
             response.extend_from_slice(b"DNSBODY");
+            peer.write_all(&response).expect("response");
+            // The drop closes the stream — the caller reads to EOF.
+        });
+        let out =
+            doh_plain_query(&mut caller, "dns.example", "/dns-query", b"wire").expect("roundtrip");
+        assert_eq!(out, b"DNSBODY");
+        peer_thread.join().expect("peer thread");
+    }
+
+    #[test]
+    fn doh_plain_query_core_dechunks_chunked_stream() {
+        // AUD-T2-18 сквозной путь: сервер отдаёт 200 + chunked-тело,
+        // ядро (чтение до EOF + парсинг) снимает фрейминг — DNS-парсер
+        // получил бы только тело.
+        let (mut caller, mut peer) = loopback_pair();
+        let peer_thread = std::thread::spawn(move || {
+            let mut head = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = peer.read(&mut chunk).expect("read request");
+                assert_ne!(n, 0, "caller closed before the head");
+                head.extend_from_slice(&chunk[..n]);
+                if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let mut response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            response.extend_from_slice(b"4\r\nDNSB\r\n");
+            response.extend_from_slice(b"3\r\nODY\r\n");
+            response.extend_from_slice(b"0\r\n\r\n");
             peer.write_all(&response).expect("response");
             // The drop closes the stream — the caller reads to EOF.
         });
