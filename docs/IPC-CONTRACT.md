@@ -88,7 +88,7 @@ Endpoint B: DACL только `SYSTEM` (`D:(A;;GA;;;SY)` — ослабленн�
 
 ```text
 Client → Server:
-  Hello   { contract_versions: [u8], client: { kind, version, name? }, capabilities_requested: [string] }
+  Hello   { hello: { contract_versions: [u8], client: { kind, version, name? }, capabilities_requested: [string] } }
   Invoke  { correlation_id: u64, method: string, params: Value }
   Cancel  { correlation_id: u64 }
   Subscribe   { correlation_id: u64, streams: [string] }
@@ -104,6 +104,8 @@ Server → Client:
   Pong        { correlation_id: u64 }
   Command     { correlation_id: u64, method: string, params: Value }              // только endpoint B
 ```
+
+Wire-форма кадра (AUD-T7-08): каждый кадр — объект с дискриминатором `"type"` (значение — имя варианта в snake_case: `"hello"`, `"invoke"`, `"cancel"`, `"subscribe"`, `"unsubscribe"`, `"ping"`, `"command_result"`; сервер→клиент — `"hello_ok"`, `"hello_reject"`, `"result"`, `"event"`, `"pong"`, `"command"`). Вариант `Hello` — единственный неплоский: параметры вложены в поле `"hello"` — кадр: `{"type": "hello", "hello": { … }}`; остальные варианты несут поля плоскими внутри кадра. Первоисточник формы — серде-типы `aeris-ipc` (`#[serde(tag = "type", rename_all = "snake_case")]`; см. правило типизации ниже).
 
 Аддитивные варианты v1 для endpoint B (срез 12-3b; additive-эволюция внутри v1 разрешена §7): `Command` (служба → ядро) и `CommandResult` (ядро → служба) — протокол управления каналом служба↔ядро. Сессии endpoint A эти варианты не получают и не принимают: A-сервер считает `CommandResult` протокольным нарушением (сессия завершается), A-клиент считает `Command` протокольной ошибкой в `await_result`. Методы `core.register` и `core.config.sync` (срез 12-6a) — ВНЕ allowlist `methods::ALL` (существуют только на канале B; endpoint A отвергает их как `unknown_method`).
 
@@ -140,7 +142,7 @@ Error {
 - **Heartbeat**: клиент шлёт `Ping` каждые 15 с; два пропуска → сервер закрывает сессию (`Io`). Сервер не шлёт ping; живость ядра для GUI видна по `Event{stream:"status"}` и heartbeat-статусу в `status.get`.
 - **Backpressure событий**: на клиента — две полосы:
   - control (сразу, не отбрасываются): `status`, `errors`, `config`, сессийные события; ограничена 64, при переполнении control — разрыв клиента (клиент обязан потреблять);
-  - bulk (отбрасываются старшие): `traffic`, `aggregates`, `connections`; очередь 256 на клиента, при переполнении drop-oldest + инкремент счётчика; счётчик периодически уходит событием `events.dropped` (control). Ядро никогда не блокируется медленным GUI.
+  - bulk (отбрасываются старшие): `traffic`, `aggregates`; очередь 256 на клиента, при переполнении drop-oldest + инкремент счётчика; счётчик периодически уходит событием `events.dropped` (control). Ядро никогда не блокируется медленным GUI. (Поток `connections` в v1-allowlist НЕ входит — появится на этапе, реализующем статистику соединений; AUD-T7-07.)
 - **Обрыв**: клиент переподключается с exponential backoff 0.5–8 с + jitter, выполняет новый handshake и re-subscribe; серверная сторона освобождает состояние сессии. В v1 нет resume-сессии (документированное ограничение; resume — возможное additive-расширение v1.x). GUI в это время работает offline (UI-SPECIFICATION §5: не зависать, синхронизация после восстановления).
 - **Отказ ядра в service-режиме**: служба детектит по endpoint B, закрывает сессии A событием `core.unavailable`, запускает recovery по SYS-01; GUI показывает статус ядра отдельно от своих ошибок.
 
@@ -150,7 +152,7 @@ Error {
 
 ## 7. Версионирование, handshake, матрица совместимости
 
-- Контракт v1 версионируется независимо от версий ядра/клиента/службы (SPECIFICATION §8). Поддержка: сервер объявляет список версий в `HelloOk`; клиент предлагает свои в `Hello`.
+- Контракт v1 версионируется независимо от версий ядра/клиента/службы (SPECIFICATION §8). Поддержка: клиент предлагает СПИСОК версий в `Hello` (`hello.contract_versions: [u8]`); сервер отвечает ОДНОЙ выбранной наивысшей общей версией — `HelloOk.contract_version: u8` (одно поле, НЕ список; AUD-T7-08).
 - Пересечение пустое → `HelloReject { version_mismatch }`; GUI деградирует: offline-режим + сообщение «требуется обновление» (не падение, не скрытый fallback).
 - Additive-изменения внутри v1 разрешены только как новые поля/методы/события с документированием в этом документе и в `STATUS.md`; семантическое изменение существующего поля = v2.
 - Служба ↔ ядро: ядро в `core.register` передаёт свою контрактную версию; несовместимость → служба не запускает ядро дальше safe-цикла, фиксирует причину (ARCHITECTURE §8), GUI получает диагностику.
@@ -243,11 +245,13 @@ SCM-цикл (STOP/PRESHUTDOWN), а не клиентский метод.
 | `config` | control | сразу при изменении снимка | `{ generation, changed: [...] }` |
 | `traffic` | bulk | ~1 с | `{ up, down }` |
 | `aggregates` | bulk | ~2 с | `{ cpu, ram, dns, dpi }` (заготовки → `ModuleUnavailable`-флаги внутри payload) |
-| `events.dropped` | control | по событию | `{ stream, count }` |
+| `events.dropped` | control | по событию | `{ drops: { <поток>: счётчик } }` — карта «поток → число отброшенных» (AUD-T7-09) |
 | `core.unavailable` | control | по событию (отказ ядра в service-режиме, §6) | `{ reason }` |
 | `session.reset` | control | по событию (пересчёт DACL при смене консольной сессии, §4) | `{ reason }` |
 
 Подписка: `Subscribe/Unsubscribe` c correlation_id; сервер валидирует имена потоков по allowlist; неизвестный поток → `Result{error: NotFound}` (сессия жива).
+
+Граница продюсеров skeleton (AUD-T7-07): потоки `status`/`errors`/`traffic`/`aggregates` ОБЪЯВЛЕНЫ в allowlist и принимаются подпиской, но продюсеры появятся вместе с реализующими их этапами 4-11 (§10): skeleton эмиттит `config`-события (D-61 broadcast), сессионные (`core.unavailable`, `session.reset`) и `events.dropped` (механизм drop-oldest реализован и тестирован — `lanes`; фактические bulk-события появятся вместе с продюсерами). Anонсированные изменения UI не получит до соответствующих этапов — это граница skeleton, не сбой контракта.
 
 Сесси-уровневые события (`events.dropped`, `core.unavailable`, `session.reset`) — вне allowlist подписки: доставка безусловная всем **прошедшим handshake** сессиям (пре-handshake сессия не получает ни одного кадра — §5.1). `core.unavailable` (срез 12-3c-i, §6): служба детектит потерю регистрации ядра по endpoint B, рассылает событие всем handshake-сессиям и закрывает их — клиенты переподключаются и видят статус ядра отдельно от своих ошибок. `session.reset` (срез 12-3c-ii, §4): служба перевычислила DACL endpoint A при смене консольной сессии — те же доставка+закрытие; клиенты переподключаются уже против пересчитанного DACL. Пер-сессияный `seq` сохраняется (§3).
 
