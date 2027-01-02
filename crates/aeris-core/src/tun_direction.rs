@@ -102,6 +102,7 @@ use crate::tun_command::map_raw_tun;
 use crate::tun_pipeline::TcpCarry;
 use crate::tun_runtime::{
     RuntimeConfig, StackPlane, StopHandle, SystemClock, SystemPause, occupied_adapter_names,
+    udp_idle_horizon_from_seconds,
 };
 use crate::tun_wg_command::resolve_wintun_library;
 use crate::vpn_session_builder::{assemble_vpn_session, resolve_vpn_host_probes};
@@ -710,8 +711,10 @@ fn run_session(
     // 12-48C (V6): `tun.udp-timeout` ЗАХВАТЫВАЕТСЯ до консюма
     // ассембли (`into_routing()` — шаг (5)): сырые секунды
     // (паритет mihomo `server.go:197-200`); консумпция — NAT-
-    // горизонт System-плоскости (шаг (5b2)): `Some(0)`/отсутствие →
-    // дефолт 5 минут (паритет `sing.UDPTimeout`).
+    // горизонт System-плоскости (шаг (5b2)) И единый UDP-горизонт
+    // флоу-машины (AUD-T1-03, шаг (5b3) — единый путь D-71):
+    // `Some(0)`/отсутствие → дефолт 5 минут (паритет
+    // `sing.UDPTimeout`).
     let udp_timeout = assembly.tun().config.udp_timeout;
     // 12-43b V2/V5: типизированный резолв `tun.congestion-controller`
     // едет в TCP-терминатор (единая точка построения профиля ниже);
@@ -1503,7 +1506,14 @@ fn run_session(
             return Err("the stack resolution yielded the unresolved Auto mode".to_owned());
         }
     };
-    let config = RuntimeConfig::default();
+    // AUD-T1-03: единый горизонт UDP-машины ИЗ СХЕМЫ (единый путь
+    // D-71 — значение не теряется по пути к флоу-машине): сырые
+    // секунды → нс; `Some(0)`/отсутствие/переполнение → дефолт
+    // 5 минут (та же дисциплина, что и NAT-горизонт — шаг (5b2)).
+    let config = RuntimeConfig {
+        udp_idle_horizon_ns: udp_idle_horizon_from_seconds(udp_timeout),
+        ..RuntimeConfig::default()
+    };
     let mut pause = SystemPause::new(config.idle_sleep_ms);
     let mut wfp_session = WfpRuntimeSession::new(&format!("{device_name}-wfp"));
     // The wfp-вход парен (контрактное решение 4 `tun_session`).

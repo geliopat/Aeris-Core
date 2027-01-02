@@ -222,6 +222,24 @@ impl Default for RuntimeConfig {
     }
 }
 
+/// Derivation of the schema horizon (AUD-T1-03): the raw seconds of
+/// `tun.udp-timeout` → the UDP flow machine idle horizon (ns). The
+/// discipline mirrors the System-plane NAT horizon: `Some(0)` /
+/// absent / overflow → the reference default (five minutes — parity
+/// `sing.UDPTimeout`). Parity mihomo `server.go:197-200,502`: the
+/// value reaches BOTH the NAT table AND the unified UDP path (D-71 —
+/// the schema value must not be lost on the way to the flow machine;
+/// a bare `RuntimeConfig::default()` kept the 300 s default there).
+/// Negatives are rejected upstream by `from_raw`.
+#[must_use]
+pub(crate) fn udp_idle_horizon_from_seconds(udp_timeout: Option<i64>) -> u64 {
+    udp_timeout
+        .filter(|value| *value > 0)
+        .and_then(|value| u64::try_from(value).ok())
+        .map(|value| value.saturating_mul(1_000_000_000))
+        .unwrap_or(UDP_FLOW_IDLE_HORIZON_NS)
+}
+
 /// The cancellation handle (contract decision 5): cloneable, shared
 /// through the atomic — the loop checks it at every iteration top.
 #[derive(Clone, Debug)]
@@ -1476,6 +1494,29 @@ mod tests {
         assert_eq!(stats.idle_removed_udp, 1);
         assert_eq!(fixture.udp.transport().flow_count(), 0);
         assert!(stats.graceful);
+    }
+
+    /// AUD-T1-03 — горизонт ИЗ СХЕМЫ: сырые секунды → нс; дефолтная
+    /// дисциплина как у NAT-горизонта (`Some(0)`/отсутствие/
+    /// переполнение → 5 минут). Сторона консумпции доказана
+    /// `run_tick_grid_reclaims_idle_udp_flows` выше (луп потребляет
+    /// `config.udp_idle_horizon_ns`); сторона проводки — прод-
+    /// конструкция в `tun_direction` (композиция → шов).
+    #[test]
+    fn the_schema_udp_timeout_sets_the_flow_horizon() {
+        assert_eq!(udp_idle_horizon_from_seconds(Some(60)), 60 * 1_000_000_000);
+        assert_eq!(udp_idle_horizon_from_seconds(Some(1)), 1_000_000_000);
+        assert_eq!(
+            udp_idle_horizon_from_seconds(Some(0)),
+            UDP_FLOW_IDLE_HORIZON_NS
+        );
+        assert_eq!(
+            udp_idle_horizon_from_seconds(None),
+            UDP_FLOW_IDLE_HORIZON_NS
+        );
+        // Переполнение (секунды × 1e9 вне u64) — насыщение, а не
+        // паника/заворот.
+        assert_eq!(udp_idle_horizon_from_seconds(Some(i64::MAX)), u64::MAX);
     }
 
     #[test]
