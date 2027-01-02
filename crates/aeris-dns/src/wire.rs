@@ -10,6 +10,10 @@ use thiserror::Error;
 /// and off-path DNSSEC fetching (P3-B): DS/DNSKEY queries carry the DO
 /// bit and are issued by the resolver wiring, never parsed into
 /// [`Record`] — answer parsing stays at the resolution subset).
+///
+/// AUD-T2-11: прикладное подмножество расширено до покрытия реле
+/// (TXT/MX/SRV/PTR/SVCB — эталон `ServeMsg` не гейтует типы,
+/// relay.go:88-109): эти типы до резолва НЕ отказывают.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u16)]
 pub enum Qtype {
@@ -17,12 +21,23 @@ pub enum Qtype {
     A = 1,
     /// CNAME.
     Cname = 5,
+    /// PTR record (RFC 1035 §3.3.12) — domain name.
+    Ptr = 12,
+    /// MX record (RFC 1035 §3.3.3) — preference + exchange.
+    Mx = 15,
+    /// TXT record (RFC 1035 §3.3.14) — character-strings.
+    Txt = 16,
     /// AAAA record (IPv6).
     Aaaa = 28,
+    /// SRV record (RFC 2782) — priority + weight + port + target.
+    Srv = 33,
     /// DS record (delegation signer) — off-path DNSSEC fetching only.
     Ds = 43,
     /// DNSKEY record — off-path DNSSEC fetching only.
     Dnskey = 48,
+    /// SVCB record (RFC 9460) — RDATA идентична HTTPS; answers parse
+    /// into [`RecordData::Svcb`] (тот же [`HttpsRecord`]).
+    Svcb = 64,
     /// HTTPS record (RFC 9460) — ECH config resolution (A4.4); answers
     /// parse into [`RecordData::Https`] (SVCB resolution subset).
     Https = 65,
@@ -35,9 +50,14 @@ impl Qtype {
         match rtype {
             1 => Some(Qtype::A),
             5 => Some(Qtype::Cname),
+            12 => Some(Qtype::Ptr),
+            15 => Some(Qtype::Mx),
+            16 => Some(Qtype::Txt),
             28 => Some(Qtype::Aaaa),
+            33 => Some(Qtype::Srv),
             43 => Some(Qtype::Ds),
             48 => Some(Qtype::Dnskey),
+            64 => Some(Qtype::Svcb),
             65 => Some(Qtype::Https),
             _ => None,
         }
@@ -46,9 +66,11 @@ impl Qtype {
 
 /// HTTPS/SVCB record (RFC 9460), resolution subset for ECH (A4.4):
 /// priority + target + the `ech` parameter (SVCB key 5, raw
-/// ECHConfigList bytes). Other SVCB parameters are skipped at parse
-/// time (the resolution subset does not consume them); structural
-/// defects in the RDATA fail closed.
+/// ECHConfigList bytes). Other SVCB parameters — AUD-T2-11: НЕ
+/// отбрасываются при разборе, а сохраняются в [`HttpsRecord::params`]
+/// (перекодирование без потерь: аудиторская форма «HTTPS с
+/// `alpn=h2` теряла семь байт параметра»); structural defects in the
+/// RDATA fail closed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HttpsRecord {
     /// SVCB priority (RFC 9460 §3.2.1).
@@ -60,6 +82,12 @@ pub struct HttpsRecord {
     /// bytes (RFC 9460 §8.3 / draft-ietf-tls-esni); `None` when the
     /// record carries no ECH config.
     pub ech: Option<Vec<u8>>,
+    /// Other SVCB parameters (AUD-T2-11): ключ + СЫРЫЕ байты значения
+    /// (включая префикс длины — RFC 9460 §3.2.3) в исходном порядке;
+    /// `ech` (ключ 5) — отдельное поле, здесь НЕ дублируется.
+    /// Повторяющиеся ключи сохраняются как есть (перекодирование
+    /// без потерь); семантика параметров — территория потребителя.
+    pub params: Vec<(u16, Vec<u8>)>,
 }
 
 /// One parsed answer record.
@@ -71,6 +99,36 @@ pub enum RecordData {
     Aaaa(Ipv6Addr),
     /// Canonical name (compression pointers already resolved).
     Cname(String),
+    /// PTR name (RFC 1035 §3.3.12; AUD-T2-11) — compression pointers
+    /// resolved, как [`RecordData::Cname`].
+    Ptr(String),
+    /// MX record (RFC 1035 §3.3.3; AUD-T2-11): preference + exchange
+    /// name.
+    Mx {
+        /// Routing preference (lower = preferred).
+        preference: u16,
+        /// Mail exchange name.
+        exchange: String,
+    },
+    /// TXT character-strings (RFC 1035 §3.3.14; AUD-T2-11) —
+    /// байт-точно (перекодирование без потерь: длина строки — 1
+    /// байт, парсер даёт строки ≤255).
+    Txt(Vec<Vec<u8>>),
+    /// SRV record (RFC 2782; AUD-T2-11): priority + weight + port +
+    /// target name.
+    Srv {
+        /// Priority.
+        priority: u16,
+        /// Weight.
+        weight: u16,
+        /// Port.
+        port: u16,
+        /// Target name.
+        target: String,
+    },
+    /// SVCB record (RFC 9460; AUD-T2-11) — RDATA идентична HTTPS,
+    /// тот же [`HttpsRecord`].
+    Svcb(HttpsRecord),
     /// HTTPS/SVCB record (RFC 9460), ECH resolution subset (A4.4).
     Https(HttpsRecord),
 }
@@ -378,6 +436,10 @@ fn parse_svcb_rdata(msg: &[u8], pos: usize, end: usize) -> Result<HttpsRecord, D
     }
     pos = next;
     let mut ech = None;
+    // AUD-T2-11: прочие параметры — дословно (ключ + сырые байты
+    // значения с префиксом длины) в исходном порядке; `ech` (ключ 5)
+    // — отдельное поле (потребитель ECH), здесь НЕ дублируется.
+    let mut params: Vec<(u16, Vec<u8>)> = Vec::new();
     while pos < end {
         if pos + 4 > end {
             return Err(DnsWireError::MalformedRecord);
@@ -390,6 +452,8 @@ fn parse_svcb_rdata(msg: &[u8], pos: usize, end: usize) -> Result<HttpsRecord, D
         }
         if key == 5 {
             ech = Some(msg[pos..pos + len].to_vec());
+        } else {
+            params.push((key, msg[pos..pos + len].to_vec()));
         }
         pos += len;
     }
@@ -397,7 +461,19 @@ fn parse_svcb_rdata(msg: &[u8], pos: usize, end: usize) -> Result<HttpsRecord, D
         priority,
         target,
         ech,
+        params,
     })
+}
+
+/// [`read_name`] с легальной root-меткой: голый `0x00` — имя «.»
+/// (RFC 1035 §3.1); [`read_name`] пустое имя отвергает, а корневые
+/// MX-exchange/SRV-target/PTR легальны (паритет локальной обработки
+/// target в [`parse_svcb_rdata`]).
+fn read_name_or_root(msg: &[u8], pos: usize) -> Result<(String, usize), DnsWireError> {
+    if pos < msg.len() && msg[pos] == 0 {
+        return Ok((".".to_string(), pos + 1));
+    }
+    read_name(msg, pos)
 }
 
 /// Parse a DNS response message (header + question + answers).
@@ -452,6 +528,53 @@ pub fn parse_response(msg: &[u8]) -> Result<DnsResponse, DnsWireError> {
                 let (cname, _) = read_name(msg, pos)?;
                 RecordData::Cname(cname)
             }
+            // AUD-T2-11: прикладное подмножество реле (TXT/MX/SRV/
+            // PTR/SVCB) — парсится (эталон ServeMsg не гейтует типы).
+            12 => {
+                let (ptr, _) = read_name_or_root(msg, pos)?;
+                RecordData::Ptr(ptr)
+            }
+            15 if rdlen >= 2 => {
+                let preference = u16::from_be_bytes([msg[pos], msg[pos + 1]]);
+                let (exchange, _) = read_name_or_root(msg, pos + 2)?;
+                RecordData::Mx {
+                    preference,
+                    exchange,
+                }
+            }
+            16 => {
+                // TXT (RFC 1035 §3.3.14): character-strings
+                // (длина-префикс, 1 байт); байт-точно.
+                let txt_end = pos + rdlen;
+                let mut strings: Vec<Vec<u8>> = Vec::new();
+                let mut p = pos;
+                while p < txt_end {
+                    if p + 1 > txt_end {
+                        return Err(DnsWireError::MalformedRecord);
+                    }
+                    let len = msg[p] as usize;
+                    p += 1;
+                    if p + len > txt_end {
+                        return Err(DnsWireError::MalformedRecord);
+                    }
+                    strings.push(msg[p..p + len].to_vec());
+                    p += len;
+                }
+                RecordData::Txt(strings)
+            }
+            33 if rdlen >= 6 => {
+                let priority = u16::from_be_bytes([msg[pos], msg[pos + 1]]);
+                let weight = u16::from_be_bytes([msg[pos + 2], msg[pos + 3]]);
+                let port = u16::from_be_bytes([msg[pos + 4], msg[pos + 5]]);
+                let (target, _) = read_name_or_root(msg, pos + 6)?;
+                RecordData::Srv {
+                    priority,
+                    weight,
+                    port,
+                    target,
+                }
+            }
+            64 => RecordData::Svcb(parse_svcb_rdata(msg, pos, pos + rdlen)?),
             65 => RecordData::Https(parse_svcb_rdata(msg, pos, pos + rdlen)?),
             _ => {
                 // Unknown type: keep the record only if harmless? No —
@@ -467,9 +590,14 @@ pub fn parse_response(msg: &[u8]) -> Result<DnsResponse, DnsWireError> {
             qtype: match rtype {
                 1 => Qtype::A,
                 5 => Qtype::Cname,
+                12 => Qtype::Ptr,
+                15 => Qtype::Mx,
+                16 => Qtype::Txt,
+                33 => Qtype::Srv,
+                64 => Qtype::Svcb,
                 65 => Qtype::Https,
-                // The only remaining reachable type at this point is 28
-                // (the data match above skipped every other rtype).
+                // The only remaining reachable type at this point is
+                // 28 (the data match above skipped every other rtype).
                 _ => Qtype::Aaaa,
             },
             ttl,
@@ -827,11 +955,11 @@ fn encode_name(out: &mut Vec<u8>, name: &str) -> Result<(), DnsWireError> {
 }
 
 /// Encode one answer record (name + type/class/ttl/rdlength + RDATA;
-/// the resolution subset — A/AAAA/CNAME/HTTPS). AUD-T2-25: пара
-/// (qtype, RDATA) проверяется строго — легитимная пара кодируется,
-/// несоответствие (например, qtype=HTTPS с адресным RDATA)
-/// отказывает с [`DnsWireError::RecordTypeMismatch`], а не кодируется
-/// мусором; Ds/Dnskey вне набора ответа →
+/// подмножество модели — A/AAAA/CNAME/PTR/MX/TXT/SRV/SVCB/HTTPS;
+/// AUD-T2-11). AUD-T2-25: пара (qtype, RDATA) проверяется строго —
+/// легитимная пара кодируется, несоответствие (например, qtype=HTTPS
+/// с адресным RDATA) отказывает с [`DnsWireError::RecordTypeMismatch`],
+/// а не кодируется мусором; Ds/Dnskey вне набора ответа →
 /// [`DnsWireError::UnsupportedQtype`].
 fn encode_record(out: &mut Vec<u8>, record: &Record) -> Result<(), DnsWireError> {
     encode_name(out, &record.name)?;
@@ -843,7 +971,12 @@ fn encode_record(out: &mut Vec<u8>, record: &Record) -> Result<(), DnsWireError>
     let rtype = match (record.qtype, &record.data) {
         (Qtype::A, RecordData::A(_)) => 1u16,
         (Qtype::Cname, RecordData::Cname(_)) => 5,
+        (Qtype::Ptr, RecordData::Ptr(_)) => 12,
+        (Qtype::Mx, RecordData::Mx { .. }) => 15,
+        (Qtype::Txt, RecordData::Txt(_)) => 16,
         (Qtype::Aaaa, RecordData::Aaaa(_)) => 28,
+        (Qtype::Srv, RecordData::Srv { .. }) => 33,
+        (Qtype::Svcb, RecordData::Svcb(_)) => 64,
         (Qtype::Https, RecordData::Https(_)) => 65,
         // Ds/Dnskey — вне набора ответа (только off-path DNSSEC
         // fetching); исторический контракт отказа сохранён.
@@ -859,7 +992,36 @@ fn encode_record(out: &mut Vec<u8>, record: &Record) -> Result<(), DnsWireError>
         RecordData::A(ip) => rdata.extend_from_slice(&ip.octets()),
         RecordData::Aaaa(ip) => rdata.extend_from_slice(&ip.octets()),
         RecordData::Cname(name) => encode_name(&mut rdata, name)?,
-        RecordData::Https(h) => {
+        RecordData::Ptr(name) => encode_name(&mut rdata, name)?,
+        RecordData::Mx {
+            preference,
+            exchange,
+        } => {
+            rdata.extend_from_slice(&preference.to_be_bytes());
+            encode_name(&mut rdata, exchange)?;
+        }
+        RecordData::Txt(strings) => {
+            // AUD-T2-11: длина character-string — 1 байт
+            // (RFC 1035 §3.3.14); строки >255 байт отказывают
+            // (парсер таких не порождает — round-trip безопасен).
+            for s in strings {
+                let len = u8::try_from(s.len()).map_err(|_| DnsWireError::MalformedRecord)?;
+                rdata.push(len);
+                rdata.extend_from_slice(s);
+            }
+        }
+        RecordData::Srv {
+            priority,
+            weight,
+            port,
+            target,
+        } => {
+            rdata.extend_from_slice(&priority.to_be_bytes());
+            rdata.extend_from_slice(&weight.to_be_bytes());
+            rdata.extend_from_slice(&port.to_be_bytes());
+            encode_name(&mut rdata, target)?;
+        }
+        RecordData::Svcb(h) | RecordData::Https(h) => {
             rdata.extend_from_slice(&h.priority.to_be_bytes());
             encode_name(&mut rdata, &h.target)?;
             if let Some(ech) = &h.ech {
@@ -868,6 +1030,15 @@ fn encode_record(out: &mut Vec<u8>, record: &Record) -> Result<(), DnsWireError>
                 rdata.extend_from_slice(&5u16.to_be_bytes()); // SVCB key 5 (ech)
                 rdata.extend_from_slice(&ech_len.to_be_bytes());
                 rdata.extend_from_slice(ech);
+            }
+            // AUD-T2-11: прочие параметры — дословно (ключ + длина +
+            // сырые значение; перекодирование без потерь).
+            for (key, value) in &h.params {
+                rdata.extend_from_slice(&key.to_be_bytes());
+                let value_len =
+                    u16::try_from(value.len()).map_err(|_| DnsWireError::MalformedRecord)?;
+                rdata.extend_from_slice(&value_len.to_be_bytes());
+                rdata.extend_from_slice(value);
             }
         }
     }
@@ -912,10 +1083,17 @@ mod tests {
         // outside the modeled subset fails closed (None).
         assert_eq!(Qtype::from_u16(1), Some(Qtype::A));
         assert_eq!(Qtype::from_u16(5), Some(Qtype::Cname));
+        // AUD-T2-11: прикладное подмножество реле.
+        assert_eq!(Qtype::from_u16(12), Some(Qtype::Ptr));
+        assert_eq!(Qtype::from_u16(15), Some(Qtype::Mx));
+        assert_eq!(Qtype::from_u16(16), Some(Qtype::Txt));
         assert_eq!(Qtype::from_u16(28), Some(Qtype::Aaaa));
+        assert_eq!(Qtype::from_u16(33), Some(Qtype::Srv));
         assert_eq!(Qtype::from_u16(43), Some(Qtype::Ds));
         assert_eq!(Qtype::from_u16(48), Some(Qtype::Dnskey));
+        assert_eq!(Qtype::from_u16(64), Some(Qtype::Svcb));
         assert_eq!(Qtype::from_u16(2), None);
+        assert_eq!(Qtype::from_u16(35), None, "NAPTR — вне модели");
         assert_eq!(Qtype::from_u16(255), None);
         // Wire values are stable (RFC 1035 / RFC 4034 / RFC 2538).
         assert_eq!(Qtype::Ds as u16, 43);
@@ -1208,8 +1386,11 @@ mod tests {
     fn qtype_https_wire_mapping() {
         assert_eq!(Qtype::from_u16(65), Some(Qtype::Https));
         assert_eq!(Qtype::Https as u16, 65);
-        // Outside the modeled subset still fails closed.
-        assert_eq!(Qtype::from_u16(64), None);
+        // AUD-T2-11: SVCB (64) — RDATA идентична HTTPS, теперь в
+        // модели (прикладное подмножество реле).
+        assert_eq!(Qtype::from_u16(64), Some(Qtype::Svcb));
+        assert_eq!(Qtype::Svcb as u16, 64);
+        // Прочие типы вне модели — по-прежнему fail-closed.
         assert_eq!(Qtype::from_u16(66), None);
     }
 
@@ -1480,7 +1661,9 @@ mod tests {
 
     #[test]
     fn encode_response_covers_the_record_subset() {
-        // AAAA/CNAME/HTTPS(r с ech) — весь подмножество RecordData.
+        // AAAA/CNAME/HTTPS(r с ech) — адресный+именный+SVCB набор
+        // (AUD-T2-11: полный прикладной набор — см.
+        // modeled_relay_types_round_trip_through_encode_decode).
         let query = encode_query(0x0102, "svc.example", Qtype::Https).expect("encode");
         let resp = DnsResponse {
             id: 0,
@@ -1507,6 +1690,7 @@ mod tests {
                         priority: 1,
                         target: "svc.example".to_owned(),
                         ech: Some(vec![0xBE, 0xEF]),
+                        params: Vec::new(),
                     }),
                 },
             ],
@@ -1670,6 +1854,173 @@ mod tests {
             "запись не помещается — отброшена"
         );
         assert_eq!(parsed.id, 0xABCD, "ID/вопрос целы");
+    }
+
+    // ===== AUD-T2-11: прикладное подмножество реле (TXT/MX/SRV/
+    // PTR/SVCB) + сохранение SvcParams =====
+
+    #[test]
+    fn modeled_relay_types_round_trip_through_encode_decode() {
+        // AUD-T2-11: TXT/MX/SRV/PTR/SVCB — круг encode→parse (форма
+        // реле: запись доезжает до клиента без потерь). TXT —
+        // байт-точно (пустая строка + произвольные октеты).
+        let query = encode_query(0x0123, "example.test", Qtype::Txt).expect("encode");
+        let resp = DnsResponse {
+            id: 0,
+            rcode: 0,
+            truncated: false,
+            answers: vec![
+                Record {
+                    name: "example.test".to_owned(),
+                    qtype: Qtype::Ptr,
+                    ttl: 60,
+                    data: RecordData::Ptr("example.test".to_owned()),
+                },
+                Record {
+                    name: "example.test".to_owned(),
+                    qtype: Qtype::Mx,
+                    ttl: 60,
+                    data: RecordData::Mx {
+                        preference: 10,
+                        exchange: "mail.example.test".to_owned(),
+                    },
+                },
+                Record {
+                    name: "example.test".to_owned(),
+                    qtype: Qtype::Txt,
+                    ttl: 60,
+                    data: RecordData::Txt(vec![
+                        b"v=spf1 -all".to_vec(),
+                        vec![],           // пустой character-string — легален
+                        vec![0xFF, 0x00], // произвольные байты
+                    ]),
+                },
+                Record {
+                    name: "example.test".to_owned(),
+                    qtype: Qtype::Srv,
+                    ttl: 60,
+                    data: RecordData::Srv {
+                        priority: 1,
+                        weight: 2,
+                        port: 8443,
+                        target: "svc.example.test".to_owned(),
+                    },
+                },
+                Record {
+                    name: "example.test".to_owned(),
+                    qtype: Qtype::Svcb,
+                    ttl: 60,
+                    data: RecordData::Svcb(HttpsRecord {
+                        priority: 1,
+                        target: "svc.example.test".to_owned(),
+                        ech: None,
+                        params: vec![(2, vec![0x02, b'h', b'2'])],
+                    }),
+                },
+            ],
+        };
+        let encoded = encode_response(&query, &resp).expect("encode");
+        let parsed = parse_response(&encoded).expect("parse");
+        assert_eq!(parsed.answers, resp.answers, "форма дословна");
+    }
+
+    #[test]
+    fn svcb_params_survive_the_parse_encode_round_trip() {
+        // AUD-T2-11 (форма аудита «HTTPS с alpn=h2 потерял семь байт
+        // параметра после parse→encode»): upstream-запись с параметром
+        // alpn=h2 — parse→encode сохраняет параметр дословно.
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&[0xAB, 0xCD]); // id
+        msg.extend_from_slice(&[0x81, 0x80]); // QR + RA
+        msg.extend_from_slice(&[0x00, 0x01]); // QDCOUNT=1
+        msg.extend_from_slice(&[0x00, 0x01]); // ANCOUNT=1
+        msg.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+        // Вопрос: svc.example HTTPS IN.
+        msg.push(3);
+        msg.extend_from_slice(b"svc");
+        msg.push(7);
+        msg.extend_from_slice(b"example");
+        msg.push(3);
+        msg.extend_from_slice(b"com");
+        msg.push(0);
+        msg.extend_from_slice(&[0x00, 0x41, 0x00, 0x01]); // QTYPE=65, QCLASS=IN
+        // Ответ: owner — pointer на вопрос (0xC00C), TYPE 65, TTL 60.
+        msg.extend_from_slice(&[0xC0, 0x0C]);
+        msg.extend_from_slice(&[0x00, 0x41]); // TYPE HTTPS
+        msg.extend_from_slice(&[0x00, 0x01]); // CLASS IN
+        msg.extend_from_slice(&60u32.to_be_bytes()); // TTL
+        // RDATA: priority 1 + target "svc.example" + параметр
+        // alpn=h2 (ключ 2; значение 0x02 'h' '2' — 7 байт с ключом/
+        // длиной: 2 + 2 + 3).
+        let mut rdata = Vec::new();
+        rdata.extend_from_slice(&1u16.to_be_bytes()); // priority
+        rdata.push(3);
+        rdata.extend_from_slice(b"svc");
+        rdata.push(7);
+        rdata.extend_from_slice(b"example");
+        rdata.push(3);
+        rdata.extend_from_slice(b"com");
+        rdata.push(0);
+        rdata.extend_from_slice(&[0x00, 0x02]); // SVCB key 2 (alpn)
+        rdata.extend_from_slice(&[0x00, 0x03]); // длина значения 3
+        rdata.extend_from_slice(&[0x02, b'h', b'2']); // h2
+        msg.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        msg.extend_from_slice(&rdata);
+        // parse → encode → parse: параметры дословно.
+        let parsed = parse_response(&msg).expect("parse");
+        assert_eq!(parsed.answers.len(), 1);
+        let resp = DnsResponse {
+            id: parsed.id,
+            rcode: parsed.rcode,
+            truncated: parsed.truncated,
+            answers: parsed.answers.clone(),
+        };
+        let reencoded = encode_response(&msg, &resp).expect("encode");
+        let reparsed = parse_response(&reencoded).expect("re-parse");
+        assert_eq!(reparsed.answers, resp.answers, "форма без потерь");
+        let RecordData::Https(h) = &reparsed.answers[0].data else {
+            panic!("HTTPS-запись");
+        };
+        assert_eq!(h.ech, None);
+        assert_eq!(h.params, vec![(2u16, vec![0x02u8, b'h', b'2'])]);
+    }
+
+    #[test]
+    fn strict_pairs_cover_the_new_types() {
+        // Дисциплина T2-25 распространяется на новые типы:
+        // несоответствие пары — RecordTypeMismatch; Ds/Dnskey —
+        // UnsupportedQtype (вне набора ответа).
+        let query = encode_query(0x0001, "example.com", Qtype::A).expect("encode");
+        let mismatch = DnsResponse {
+            id: 0,
+            rcode: 0,
+            truncated: false,
+            answers: vec![Record {
+                name: "example.com".to_owned(),
+                qtype: Qtype::Txt,
+                ttl: 60,
+                data: RecordData::A(Ipv4Addr::LOCALHOST),
+            }],
+        };
+        assert!(matches!(
+            encode_response(&query, &mismatch),
+            Err(DnsWireError::RecordTypeMismatch(Qtype::Txt))
+        ));
+        let dnskey = DnsResponse {
+            id: 0,
+            rcode: 0,
+            truncated: false,
+            answers: vec![Record {
+                name: "example.com".to_owned(),
+                qtype: Qtype::Dnskey,
+                ttl: 60,
+                data: RecordData::Ptr("example.com".to_owned()),
+            }],
+        };
+        assert!(matches!(
+            encode_response(&query, &dnskey),
+            Err(DnsWireError::UnsupportedQtype)
+        ));
     }
 
     // ===== M-38 / D-52 волна 1 — фаззинг-сиды wire-парсеров =====

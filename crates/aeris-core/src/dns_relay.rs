@@ -53,21 +53,23 @@
 //!   (имя, qtype) → [`DnsResponse`]; продакшн-реализация
 //!   ([`OrchestratedResolver`](aeris_dns::OrchestratedResolver) +
 //!   план) — территория dns_runtime-фабрики с живым слушателем.
-//! - **Fake-IP reverse (PTR) — граница подтверждена паритетом
-//!   (12-14-iii)**: эталон PTR-запросы из fake-IP таблицы НЕ
-//!   обслуживает — его reverse (`FindHostByIP`,
-//!   `dns/enhancer.go:92-112`) потребляется ТОЛЬКО
-//!   `preHandleMetadata` (`tunnel/tunnel.go:296-315`) = метаданные
-//!   соединения; этот аналог у Aeris уже живёт как хост-фид (11-2c,
-//!   `ResolverHostLookup`); DNS-сторона эталона (`service.go:16-22`)
-//!   PTR не специализирует. Машина ЧЕСТНО отказывает: qtype 12
-//!   разбирается (raw u16 — дизайн `wire.rs:533-535`: «a typed
-//!   Qtype would silently drop the unmodeled types»), отказ
-//!   `unsupported` + `ServerFailure`-эхо (распинен тестом).
-//! - **Подмножество типов**: A/AAAA/CNAME/HTTPS (покрытие
-//!   [`RecordData`](aeris_dns::RecordData)); DS/DNSKEY —
-//!   off-path DNSSEC-запросы (не прикладные), прочие типы —
-//!   `ServerFailure` + счётчик `unsupported`.
+//! - **PTR — ДВЕ РАЗНЫЕ вещи (AUD-T2-11)**: (a) reverse-метаданные
+//!   fake-IP таблицы (`FindHostByIP`, `dns/enhancer.go:92-112`) —
+//!   потребляются ТОЛЬКО `preHandleMetadata`
+//!   (`tunnel/tunnel.go:296-315`) = метаданные соединения; аналог
+//!   у Aeris живёт как хост-фид (11-2c, `ResolverHostLookup`) — это
+//!   НЕ DNS-запрос и граница НЕ тронута; (b) ОБЫЧНЫЙ upstream
+//!   PTR-запрос клиента — эталон `ServeMsg` (`service.go:17-38`)
+//!   НЕ гейтует типы,PTR уходит в реальную цепь (паритетная ветка
+//!   с TXT/MX/SRV/SVCB). Прежний отказ «qtype 12 → `unsupported`»
+//!   был ЧРЕЗМЕРНЫМ применением границы (a) к (b) — ОТМЕНЁН
+//!   находкой AUD-T2-11.
+//! - **Подмножество типов (AUD-T2-11)**: весь модельный набор
+//!   [`RecordData`](aeris_dns::RecordData) — A/AAAA/CNAME/PTR/MX/
+//!   TXT/SRV/SVCB/HTTPS (эталон не гейтует прикладные типы);
+//!   DS/DNSKEY — off-path DNSSEC-запросы (не прикладные, вне
+//!   набора ответа), типы ВНЕ модели `Qtype` — `ServerFailure` +
+//!   счётчик `unsupported`.
 //! - No new external dependencies (только `aeris-dns` + std).
 
 use std::io::{Read, Write};
@@ -229,8 +231,9 @@ pub struct DnsRelayCounters {
     pub relayed: u64,
     /// Resolver/encoder провалы — `ServerFailure` ответ записан.
     pub failed: u64,
-    /// qtype вне подмножества реле — `ServerFailure` (задокументированная
-    /// граница: DS/DNSKEY off-path, PTR — стадия 4).
+    /// qtype вне модельного набора реле — `ServerFailure` (AUD-T2-11:
+    /// подмножество = весь модельный [`Qtype`] кроме DS/DNSKEY off-path;
+    /// типы ВНЕ модели — `Qtype::from_u16` → None — честный отказ).
     pub unsupported: u64,
     /// Неразобранные сообщения (заголовок/вопрос) — ЧЕСТНЫЙ ДРОП
     /// (паритет: miekg/dns не декодирует — `SetRcode` некуда
@@ -373,12 +376,26 @@ impl<R: RelayResolver> DnsRelay<R> {
             self.counters.disabled += 1;
             return self.server_failure(bytes);
         }
-        // Подмножество реле (задокументированная граница): A/AAAA/
-        // CNAME/HTTPS — покрытие RecordData; DS/DNSKEY off-path,
-        // прочие типы (PTR — стадия 4) — ServerFailure.
+        // AUD-T2-11 (паритет `service.go:17-38`: ServeMsg НЕ гейтует
+        // типы — всё с вопросом уходит в цепь): подмножество реле =
+        // ВЕСЬ модельный набор [`Qtype`] (A/AAAA/CNAME/PTR/MX/TXT/
+        // SRV/SVCB/HTTPS — покрытие [`RecordData`]); DS/DNSKEY —
+        // off-path DNSSEC-запросы (вне набора ответа), типы ВНЕ
+        // модели (`Qtype::from_u16` → None) — `ServerFailure`.
         let qtype = match Qtype::from_u16(query.qtype) {
             Some(qtype)
-                if matches!(qtype, Qtype::A | Qtype::Aaaa | Qtype::Cname | Qtype::Https) =>
+                if matches!(
+                    qtype,
+                    Qtype::A
+                        | Qtype::Aaaa
+                        | Qtype::Cname
+                        | Qtype::Ptr
+                        | Qtype::Mx
+                        | Qtype::Txt
+                        | Qtype::Srv
+                        | Qtype::Svcb
+                        | Qtype::Https
+                ) =>
             {
                 qtype
             }
@@ -657,21 +674,108 @@ mod tests {
 
     #[test]
     fn unsupported_qtype_refuses_with_server_failure() {
-        // Граница подтверждена паритетом (12-14-iii): эталон PTR-
-        // запросы из fake-IP таблицы НЕ обслуживает (FindHostByIP —
-        // только метаданные соединения, tunnel.go:296-315; аналог
-        // Aeris — хост-фид 11-2c); машина ЧЕСТНО отказывает:
-        // ServerFailure + счётчик.
+        // AUD-T2-11: подмножество реле = ВЕСЬ модельный набор Qtype
+        // (эталон `ServeMsg` не гейтует прикладные типы —
+        // service.go:17-38). Тип ВНЕ модели `Qtype` (здесь NAPTR=35)
+        // — ЧЕСТНЫЙ отказ `unsupported` + ServerFailure (прежняя
+        // PTR-ветка ОТМЕНЕНА: обычный upstream PTR теперь разрешён,
+        // см. module-doc «PTR — ДВЕ РАЗНЫЕ вещи»).
         let mut relay = machine();
-        let ptr_query = aeris_dns::encode_query(0x0001, "example.com", Qtype::A).expect("encode");
-        // qtype подменяем на 12 (PTR) в хвосте вопроса.
-        let mut ptr_query = ptr_query;
-        let pos = ptr_query.len() - 4;
-        ptr_query[pos..pos + 2].copy_from_slice(&12u16.to_be_bytes());
-        let response = relay.accept_datagram(&ptr_query).expect("failure rides");
+        let naptr_query = aeris_dns::encode_query(0x0001, "example.com", Qtype::A).expect("encode");
+        // qtype подменяем на 35 (NAPTR — вне модели Qtype) в хвосте
+        // вопроса.
+        let mut naptr_query = naptr_query;
+        let pos = naptr_query.len() - 4;
+        naptr_query[pos..pos + 2].copy_from_slice(&35u16.to_be_bytes());
+        let response = relay.accept_datagram(&naptr_query).expect("failure rides");
         let parsed = aeris_dns::parse_response(&response).expect("parse");
         assert_eq!(parsed.rcode, 2);
         assert_eq!(relay.counters().unsupported, 1);
+    }
+
+    /// Stub-резолвер, отвечающий записями модельного набора (AUD-T2-11:
+    /// прикладные типы доходят до резолва — не отбиваются реле).
+    #[derive(Default)]
+    struct TypedResolver;
+
+    impl RelayResolver for TypedResolver {
+        fn resolve(&mut self, name: &str, qtype: Qtype) -> Result<DnsResponse, String> {
+            if name != "example.com" {
+                return Err("the typed resolver answers example.com only".to_owned());
+            }
+            let data = match qtype {
+                Qtype::Ptr => RecordData::Ptr("example.com".to_owned()),
+                Qtype::Mx => RecordData::Mx {
+                    preference: 10,
+                    exchange: "mail.example.com".to_owned(),
+                },
+                Qtype::Txt => RecordData::Txt(vec![b"v=spf1".to_vec(), vec![0x00]]),
+                Qtype::Srv => RecordData::Srv {
+                    priority: 1,
+                    weight: 2,
+                    port: 8443,
+                    target: "svc.example.com".to_owned(),
+                },
+                Qtype::Svcb => RecordData::Svcb(aeris_dns::wire::HttpsRecord {
+                    priority: 1,
+                    target: "svc.example.com".to_owned(),
+                    ech: None,
+                    // AUD-T2-11: alpn=h2 — семь байт параметра
+                    // (ключ 2 + длина 2 + значение 0x02 'h' '2').
+                    params: vec![(2, vec![0x02, b'h', b'2'])],
+                }),
+                other => return Err(format!("the typed resolver does not model {other:?}")),
+            };
+            Ok(DnsResponse {
+                id: 0,
+                rcode: 0,
+                truncated: false,
+                answers: vec![Record {
+                    name: "example.com".to_owned(),
+                    qtype,
+                    ttl: 300,
+                    data,
+                }],
+            })
+        }
+    }
+
+    #[test]
+    fn modeled_qtypes_reach_the_resolver_without_unsupported() {
+        // AUD-T2-11 приёмка (офлайн-модель аудита «TXT не вызвал
+        // заглушку и получил SERVFAIL»): TXT/MX/SRV/PTR/SVCB —
+        // резолвер ВЫЗВАН, ответ записан, счётчик `unsupported` НОЛЬ.
+        let mut relay = DnsRelay::new(TypedResolver);
+        for qtype in [Qtype::Txt, Qtype::Mx, Qtype::Srv, Qtype::Ptr, Qtype::Svcb] {
+            let q = aeris_dns::encode_query(0xABCD, "example.com", qtype).expect("encode");
+            let response = relay
+                .accept_datagram(&q)
+                .unwrap_or_else(|| panic!("qtype {qtype:?} должен быть разрелен"));
+            let parsed = aeris_dns::parse_response(&response).expect("parse");
+            assert_eq!(parsed.rcode, 0, "qtype {qtype:?}: NOERROR");
+            assert_eq!(parsed.answers.len(), 1, "qtype {qtype:?}: одна запись");
+            assert_eq!(
+                parsed.answers[0].qtype, qtype,
+                "qtype {qtype:?}: форма сохранена"
+            );
+        }
+        assert_eq!(relay.counters().unsupported, 0, "гейт типов не сработал");
+        assert_eq!(relay.counters().relayed, 5);
+    }
+
+    #[test]
+    fn svcb_params_survive_the_relay_round_trip() {
+        // AUD-T2-11 (форма аудита «HTTPS с alpn=h2 потерял семь байт
+        // параметра после parse→encode»): SVCB-параметр доезжает до
+        // клиента дословно.
+        let mut relay = DnsRelay::new(TypedResolver);
+        let q = aeris_dns::encode_query(0xABCD, "example.com", Qtype::Svcb).expect("encode");
+        let response = relay.accept_datagram(&q).expect("relayed");
+        let parsed = aeris_dns::parse_response(&response).expect("parse");
+        let RecordData::Svcb(h) = &parsed.answers[0].data else {
+            panic!("SVCB-запись");
+        };
+        assert_eq!(h.params, vec![(2u16, vec![0x02u8, b'h', b'2'])]);
     }
 
     #[test]
