@@ -209,7 +209,7 @@ fn live_orchestrated_policy_resolve() {
     let mut resolver =
         OrchestratedResolver::new(bootstrap, tls, DnsCache::new()).with_endpoint_router(router);
 
-    let plan = policy.chain_for("www.youtube.com");
+    let plan = policy.chain_for("www.youtube.com", Qtype::A);
     let resp = resolver
         .resolve(&plan, "www.youtube.com", Qtype::A)
         .expect("orchestrated resolve via owner DoH");
@@ -525,7 +525,7 @@ fn dnssec_live_root_chain() {
     let mut resolver = OrchestratedResolver::new(bootstrap.clone(), tls, DnsCache::new())
         .with_endpoint_router(router)
         .with_dnssec(true);
-    let plan = policy.chain_for("www.cloudflare.com");
+    let plan = policy.chain_for("www.cloudflare.com", Qtype::A);
     let resp = resolver
         .resolve(&plan, "www.cloudflare.com", Qtype::A)
         .expect("dnssec gate must pass a valid signed answer");

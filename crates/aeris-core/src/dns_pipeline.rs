@@ -736,7 +736,7 @@ mod tests {
         let policy = DnsPolicy::from_config(&raw).expect("policy");
         // The unfiltered name: the synthetic fake-ip answer, ZERO
         // seam calls (the empty chain would fail if reached).
-        let plan = policy.chain_for("www.example.org");
+        let plan = policy.chain_for("www.example.org", Qtype::A);
         let resp = resolver
             .resolve_entry(&plan, "www.example.org", Qtype::A)
             .expect("synthetic answer");
@@ -751,7 +751,7 @@ mod tests {
         assert_eq!(&ip.octets()[..2], &[198, 18], "the answer stays in range");
         // The filtered name: the real path reaches the recording seam
         // (the attempt recorded) and fails closed.
-        let plan = policy.chain_for("api.filtered.test");
+        let plan = policy.chain_for("api.filtered.test", Qtype::A);
         let err = resolver
             .resolve_entry(&plan, "api.filtered.test", Qtype::A)
             .expect_err("the recording fake fails closed");

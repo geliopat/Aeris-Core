@@ -22,6 +22,8 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
+use crate::wire::Qtype;
+
 /// One resolver endpoint from config (Mihomo nameserver/fallback entry).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolverEndpoint {
@@ -920,6 +922,19 @@ impl DnsPolicy {
     /// fallback. Returns the ordered endpoint chain plus a
     /// synthetic-hosts hit when applicable.
     ///
+    /// AUD-T2-25 (паритет гейта `isIPRequest` — `dns/middleware.go:28-30` +
+    /// `dns/util.go:112-114`): hosts-слой участвует только в
+    /// IP-запросах.
+    ///
+    /// - IP-запись → [`ResolutionPlan::Hosts`] для A/AAAA (паритет
+    ///   `handleIPs` — middleware.go:57-77); CNAME и прочие qtype
+    ///   проходят в цепь политики (эталон: `Search(..., true)` →
+    ///   `!ok` при `!IsDomain` → `next` — middleware.go:39-53);
+    /// - доменная запись → [`ResolutionPlan::HostsDomain`] для
+    ///   A/AAAA/CNAME (`isIPRequest`); прочие qtype — hosts НЕ
+    ///   консультуется (эталон для не-IP запросов в hosts не
+    ///   заходит вовсе).
+    ///
     /// AUD-T2-05 (паритет `ipExchange` @ resolver.go:299-343):
     /// - policy-совпадение → ТОЛЬКО эндпоинты правила, глобальный
     ///   фолбэк НЕ срабатывает ([`FallbackPolicy::Never`] —
@@ -934,7 +949,7 @@ impl DnsPolicy {
     /// GeoIP-фильтр — ОТЛОЖЕН (D-66 п.3): `geoip_enabled`/`geoip_code`
     /// хранятся, рантайм-консумпции нет (дивергенция задокументирована
     /// — CONFIGURATION §5 defaults).
-    pub fn chain_for(&self, name: &str) -> ResolutionPlan {
+    pub fn chain_for(&self, name: &str, qtype: Qtype) -> ResolutionPlan {
         let name = name.to_lowercase();
         // use-hosts gate (mihomo adds the hosts middleware only when on).
         if self.use_hosts
@@ -945,10 +960,23 @@ impl DnsPolicy {
             // family); domain values unwind as CNAME-style targets
             // (the policy holder resolves the target — the unwinding
             // loop lives where policy and resolver meet).
-            return match value {
-                HostValue::Ips(ips) => ResolutionPlan::Hosts(ips.clone()),
-                HostValue::Domain(target) => ResolutionPlan::HostsDomain(target.clone()),
-            };
+            //
+            // AUD-T2-25: qtype-гейт (паритет isIPRequest —
+            // middleware.go:79-88): IP-запись отвечает A/AAAA;
+            // доменная запись — A/AAAA/CNAME; прочее — pass-through
+            // в слои политики (эталон `next` — middleware.go:53,
+            // :86-87).
+            match value {
+                HostValue::Ips(ips) if matches!(qtype, Qtype::A | Qtype::Aaaa) => {
+                    return ResolutionPlan::Hosts(ips.clone());
+                }
+                HostValue::Domain(target)
+                    if matches!(qtype, Qtype::A | Qtype::Aaaa | Qtype::Cname) =>
+                {
+                    return ResolutionPlan::HostsDomain(target.clone());
+                }
+                _ => {}
+            }
         }
         // AUD-T2-05 (паритет ipExchange:300-303): policy-совпадение →
         // ТОЛЬКО эндпоинты правила; ответ правила НЕ дополняется
@@ -1447,7 +1475,7 @@ mod tests {
         })
         .expect("policy");
         // use-hosts off → hosts layer skipped, chain used instead.
-        match policy.chain_for("static.test") {
+        match policy.chain_for("static.test", Qtype::A) {
             ResolutionPlan::Chain(eps, _, _) => {
                 assert_eq!(eps.len(), 1);
                 assert_eq!(eps[0].host, "1.1.1.1");
@@ -1472,12 +1500,12 @@ mod tests {
         })
         .expect("policy");
         // Longest match wins for a.example.
-        match policy.chain_for("a.example") {
+        match policy.chain_for("a.example", Qtype::A) {
             ResolutionPlan::Hosts(_) => {} // hosts layer first
             other => panic!("hosts should win: {other:?}"),
         }
         // b.example → longest rule "example" chain.
-        match policy.chain_for("b.example") {
+        match policy.chain_for("b.example", Qtype::A) {
             ResolutionPlan::Chain(eps, _, _) => {
                 assert_eq!(eps.len(), 1);
                 assert_eq!(eps[0].host, "1.1.1.1");
@@ -1507,7 +1535,7 @@ mod tests {
         .expect("policy");
 
         fn chain_host(policy: &DnsPolicy, name: &str) -> String {
-            match policy.chain_for(name) {
+            match policy.chain_for(name, Qtype::A) {
                 ResolutionPlan::Chain(eps, _, _) => {
                     assert_eq!(eps.len(), 1, "{name}");
                     eps[0].host.clone()
@@ -1554,7 +1582,7 @@ mod tests {
         // Chain for an unrouted name: nameserver first, fallback
         // политика — проверка IP ответа (AUD-T2-05: пустой фильтр —
         // действует только правило «ноль IP»).
-        match policy.chain_for("www.youtube.com") {
+        match policy.chain_for("www.youtube.com", Qtype::A) {
             ResolutionPlan::Chain(eps, fb, policy) => {
                 assert_eq!(eps.len(), 1);
                 assert_eq!(fb.len(), 1);
@@ -1580,7 +1608,7 @@ mod tests {
             ..Default::default()
         })
         .expect("policy");
-        match policy.chain_for("a.svc.example") {
+        match policy.chain_for("a.svc.example", Qtype::A) {
             ResolutionPlan::Chain(eps, fb, policy) => {
                 assert_eq!(eps.len(), 1, "правило");
                 assert_eq!(eps[0].host, "9.9.9.9");
@@ -1590,7 +1618,7 @@ mod tests {
             other => panic!("expected chain: {other:?}"),
         }
         // Промах правила — обычная цепь + фолбэк-политика.
-        match policy.chain_for("other.example") {
+        match policy.chain_for("other.example", Qtype::A) {
             ResolutionPlan::Chain(eps, fb, policy) => {
                 assert_eq!(eps[0].host, "1.1.1.1");
                 assert_eq!(fb[0].host, "8.8.8.8");
@@ -1618,7 +1646,7 @@ mod tests {
         .expect("policy");
         // Совпадение (+.форма — вершина + поддомены).
         for name in ["service.example", "deep.service.example"] {
-            match policy.chain_for(name) {
+            match policy.chain_for(name, Qtype::A) {
                 ResolutionPlan::Chain(eps, fb, _) => {
                     assert!(eps.is_empty(), "{name}: основная цепь пуста");
                     assert_eq!(fb[0].host, "8.8.8.8", "{name}: только фолбэк");
@@ -1628,7 +1656,7 @@ mod tests {
         }
         // Промах — обычная цепь (фильтр НЕ гасит фолбэк и НЕ
         // перенаправляет нематчившиеся имена).
-        match policy.chain_for("other.com") {
+        match policy.chain_for("other.com", Qtype::A) {
             ResolutionPlan::Chain(eps, fb, _) => {
                 assert_eq!(eps[0].host, "1.1.1.1");
                 assert_eq!(fb[0].host, "8.8.8.8");
@@ -1651,7 +1679,7 @@ mod tests {
             ..Default::default()
         })
         .expect("policy");
-        match policy.chain_for("service.example") {
+        match policy.chain_for("service.example", Qtype::A) {
             ResolutionPlan::Chain(eps, fb, _) => {
                 assert_eq!(
                     eps[0].host, "1.1.1.1",
@@ -1748,7 +1776,7 @@ mod tests {
         })
         .expect("policy");
         assert!(matches!(
-            policy.chain_for("STATIC.test"),
+            policy.chain_for("STATIC.test", Qtype::A),
             ResolutionPlan::Hosts(ref ips) if ips == &vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))]
         ));
     }
@@ -1773,7 +1801,7 @@ mod tests {
             ..Default::default()
         })
         .expect("policy");
-        match policy.chain_for("multi.test") {
+        match policy.chain_for("multi.test", Qtype::A) {
             ResolutionPlan::Hosts(ips) => assert_eq!(ips.len(), 2),
             other => panic!("expected hosts plan: {other:?}"),
         }
@@ -1792,8 +1820,65 @@ mod tests {
         })
         .expect("policy");
         assert!(matches!(
-            policy.chain_for("alias.test"),
+            policy.chain_for("alias.test", Qtype::A),
             ResolutionPlan::HostsDomain(ref target) if target == "target.test"
+        ));
+    }
+
+    // ===== AUD-T2-25: qtype-гейт hosts-слоя (паритет isIPRequest) =====
+
+    #[test]
+    fn hosts_qtype_gate_passes_non_ip_requests_to_the_chain() {
+        // AUD-T2-25 (паритет isIPRequest — middleware.go:28-30 +
+        // util.go:112-114): IP-запись отвечает A/AAAA; CNAME и
+        // прочие qtype уходят в цепь (эталон `next`); доменная
+        // запись участвует в A/AAAA/CNAME, прочие qtype hosts не
+        // консультуют вовсе.
+        let mut hosts = HashMap::new();
+        hosts.insert("static.test".to_string(), v4(192, 0, 2, 42));
+        hosts.insert(
+            "alias.test".to_string(),
+            HostValue::Domain("target.test".to_owned()),
+        );
+        let policy = DnsPolicy::from_config(&RawDnsConfig {
+            hosts,
+            nameserver: vec!["1.1.1.1".to_string()],
+            ..Default::default()
+        })
+        .expect("policy");
+        // IP-запись + A/AAAA — hosts.
+        assert!(matches!(
+            policy.chain_for("static.test", Qtype::A),
+            ResolutionPlan::Hosts(_)
+        ));
+        assert!(matches!(
+            policy.chain_for("static.test", Qtype::Aaaa),
+            ResolutionPlan::Hosts(_)
+        ));
+        // IP-запись + CNAME — цепь (эталон: Search(..., true) →
+        // !ok при !IsDomain → next — middleware.go:39-53).
+        assert!(matches!(
+            policy.chain_for("static.test", Qtype::Cname),
+            ResolutionPlan::Chain(..)
+        ));
+        // IP-запись + HTTPS (аудиторская форма T2-25) — цепь, НЕ hosts.
+        assert!(matches!(
+            policy.chain_for("static.test", Qtype::Https),
+            ResolutionPlan::Chain(..)
+        ));
+        // Доменная запись + A/CNAME — HostsDomain (размотка).
+        assert!(matches!(
+            policy.chain_for("alias.test", Qtype::A),
+            ResolutionPlan::HostsDomain(_)
+        ));
+        assert!(matches!(
+            policy.chain_for("alias.test", Qtype::Cname),
+            ResolutionPlan::HostsDomain(_)
+        ));
+        // Доменная запись + HTTPS — hosts НЕ консультуется.
+        assert!(matches!(
+            policy.chain_for("alias.test", Qtype::Https),
+            ResolutionPlan::Chain(..)
         ));
     }
 
@@ -1821,7 +1906,7 @@ mod tests {
             ..Default::default()
         })
         .expect("policy");
-        let hit = |name: &str| match policy.chain_for(name) {
+        let hit = |name: &str| match policy.chain_for(name, Qtype::A) {
             ResolutionPlan::Hosts(ips) => ips[0],
             other => panic!("expected a hosts answer for {name}: {other:?}"),
         };
@@ -1829,7 +1914,7 @@ mod tests {
         assert_eq!(hit("exact.test"), IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
         // `*.s` — вершина НЕ входит (уходит в цепь).
         assert!(matches!(
-            policy.chain_for("wild.test"),
+            policy.chain_for("wild.test", Qtype::A),
             ResolutionPlan::Chain(..)
         ));
         // `*.s` — поддомены; самый длинный суффикс внутри класса.
@@ -1865,7 +1950,7 @@ mod tests {
             ..Default::default()
         })
         .expect("policy");
-        match policy.chain_for("tie.test") {
+        match policy.chain_for("tie.test", Qtype::A) {
             ResolutionPlan::Hosts(ips) => {
                 assert_eq!(ips[0], IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1)));
             }

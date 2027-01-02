@@ -116,6 +116,16 @@ pub enum OrchestratorError {
     /// POLICY HOLDER — the orchestrator alone holds no policy.
     #[error("dns orchestrator: hosts domain mapping requires the policy-holder unwinding")]
     HostsDomainUnwinding,
+    /// AUD-T2-25: hosts-план достиг оркестратора с qtype, который
+    /// hosts-слой никогда не обслуживает (эталонный гейт
+    /// `isIPRequest` — `dns/util.go:112-114`: такие запросы
+    /// проходят дальше, к реальной резолв-цепи; оркестратор цепи
+    /// не держит — план должен прийти уже отфильтрованным
+    /// политикой [`crate::policy::DnsPolicy::chain_for`]).
+    #[error(
+        "dns orchestrator: hosts layer does not serve qtype {0:?} (pass-through belongs to the policy gate)"
+    )]
+    HostsUnsupportedQtype(Qtype),
 }
 
 /// Orchestrated resolver: policy plan → transports → cache, with an
@@ -245,8 +255,17 @@ impl OrchestratedResolver {
         // 1a. Config hosts layer (plan already resolved by policy).
         // срез 12-32: the whole IP list answers (family-filtered);
         // a domain→domain plan unwinds at the policy holder.
+        // AUD-T2-25: hosts-слой отвечает ТОЛЬКО A/AAAA (паритет
+        // handleIPs — middleware.go:57-77); прочие qtype эталон
+        // пропускает дальше, к реальной цепи (isIPRequest —
+        // util.go:112-114): план должен прийти уже отфильтрованным
+        // политикой (гейт chain_for), прямой вызов с чужим qtype —
+        // отказ.
         match plan {
             ResolutionPlan::Hosts(ips) => {
+                if !matches!(qtype, Qtype::A | Qtype::Aaaa) {
+                    return Err(OrchestratorError::HostsUnsupportedQtype(qtype));
+                }
                 return Ok(self.synthetic_hosts(name, qtype, ips));
             }
             ResolutionPlan::HostsDomain(_) => {
@@ -255,7 +274,14 @@ impl OrchestratedResolver {
             ResolutionPlan::Chain(..) => {}
         }
         // 1b. OS hosts file layer (attached by the caller when gated on).
+        // AUD-T2-25: hosts-слой (конфиг И OS-файл) отвечает ТОЛЬКО
+        // A/AAAA (паритет `isIPRequest` — util.go:112-114). Для
+        // прочих qtype OS-файл НЕ консультируется: запрос проходит
+        // ДАЛЬШЕ к реальной резолв-цепи (этап 3), а не отказывает и
+        // не порождает богвую пару (прежний баг: OS-hosts + CNAME →
+        // запись «Type 5 + адресные октеты»).
         if let Some(hf) = self.hosts_file.as_mut()
+            && matches!(qtype, Qtype::A | Qtype::Aaaa)
             && let Some(ip) = hf.lookup(name)
         {
             return Ok(self.synthetic_hosts(name, qtype, std::slice::from_ref(&ip)));
@@ -285,11 +311,18 @@ impl OrchestratedResolver {
     /// срез 12-32: a MULTI-IP hosts entry answers with EVERY IP of
     /// the query family (the reference handleIPs filters by qtype —
     /// A gets IPv4 only, AAAA IPv6 only; a missing family is
-    /// NOERROR/NODATA). Other qtypes keep the legacy single-record
-    /// shape (the first IP — the hosts layer never served them in the
-    /// reference either: `isIPRequest` passes them through). TTL 10 —
-    /// D-64 п.5 (решение владельца 30.12): паритет handleIPs
-    /// (middleware.go:61) и handleCName (:35).
+    /// NOERROR/NODATA). TTL 10 — D-64 п.5 (решение владельца 30.12):
+    /// паритет handleIPs (middleware.go:61) и handleCName (:35).
+    ///
+    /// AUD-T2-25: функция обслуживает ТОЛЬКО A/AAAA — входной гейт
+    /// стоит в `resolve_entry` (паритет `isIPRequest` —
+    /// util.go:112-114: CNAME и прочие qtype эталон ведёт в реальную
+    /// цепь, а НЕ в hosts-синтетикой). Прежняя «legacy
+    /// single-record shape» для прочих qtype выдавала некорректную
+    /// пару (qtype, RDATA) — аудиторская форма «Type 65 с четырьмя
+    /// октетами адреса»; `_`-ветка теперь защитная (достижима лишь
+    /// при прямом вызове в обход гейта) и пуста — некорректная
+    /// форма хуже пустой.
     fn synthetic_hosts(&self, name: &str, qtype: Qtype, ips: &[std::net::IpAddr]) -> DnsResponse {
         let answers = match qtype {
             Qtype::A => ips
@@ -316,20 +349,9 @@ impl OrchestratedResolver {
                     std::net::IpAddr::V4(_) => None,
                 })
                 .collect(),
-            _ => ips
-                .first()
-                .map(|ip| {
-                    vec![wire::Record {
-                        name: name.to_owned(),
-                        qtype,
-                        ttl: 10,
-                        data: match ip {
-                            std::net::IpAddr::V4(v4) => wire::RecordData::A(*v4),
-                            std::net::IpAddr::V6(v6) => wire::RecordData::Aaaa(*v6),
-                        },
-                    }]
-                })
-                .unwrap_or_default(),
+            // AUD-T2-25: защитная ветка — входной гейт (resolve_entry)
+            // отсекает не-IP qtype раньше.
+            _ => Vec::new(),
         };
         DnsResponse {
             id: 0,
@@ -1452,6 +1474,43 @@ mod tests {
     }
 
     #[test]
+    fn hosts_layer_refuses_non_ip_qtypes_fail_closed() {
+        // AUD-T2-25: hosts-план с qtype вне IP-гейта (isIPRequest —
+        // util.go:112-114) НЕ должен порождать некорректную пару
+        // (qtype, RDATA): эталон такие запросы пропускает дальше, в
+        // реальную цепь; оркестратор цепи не держит — прямой вызов
+        // отказывает (план приходит уже отфильтрованным политикой).
+        let mut res =
+            OrchestratedResolver::new(BootstrapResolver::new(vec![]), dead_tls(), DnsCache::new());
+        let plan = ResolutionPlan::Hosts(vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+            192, 0, 2, 42,
+        ))]);
+        // Аудиторская форма T2-25: HTTPS-запрос → прежняя
+        // синтетика давала «Type 65 + четыре октета адреса».
+        let err = res
+            .resolve_entry(&plan, "example.test", Qtype::Https)
+            .expect_err("hosts does not serve HTTPS");
+        assert!(matches!(
+            err,
+            OrchestratorError::HostsUnsupportedQtype(Qtype::Https)
+        ));
+        // CNAME на IP-запись: эталон — Search(..., true) → !ok при
+        // !IsDomain → next (реальный резолв), НЕ hosts-синтетика.
+        let err = res
+            .resolve_entry(&plan, "example.test", Qtype::Cname)
+            .expect_err("CNAME on an IP entry passes through");
+        assert!(matches!(
+            err,
+            OrchestratorError::HostsUnsupportedQtype(Qtype::Cname)
+        ));
+        // A/AAAA — по-прежнему обслуживаются (страж регрессии).
+        let resp = res
+            .resolve_entry(&plan, "example.test", Qtype::A)
+            .expect("A answer");
+        assert_eq!(resp.answers.len(), 1);
+    }
+
+    #[test]
     fn empty_chain_errors_typed() {
         let mut res =
             OrchestratedResolver::new(BootstrapResolver::new(vec![]), dead_tls(), DnsCache::new());
@@ -1493,7 +1552,7 @@ mod tests {
             ..Default::default()
         })
         .expect("parse");
-        match policy.chain_for("www.youtube.com") {
+        match policy.chain_for("www.youtube.com", Qtype::A) {
             ResolutionPlan::Chain(eps, _, _) => {
                 assert_eq!(eps[0].host, "dns.sweetyyoba.com");
                 assert_eq!(eps[0].kind, EndpointKind::Doh);
@@ -1713,6 +1772,36 @@ mod tests {
             )
             .expect_err("miss must fail closed");
         assert!(matches!(miss, OrchestratorError::AllEndpointsFailed(_)));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn os_hosts_file_passes_non_ip_qtypes_through() {
+        // AUD-T2-25 (паритет `isIPRequest` — util.go:112-114): OS-файл
+        // hosts отвечает ТОЛЬКО A/AAAA. Для прочих qtype файл НЕ
+        // консультируется — запрос уходит дальше в реальную резолв-
+        // цепь (этап 3), а НЕ отвечает синтетикой с богвой парой
+        // (прежний баг: OS-hosts + CNAME → «Type 5 + адресные октеты»)
+        // и НЕ отказывает.
+        let dir = std::env::temp_dir();
+        let path = dir.join("aeris-orchestrator-hosts-qtype-test");
+        std::fs::write(&path, "192.0.2.50 file-hosts.test\n").expect("fixture");
+        let mut res =
+            dead_resolver().with_system_hosts(crate::hosts_file::HostsFile::with_path(&path));
+        // CNAME на имя, присутствующее в OS-файле: pass-through в
+        // реальную цепь (пустая цепь dead_resolver →
+        // AllEndpointsFailed), а НЕ синтетический hosts-ответ.
+        let err = res
+            .resolve_entry(
+                &ResolutionPlan::Chain(vec![], vec![], FallbackPolicy::Never),
+                "file-hosts.test",
+                Qtype::Cname,
+            )
+            .expect_err("the OS hosts layer does not serve CNAME");
+        assert!(
+            matches!(err, OrchestratorError::AllEndpointsFailed(_)),
+            "pass-through к реальной цепи, не hosts-синтетика: {err}"
+        );
         let _ = std::fs::remove_file(&path);
     }
 

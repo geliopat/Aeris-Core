@@ -352,10 +352,34 @@ impl RelayResolver for PolicyRelayResolver {
         // маппером; страж глубины — защита от повреждённой
         // сборки. Multi-IP план едет целиком (фильтр по семейству
         // — внутри оркестратора).
-        let mut plan = self.policy.chain_for(name);
+        //
+        // AUD-T2-25 (паритет handleCName — middleware.go:84-85 +
+        // :33-38): CNAME-запрос на доменную hosts-запись —
+        // эталон отвечает НЕМЕДЛЕННО CNAME→цель (ОДИН уровень:
+        // `Search(..., isDomain=true)` возвращает найденную
+        // доменную запись), НЕ резолвя цель; CNAME на IP-запись и
+        // не-IP qtype приходят уже отфильтрованными политикой
+        // (гейт `chain_for` — pass-through в цепь).
+        let mut plan = self.policy.chain_for(name, qtype);
         let mut prefix: Vec<Record> = Vec::new();
         let mut current = name.to_owned();
         let mut depth = 0usize;
+        if qtype == Qtype::Cname
+            && let ResolutionPlan::HostsDomain(target) = &plan
+        {
+            prefix.push(Record {
+                name: current.clone(),
+                qtype: Qtype::Cname,
+                ttl: HOSTS_DOMAIN_CNAME_TTL,
+                data: RecordData::Cname(target.clone()),
+            });
+            return Ok(DnsResponse {
+                id: 0,
+                rcode: 0,
+                truncated: false,
+                answers: prefix,
+            });
+        }
         while let ResolutionPlan::HostsDomain(target) = &plan {
             depth += 1;
             if depth > MAX_HOSTS_DOMAIN_DEPTH {
@@ -370,7 +394,7 @@ impl RelayResolver for PolicyRelayResolver {
                 data: RecordData::Cname(target.clone()),
             });
             current = target.clone();
-            plan = self.policy.chain_for(&current);
+            plan = self.policy.chain_for(&current, qtype);
         }
         let mut response = self
             .resolver
@@ -652,11 +676,15 @@ impl PolicyProxyResolver {
     }
 
     /// План для одного имени (чистая функция — выбор политики +
-    /// `chain_for`: hosts → правила → цепь → fallback).
+    /// `chain_for`: hosts → правила → цепь → fallback). QTYPE —
+    /// [`Qtype::A`]: выбор предназначен резолву адресов НОД
+    /// ([`NodeResolver`], семантика A/AAAA — эталонный node
+    /// resolver работает адресами, не qtype-матрицей; AUD-T2-25
+    /// гейт `chain_for` при A/AAAA не ограничивает hosts-слой).
     #[must_use]
     pub fn plan_for(&self, name: &str) -> ResolutionPlan {
         let policy = self.proxy_policy.as_ref().unwrap_or(&self.main_policy);
-        policy.chain_for(name)
+        policy.chain_for(name, Qtype::A)
     }
 }
 
@@ -1271,7 +1299,7 @@ mod tests {
         // The unfiltered name gets the synthetic front answer (no
         // network — the fake-ip layer short-circuits before the chain;
         // the empty chains would fail without sockets anyway).
-        let plan = policy.chain_for("test.example");
+        let plan = policy.chain_for("test.example", Qtype::A);
         let answer = resolver
             .resolve_entry(&plan, "test.example", Qtype::A)
             .expect("the synthetic fake-ip answer");
@@ -1297,7 +1325,7 @@ mod tests {
         assert_eq!(resolver.fake_reverse(ip).as_deref(), Some("test.example"));
         // The filtered name skips the front: the empty chain fails
         // closed WITHOUT a synthetic answer (the filter discipline).
-        let filtered_plan = policy.chain_for("filtered.example");
+        let filtered_plan = policy.chain_for("filtered.example", Qtype::A);
         let err = resolver
             .resolve_entry(&filtered_plan, "filtered.example", Qtype::A)
             .expect_err("the filtered name resolves for real (empty chain fails)");
@@ -1318,7 +1346,7 @@ mod tests {
         let mut resolver = build_resolver(&raw, injections()).expect("builds");
         let policy = DnsPolicy::from_config(&raw).expect("policy");
         assert_eq!(policy.enhanced_mode, aeris_dns::DnsMode::RedirHost);
-        let plan = policy.chain_for("test.example");
+        let plan = policy.chain_for("test.example", Qtype::A);
         assert_eq!(
             resolver.fake_reverse(std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 18, 0, 2))),
             None
@@ -1407,7 +1435,7 @@ dns:
         assert!(resolver.dnssec_enabled());
         // The fake-ip front rides the mapped range.
         let policy = DnsPolicy::from_config(&mapping.raw).expect("policy");
-        let plan = policy.chain_for("chain.example");
+        let plan = policy.chain_for("chain.example", Qtype::A);
         let answer = resolver
             .resolve_entry(&plan, "chain.example", Qtype::A)
             .expect("the synthetic answer");
@@ -1551,6 +1579,41 @@ dns:
             }
             other => panic!("the target A expected, got {other:?}"),
         }
+    }
+
+    /// AUD-T2-25 (паритет handleCName — `dns/middleware.go:84-85` +
+    /// :33-38): CNAME-запрос на доменную hosts-запись — НЕМЕДЛЕННЫЙ
+    /// CNAME→цель (ОДИН уровень), без резолва цели. Мёртвый резолвер
+    /// служит доказательством: если бы код шёл резвить цель, resolve
+    /// упал бы; эталон отвечает CNAME напрямую.
+    #[test]
+    fn cname_query_on_hosts_domain_answers_immediately() {
+        let mut hosts = std::collections::HashMap::new();
+        hosts.insert(
+            "alias.test".to_owned(),
+            aeris_dns::HostValue::Domain("target.test".to_owned()),
+        );
+        // Цели НЕТ в hosts и она не резолвится (мёртвый TLS): если бы
+        // код шёл резвить цель — тест упал бы на expect; эталон же
+        // отвечает CNAME и на цель не идёт.
+        let raw = RawDnsConfig {
+            hosts,
+            ..Default::default()
+        };
+        let mut adapter = build_relay_resolver(&raw, injections()).expect("builds");
+        let response = adapter
+            .resolve("alias.test", Qtype::Cname)
+            .expect("the immediate CNAME — no target resolution");
+        assert_eq!(response.rcode, 0);
+        assert_eq!(response.answers.len(), 1, "один уровень — handleCName");
+        match &response.answers[0].data {
+            aeris_dns::RecordData::Cname(target) => {
+                assert_eq!(target, "target.test");
+            }
+            other => panic!("the CNAME expected, got {other:?}"),
+        }
+        assert_eq!(response.answers[0].name, "alias.test");
+        assert_eq!(response.answers[0].ttl, 10, "handleCName TTL parity");
     }
 
     /// The fake-ip front allocates under enhanced-mode (A-запросы —

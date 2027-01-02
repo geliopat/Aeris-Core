@@ -2450,7 +2450,7 @@ dns:
         // The policy layer hits the normalised keys (query lowercase).
         let policy = DnsPolicy::from_config(&mapping.raw).expect("policy");
         assert!(matches!(
-            policy.chain_for("STATIC.test"),
+            policy.chain_for("STATIC.test", aeris_dns::Qtype::A),
             aeris_dns::ResolutionPlan::Hosts(_)
         ));
     }

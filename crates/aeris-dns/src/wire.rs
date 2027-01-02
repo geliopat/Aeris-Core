@@ -121,6 +121,12 @@ pub enum DnsWireError {
     /// Unsupported query type requested at encode time.
     #[error("dns: unsupported qtype for encode")]
     UnsupportedQtype,
+    /// AUD-T2-25: (qtype, RDATA) пары не соответствуют друг другу —
+    /// например, qtype=HTTPS с адресным RDATA (аудиторская форма
+    /// «Type 65 с четырьмя октетами адреса»). Некорректная пара
+    /// отказывает на кодировании, а не уходит клиенту мусором.
+    #[error("dns: record type/RDATA mismatch (type {0:?})")]
+    RecordTypeMismatch(Qtype),
     /// The message carries QR=1 — a response, never a query (этап 12,
     /// срез 12-10-ii: the hijack relay parses the QUERY direction; a
     /// response-shaped message at the query entry fails closed).
@@ -642,17 +648,28 @@ fn encode_name(out: &mut Vec<u8>, name: &str) -> Result<(), DnsWireError> {
 }
 
 /// Encode one answer record (name + type/class/ttl/rdlength + RDATA;
-/// the resolution subset — A/AAAA/CNAME/HTTPS; anything else refuses
-/// with [`DnsWireError::UnsupportedQtype`] — a dead arm is impossible
-/// by the [`Record`] shape, the guard stays honest).
+/// the resolution subset — A/AAAA/CNAME/HTTPS). AUD-T2-25: пара
+/// (qtype, RDATA) проверяется строго — легитимная пара кодируется,
+/// несоответствие (например, qtype=HTTPS с адресным RDATA)
+/// отказывает с [`DnsWireError::RecordTypeMismatch`], а не кодируется
+/// мусором; Ds/Dnskey вне набора ответа →
+/// [`DnsWireError::UnsupportedQtype`].
 fn encode_record(out: &mut Vec<u8>, record: &Record) -> Result<(), DnsWireError> {
     encode_name(out, &record.name)?;
-    let rtype = match record.qtype {
-        Qtype::A => 1u16,
-        Qtype::Cname => 5,
-        Qtype::Aaaa => 28,
-        Qtype::Https => 65,
-        Qtype::Ds | Qtype::Dnskey => return Err(DnsWireError::UnsupportedQtype),
+    // AUD-T2-25: строгая пара (qtype, RDATA) — fail-closed на
+    // несоответствии (поля Record независимы; согласованность
+    // обеспечивает каждый производитель, гейт — последний рубеж).
+    // Аудиторская форма «Type 65 с четырьмя октетами адреса»
+    // отказывает ЗДЕСЬ, а не уходит клиенту мусором.
+    let rtype = match (record.qtype, &record.data) {
+        (Qtype::A, RecordData::A(_)) => 1u16,
+        (Qtype::Cname, RecordData::Cname(_)) => 5,
+        (Qtype::Aaaa, RecordData::Aaaa(_)) => 28,
+        (Qtype::Https, RecordData::Https(_)) => 65,
+        // Ds/Dnskey — вне набора ответа (только off-path DNSSEC
+        // fetching); исторический контракт отказа сохранён.
+        (Qtype::Ds, _) | (Qtype::Dnskey, _) => return Err(DnsWireError::UnsupportedQtype),
+        (qtype, _) => return Err(DnsWireError::RecordTypeMismatch(qtype)),
     };
     out.extend_from_slice(&rtype.to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes()); // CLASS = IN
@@ -724,6 +741,43 @@ mod tests {
         // Wire values are stable (RFC 1035 / RFC 4034 / RFC 2538).
         assert_eq!(Qtype::Ds as u16, 43);
         assert_eq!(Qtype::Dnskey as u16, 48);
+    }
+
+    #[test]
+    fn mismatched_type_rdata_pair_refuses_encoding() {
+        // AUD-T2-25 (аудиторская форма): qtype=HTTPS с адресным
+        // RDATA — некорректная пара («Type 65 + четыре октета
+        // адреса») отказывает на кодировании, а не уходит клиенту.
+        let query = encode_query(0x1234, "example.test", Qtype::Https).expect("query");
+        let resp = DnsResponse {
+            id: 0x1234,
+            rcode: 0,
+            truncated: false,
+            answers: vec![Record {
+                name: "example.test".to_owned(),
+                qtype: Qtype::Https,
+                ttl: 60,
+                data: RecordData::A(Ipv4Addr::new(192, 0, 2, 42)),
+            }],
+        };
+        assert!(matches!(
+            encode_response(&query, &resp),
+            Err(DnsWireError::RecordTypeMismatch(Qtype::Https))
+        ));
+        // Корректная пара кодируется (страж регрессии).
+        let query_a = encode_query(0x1234, "example.test", Qtype::A).expect("query");
+        let ok = DnsResponse {
+            id: 0x1234,
+            rcode: 0,
+            truncated: false,
+            answers: vec![Record {
+                name: "example.test".to_owned(),
+                qtype: Qtype::A,
+                ttl: 60,
+                data: RecordData::A(Ipv4Addr::new(192, 0, 2, 42)),
+            }],
+        };
+        assert!(encode_response(&query_a, &ok).is_ok());
     }
 
     #[test]
