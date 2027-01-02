@@ -237,47 +237,63 @@ impl<S: AsyncRead + Unpin> AsyncRead for WsStream<S> {
             this.msg_pos += n;
             return Poll::Ready(Ok(()));
         }
-        // 2. Собрать следующее сообщение из кадров.
-        this.msg_buf.clear();
+        // 2. Собрать следующее сообщение из кадров. AUD-T3B-03:
+        // ПУСТОЕ сообщение (нулевой бинарный кадр / пустой финальный
+        // фрагмент) — ПОДАВЛЯЕТСЯ: сборка продолжается со следующего
+        // кадра. `Ready(Ok(()))` с нулевой записанной ёмкостью —
+        // семантика EOF для `AsyncRead`; потребитель (пайплайн
+        // протокола) мог бы завершить поток раньше времени.
+        // Паритет mihomo `websocketConn.Read` @
+        // transport/vmess/websocket.go:73-84 — EOF сообщения
+        // подавляется («maybe next frame still have data, so drop
+        // it»); RFC 6455 §5.2/§5.5.1: нулевой кадр — валидный кадр,
+        // НЕ конец соединения.
         this.msg_pos = 0;
         let mut tmp = [0u8; READ_CHUNK];
         loop {
-            if this.closed && this.msg_buf.is_empty() {
-                return Poll::Ready(Ok(())); // EOF после close/EOF
-            }
-            match this.try_parse_frame() {
-                Ok(None) => {
-                    // Дочитать байт из inner.
-                    let mut read_buf = ReadBuf::new(&mut tmp);
-                    let n = {
-                        let inner = Pin::new(&mut this.inner);
-                        match inner.poll_read(cx, &mut read_buf) {
-                            Poll::Ready(Ok(())) => read_buf.filled().len(),
-                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                            Poll::Pending => return Poll::Pending,
+            this.msg_buf.clear();
+            // Внутренний цикл: собрать ОДНО сообщение.
+            loop {
+                if this.closed && this.msg_buf.is_empty() {
+                    return Poll::Ready(Ok(())); // EOF после close/EOF
+                }
+                match this.try_parse_frame() {
+                    Ok(None) => {
+                        // Дочитать байт из inner.
+                        let mut read_buf = ReadBuf::new(&mut tmp);
+                        let n = {
+                            let inner = Pin::new(&mut this.inner);
+                            match inner.poll_read(cx, &mut read_buf) {
+                                Poll::Ready(Ok(())) => read_buf.filled().len(),
+                                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                                Poll::Pending => return Poll::Pending,
+                            }
+                        };
+                        if n == 0 {
+                            this.closed = true; // EOF от пира
+                            return Poll::Ready(Ok(()));
                         }
-                    };
-                    if n == 0 {
-                        this.closed = true; // EOF от пира
-                        return Poll::Ready(Ok(()));
+                        this.recv_buf.extend_from_slice(&tmp[..n]);
                     }
-                    this.recv_buf.extend_from_slice(&tmp[..n]);
-                }
-                Ok(Some((hdr, payload))) => {
-                    if hdr.is_control() {
-                        this.handle_control(&hdr, &payload);
-                        // continuum: разбирать следующий кадр.
-                    } else if this.handle_data_frame(&hdr, &payload) {
-                        break; // сообщение собрано
+                    Ok(Some((hdr, payload))) => {
+                        if hdr.is_control() {
+                            this.handle_control(&hdr, &payload);
+                            // continuum: разбирать следующий кадр.
+                        } else if this.handle_data_frame(&hdr, &payload) {
+                            break; // сообщение собрано
+                        }
                     }
+                    Err(e) => return Poll::Ready(Err(e.into())),
                 }
-                Err(e) => return Poll::Ready(Err(e.into())),
+            }
+            //AUD-T3B-03: собранное сообщение НЕпусто → вызывающему;
+            // пусто → подавлено, собирать следующее.
+            if !this.msg_buf.is_empty() {
+                break;
             }
         }
-        // 3. Скопировать собранное сообщение вызывающему.
-        if this.msg_buf.is_empty() {
-            return Poll::Ready(Ok(()));
-        }
+        // 3. Скопировать собранное сообщение вызывающему (гарантированно
+        // непусто: пустые сообщения подавлены выше; EOF-выходы — ранние).
         let n = buf.remaining().min(this.msg_buf.len() - this.msg_pos);
         buf.put_slice(&this.msg_buf[this.msg_pos..this.msg_pos + n]);
         this.msg_pos += n;
@@ -516,5 +532,71 @@ mod tests {
         let _ = (err, err2); // обе ошибки честные (не молчание).
         // Flush без остатка — честный успех (нечего выталкивать).
         stream.flush().await.expect("пустой flush — успех");
+    }
+
+    /// AUD-T3B-03 регрессия: пустой бинарный кадр (`82 00`) НЕ
+    /// поверхности как EOF: следующий read отдаёт данные
+    /// следующего кадра (офлайн-модель аудита: `82 00 82 01 41`,
+    /// буфер 8 байт — прежнее поведение: первый read `Ok(0)`,
+    /// потребитель мог завершить поток раньше времени).
+    /// Паритет mihomo `websocketConn.Read` @
+    /// transport/vmess/websocket.go:73-84 (подавление EOF
+    /// сообщения).
+    #[tokio::test]
+    async fn empty_frame_is_suppressed_not_eof() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        // Пустой бинарный кадр + бинарный кадр "A" (без маски —
+        // сторона чтения маска не требуется).
+        writer
+            .write_all(&[0x82, 0x00, 0x82, 0x01, 0x41])
+            .await
+            .expect("write");
+        let mut stream = WsStream::new(reader, Vec::new());
+        let mut buf = [0u8; 8];
+        let n = stream.read(&mut buf).await.expect("read");
+        assert_eq!(n, 1, "пустой кадр подавлён — данные дошли");
+        assert_eq!(&buf[..n], b"A");
+        // Дальше — EOF (пишущий конец дропнут).
+        drop(writer);
+        let n = stream.read(&mut buf).await.expect("read eof");
+        assert_eq!(n, 0);
+    }
+
+    /// AUD-T3B-03: пустой кадр БЕЗ последующих данных — стрим
+    /// ПЕНДИТ (ожидание), а НЕ рапортует EOF (пишущий конец жив).
+    #[tokio::test]
+    async fn empty_frame_without_follow_up_pends_not_eof() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        writer.write_all(&[0x82, 0x00]).await.expect("write");
+        let mut stream = WsStream::new(reader, Vec::new());
+        let mut buf = [0u8; 8];
+        let outcome =
+            tokio::time::timeout(std::time::Duration::from_millis(50), stream.read(&mut buf)).await;
+        assert!(outcome.is_err(), "пустой кадр не EOF — стрим ждёт данных");
+        // Пир закрывает конец — стрим рапортует честный EOF.
+        drop(writer);
+        let n = stream.read(&mut buf).await.expect("read after close");
+        assert_eq!(n, 0, "после закрытия пира — честный EOF");
+    }
+
+    /// AUD-T3B-03: пустой ЗАФРАГМЕНТИРОВАННЫЙ сообщение (нулевой
+    /// финальный фрагмент) — также подавляется; непустая
+    /// фрагментация (нулевой первый/последний фрагмент + данные)
+    /// собирается корректно.
+    #[tokio::test]
+    async fn empty_fragmented_message_is_suppressed() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        // [binary fin=0 len=0][continuation fin=0 len=0][continuation
+        // fin=1 len=0] — полностью пустое фрагментированное сообщение;
+        // затем [binary fin=1 "B"] — непустое.
+        writer
+            .write_all(&[0x02, 0x00, 0x00, 0x00, 0x80, 0x00, 0x82, 0x01, 0x42])
+            .await
+            .expect("write");
+        let mut stream = WsStream::new(reader, Vec::new());
+        let mut buf = [0u8; 8];
+        let n = stream.read(&mut buf).await.expect("read");
+        assert_eq!(n, 1);
+        assert_eq!(&buf[..n], b"B", "пустая фрагментация подавлена — 'B' дошёл");
     }
 }
