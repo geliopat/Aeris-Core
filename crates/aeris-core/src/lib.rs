@@ -259,6 +259,16 @@ pub mod dns_config;
 // этап 12). Platform-neutral pure data surfaces (the
 // dns_config precedent; the D-54 injections).
 pub mod dns_pipeline;
+// AUD-T2-15 (стадия 12 триаж): DNS-направление рабочего режима —
+// НЕЗАВИСИМЫЙ lifecycle DNS-машины (AGENTS §2 «DNS имеет собственный
+// lifecycle»; ARCHITECTURE:61 — DNS Always On при отключённом
+// пользовательском VPN: время жизни машины = generations, не TUN-
+// сессии) + управляющие операции `dns restart|flush`
+// (ARCHITECTURE:27; UI-SPECIFICATION:49; ReCreate-паритет
+// executor.go:283-304; раздельная очистка — паритет cache.go:11-30).
+// IPC-команды — отдельная граница (T7-05); пути обслуживания
+// (hijack/listen) — свои срезы (границы в модуле).
+pub mod dns_direction;
 // 12-10-ii (стадия 3): the dns-hijack relay machine — байтовый
 // реле-конвейер (паритет mihomo relayDnsPacket/RelayDnsConn:
 // decode→резолв-шов→encode; ServerFailure-паритет; UDP-лимит 2048;

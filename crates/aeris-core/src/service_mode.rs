@@ -50,9 +50,13 @@
 //! - The runtime loops: the LIVE TUN session direction (12-12-iv) IS
 //!   wired — the applied documents feed the direction owner thread
 //!   (the device + the phases + the loop ride it; `status.get`
-//!   reports the session honestly); the DNS/DPI cycles are NOT wired
-//!   in this mode yet — `status.get` reports `unavailable` for them
-//!   honestly (the SYS-01 boundary rides 12-13+/12-14); the config
+//!   reports the session honestly); the DNS direction (AUD-T2-15 —
+//!   AGENTS §2 «DNS имеет собственный lifecycle») IS wired too: the
+//!   machine lives with the GENERATION (not the TUN session —
+//!   Always On, ARCHITECTURE:61) and `status.get` reports `dns`
+//!   independently (`running`/`stopped`/`unavailable`); the serving
+//!   paths (`dns.listen` — D-66 п.5 отложен; IPC-команды — T7-05)
+//!   ride their own slices; the config
 //!   snapshot owner ([`RuntimeHost`](crate::runtime_host), 12-6a)
 //!   holds the pushed document — the directions consume it;
 //! - The provider cycle direction (12-9b) IS wired: applied documents
@@ -169,9 +173,13 @@ fn run_on(pipe_name: &str) -> ExitCode {
     }
     // The TUN direction: the sink drops — the director ends, having
     // stopped the session (the drain discipline lives in the driver:
-    // the adapter removal LAST), then joins.
+    // the adapter removal LAST), then joins; the DNS control owner
+    // joins AFTER the director (AUD-T2-15: the director holds the
+    // last direction-side sender — the control channel closes only
+    // when both the handle and the director dropped theirs).
     drop(tun_direction.0);
     let _ = tun_direction.1.join();
+    let _ = tun_direction.2.join();
     code
 }
 
@@ -409,18 +417,35 @@ fn worker_status(tun: Option<&TunDirectionHandle>) -> serde_json::Value {
     let session_alive = tun.is_some_and(TunDirectionHandle::session_running);
     let dpi_running = tun.is_some_and(TunDirectionHandle::dpi_running);
     let dpi_failed = tun.is_some_and(TunDirectionHandle::dpi_failed);
-    worker_status_with_session(session_alive, dpi_running, dpi_failed)
+    // AUD-T2-15: DNS-признаки НЕЗАВИСИМЫ от сессии TUN (AGENTS §2 —
+    // DNS имеет собственный lifecycle; ARCHITECTURE:61 — DNS работает
+    // при отключённом VPN): направление читает их из DNS-ячеек, не
+    // из сессионных.
+    let dns_running = tun.is_some_and(TunDirectionHandle::dns_running);
+    let dns_stopped = tun.is_some_and(TunDirectionHandle::dns_stopped);
+    worker_status_with_session(
+        session_alive,
+        dpi_running,
+        dpi_failed,
+        dns_running,
+        dns_stopped,
+    )
 }
 
 /// The pure status mapping (тестируемая серцевина): сессия живёт →
-/// `vpn`/`transport`/`dns`/`tun` — `running`; DPI — НЕЗАВИСИМЫЙ
+/// `vpn`/`transport`/`tun` — `running`; DPI — НЕЗАВИСИМЫЙ
 /// признак (12-13): `running` (движок исполняется) / `failed`
-/// (plane отказал) / `unavailable` (модуль не ставился); иначе —
-/// все `unavailable`.
+/// (plane отказал) / `unavailable` (модуль не ставился); DNS —
+/// НЕЗАВИСИМЫЙ признак (AUD-T2-15, AGENTS §2): `running`
+/// (машина поколения живёт, `dns.enable` ВКЛ) / `stopped` (машина
+/// собрана, гейт ВЫКЛ — AUD-T2-04) / `unavailable` (машины в
+/// поколении нет); иначе — `unavailable`.
 fn worker_status_with_session(
     session_alive: bool,
     dpi_running: bool,
     dpi_failed: bool,
+    dns_running: bool,
+    dns_stopped: bool,
 ) -> serde_json::Value {
     let unavailable = RuntimeModuleState::Unavailable.as_str();
     let session_state = if session_alive {
@@ -435,6 +460,15 @@ fn worker_status_with_session(
     } else {
         unavailable
     };
+    // AUD-T2-15: DNS НЕ маппится от сессии — собственный lifecycle
+    // (Always On: сессия может быть мертва, DNS — running).
+    let dns_state = if dns_running {
+        RuntimeModuleState::Running.as_str()
+    } else if dns_stopped {
+        RuntimeModuleState::Stopped.as_str()
+    } else {
+        unavailable
+    };
     serde_json::json!({
         "mode": "service",
         "core": {
@@ -445,7 +479,7 @@ fn worker_status_with_session(
         "modules": {
             "vpn": session_state,
             "transport": session_state,
-            "dns": session_state,
+            "dns": dns_state,
             "dpi": dpi_state,
             "tun": session_state,
         },
@@ -514,9 +548,9 @@ mod tests {
 
     #[test]
     fn status_reports_honest_unavailable_modules_and_hosting() {
-        // Без живой сессии (тестовая форма: направления нет) — все
-        // модули честно `unavailable`.
-        let value = worker_status_with_session(false, false, false);
+        // Без живой сессии и без DNS-машины (тестовая форма:
+        // направления нет) — все модули честно `unavailable`.
+        let value = worker_status_with_session(false, false, false, false, false);
         assert_eq!(value["mode"], serde_json::json!("service"));
         for module in ["vpn", "transport", "dns", "dpi", "tun"] {
             assert_eq!(
@@ -539,13 +573,14 @@ mod tests {
         );
     }
 
-    /// Сессия живёт (признак направления) → `vpn`/`transport`/`dns`/
-    /// `tun` — `running`; DPI — НЕЗАВИСИМЫЙ признак (12-13): без
-    /// модуля честно `unavailable`.
+    /// Сессия живёт (признак направления) → `vpn`/`transport`/`tun` —
+    /// `running`; DPI — НЕЗАВИСИМЫЙ признак (12-13): без модуля
+    /// честно `unavailable`; DNS — НЕЗАВИСИМЫЙ (AUD-T2-15): машины в
+    /// поколении нет — честно `unavailable` (НЕ «running» от сессии).
     #[test]
     fn status_reports_running_while_the_session_lives() {
-        let value = worker_status_with_session(true, false, false);
-        for module in ["vpn", "transport", "dns", "tun"] {
+        let value = worker_status_with_session(true, false, false, false, false);
+        for module in ["vpn", "transport", "tun"] {
             assert_eq!(
                 value["modules"][module],
                 serde_json::json!("running"),
@@ -553,6 +588,7 @@ mod tests {
             );
         }
         assert_eq!(value["modules"]["dpi"], serde_json::json!("unavailable"));
+        assert_eq!(value["modules"]["dns"], serde_json::json!("unavailable"));
         // Форма wire НЕ меняется (PROJECT решение 4).
         assert_eq!(value["mode"], serde_json::json!("service"));
         assert!(value.get("config").is_none());
@@ -564,16 +600,40 @@ mod tests {
     #[test]
     fn status_reports_the_dpi_plane_independently() {
         // Движок исполняется.
-        let value = worker_status_with_session(true, true, false);
+        let value = worker_status_with_session(true, true, false, false, false);
         assert_eq!(value["modules"]["dpi"], serde_json::json!("running"));
         assert_eq!(value["modules"]["vpn"], serde_json::json!("running"));
         // Plane отказал (доставка/движок) — честно `failed`,
         // сессия продолжается.
-        let value = worker_status_with_session(true, false, true);
+        let value = worker_status_with_session(true, false, true, false, false);
         assert_eq!(value["modules"]["dpi"], serde_json::json!("failed"));
         assert_eq!(value["modules"]["vpn"], serde_json::json!("running"));
         // Форма wire НЕ меняется (PROJECT решение 4).
         assert!(value.get("config").is_none());
+    }
+
+    /// AUD-T2-15 (AGENTS §2 — DNS имеет собственный lifecycle;
+    /// ARCHITECTURE:61 — DNS Always On): DNS-признаки НЕЗАВИСИМЫ от
+    /// сессии TUN — сессия мертва, DNS-машина живёт → `running`;
+    /// гейт `dns.enable` выключен → честно `stopped`.
+    #[test]
+    fn status_reports_the_dns_direction_independently() {
+        // Always On: сессии нет — DNS работает.
+        let value = worker_status_with_session(false, false, false, true, false);
+        assert_eq!(value["modules"]["dns"], serde_json::json!("running"));
+        assert_eq!(
+            value["modules"]["vpn"],
+            serde_json::json!("unavailable"),
+            "сессия при этом мертва"
+        );
+        // SERVICE-гейт `dns.enable` выключен (AUD-T2-04) — честно
+        // `stopped`, НЕ `unavailable` (машина собрана).
+        let value = worker_status_with_session(true, false, false, false, true);
+        assert_eq!(value["modules"]["dns"], serde_json::json!("stopped"));
+        // Сессия живёт + DNS-машина работает — оба признака живы.
+        let value = worker_status_with_session(true, false, false, true, false);
+        assert_eq!(value["modules"]["dns"], serde_json::json!("running"));
+        assert_eq!(value["modules"]["vpn"], serde_json::json!("running"));
     }
 
     #[test]
@@ -704,12 +764,15 @@ mod tests {
         // (документ + реестр) — через НАСТОЯЩИЙ `forward_tun_document`.
         let host = RuntimeHost::new();
         host.apply_config(1, "mode: rule\n").expect("apply");
-        let (handle, owner) = crate::tun_direction::spawn_tun_direction(None);
+        let (handle, owner, dns_owner) = crate::tun_direction::spawn_tun_direction(None);
         forward_tun_document(&host, &handle);
         // Направление живёт; состояние честно IDLE (сессии нет).
         assert!(!handle.session_running());
         drop(handle);
         let _ = owner.join();
+        // AUD-T2-15: контрольный владелец DNS завершается закрытием
+        // канала (все sender-ы дропнуты — ручка и директор).
+        let _ = dns_owner.join();
     }
 
     #[test]

@@ -132,7 +132,7 @@ fn the_sniffer_seam_rides_the_live_session_up() {
     let device_name = format!("AerisSniffGate{}", std::process::id());
     let document = gated_doc(&device_name);
 
-    let (handle, owner) = aeris_core::tun_direction::spawn_tun_direction(None);
+    let (handle, owner, dns_owner) = aeris_core::tun_direction::spawn_tun_direction(None);
     handle.push(aeris_core::node_pools::AppliedSnapshot {
         document: Arc::new(document),
         pools: Arc::new(aeris_core::node_pools::NodePoolRegistry::new()),
@@ -155,4 +155,5 @@ fn the_sniffer_seam_rides_the_live_session_up() {
     // дисциплина слива в драйвере (адаптер ПОСЛЕДНЕЕ).
     drop(handle);
     let _ = owner.join();
+    let _ = dns_owner.join();
 }

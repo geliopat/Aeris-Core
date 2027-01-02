@@ -986,6 +986,17 @@ impl DnsRelaySlot {
             .flush_fake_ips()
     }
 
+    /// AUD-T2-15 (`dns restart` — ReCreate-паритет `executor.go:283-
+    /// 304`): ЗАМЕНА машины под замком слота — ВСЕ клоны слота видят
+    /// новую машину (кэш/таблицы/счётчики свежие; ЕДИНСТВЕННЫЙ
+    /// владелец сохранён — дисциплина 12-14-ii: клон слота — Arc, не
+    /// вторая машина). Замок последовательный (дисциплина слота:
+    /// «взял-отпустил»); ПЕРЕСБОРКА едет ВНЕ замка (pump-грид сессии
+    /// не блокируется) — под замком только своп.
+    pub fn replace_machine(&self, relay: DnsRelay<PolicyRelayResolver>) {
+        *self.inner.lock().expect("the dns relay slot lock") = relay;
+    }
+
     /// The fake-ip engine attach (делегат
     /// [`PolicyRelayResolver::set_fake_ip_engine`] — тестовая/
     /// диагностическая поверхность: короткая TTL-политика).

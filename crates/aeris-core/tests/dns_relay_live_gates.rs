@@ -94,7 +94,7 @@ fn dns_relay_answers_a_query_through_the_live_session() {
     let device_name = format!("AerisDnsUdpGate{}", std::process::id());
     let document = gated_doc(&device_name);
 
-    let (handle, owner) = aeris_core::tun_direction::spawn_tun_direction(None);
+    let (handle, owner, dns_owner) = aeris_core::tun_direction::spawn_tun_direction(None);
     handle.push(aeris_core::node_pools::AppliedSnapshot {
         document: Arc::new(document),
         pools: Arc::new(aeris_core::node_pools::NodePoolRegistry::new()),
@@ -135,6 +135,7 @@ fn dns_relay_answers_a_query_through_the_live_session() {
             // Стоп сессии в любом случае — честный отчёт.
             drop(handle);
             let _ = owner.join();
+            let _ = dns_owner.join();
             panic!("the live relay never answered: {err}");
         }
     };
@@ -144,9 +145,11 @@ fn dns_relay_answers_a_query_through_the_live_session() {
     assert_eq!(parsed.answers.len(), 1, "one A record");
 
     // Закрытие канала (воркер-экзит): дисциплина стопа гейта
-    // направления (адаптер снимается ПОСЛЕДНЕЕ).
+    // направления (адаптер снимается ПОСЛЕДНЕЕ); контрольный
+    // владелец DNS — после директора (AUD-T2-15).
     drop(handle);
     let _ = owner.join();
+    let _ = dns_owner.join();
 }
 
 #[test]
@@ -168,7 +171,7 @@ fn dns_tcp_relay_answers_a_query_through_the_live_session() {
     let device_name = format!("AerisDnsTcpGate{}", std::process::id());
     let document = gated_doc(&device_name);
 
-    let (handle, owner) = aeris_core::tun_direction::spawn_tun_direction(None);
+    let (handle, owner, dns_owner) = aeris_core::tun_direction::spawn_tun_direction(None);
     handle.push(aeris_core::node_pools::AppliedSnapshot {
         document: Arc::new(document),
         pools: Arc::new(aeris_core::node_pools::NodePoolRegistry::new()),
@@ -210,6 +213,7 @@ fn dns_tcp_relay_answers_a_query_through_the_live_session() {
     if stream.read_exact(&mut len_buf).is_err() {
         drop(handle);
         let _ = owner.join();
+        let _ = dns_owner.join();
         panic!("the live tcp relay never answered");
     }
     let len = u16::from_be_bytes(len_buf) as usize;
@@ -217,6 +221,7 @@ fn dns_tcp_relay_answers_a_query_through_the_live_session() {
     if stream.read_exact(&mut buf).is_err() {
         drop(handle);
         let _ = owner.join();
+        let _ = dns_owner.join();
         panic!("the live tcp relay answered a broken frame");
     }
     let parsed = aeris_dns::parse_response(&buf).expect("the response parses");
@@ -225,7 +230,9 @@ fn dns_tcp_relay_answers_a_query_through_the_live_session() {
     assert_eq!(parsed.answers.len(), 1, "one A record");
 
     // Закрытие канала (воркер-экзит): дисциплина стопа гейта
-    // направления (адаптер снимается ПОСЛЕДНЕЕ).
+    // направления (адаптер снимается ПОСЛЕДНЕЕ); контрольный
+    // владелец DNS — после директора (AUD-T2-15).
     drop(handle);
     let _ = owner.join();
+    let _ = dns_owner.join();
 }

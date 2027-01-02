@@ -89,6 +89,7 @@ use aeris_tun::{
 use crate::core_root::{ModuleState, WindowsDpiModule, resolve_windivert_library};
 use crate::dns_bundle::compose_resolver_injections;
 use crate::dns_config::map_from_document;
+use crate::dns_direction::{DnsDirection, DnsMachineRecipe};
 use crate::dns_pipeline::assemble_dns;
 use crate::dpi_runtime::{DpiOwner, DpiPlaneObserver, DpiPlaneSeam, DpiTickPhase};
 use crate::node_composition::compose_nodes;
@@ -239,11 +240,18 @@ impl DpiTickPhase for SessionDpiPlane<'_> {
 /// The direction handle (десктоп-ручка): диспетч пушит применённые
 /// генерации снимка (документ + ОБЩИЙ реестр пулов — паритет-
 /// фоллоу-аут 5б: одна генерация = один реестр для всех потребителей);
-/// состояние читает `status.get` (честная атрибуция).
+/// состояние читает `status.get` (честная атрибуция). AUD-T2-15: ручка
+/// несёт и DNS-направление (статус + операции) — DNS-признаки
+/// НЕЗАВИСИМЫ от сессии TUN (AGENTS §2 — DNS имеет собственный
+/// lifecycle; ARCHITECTURE:61 — Always On).
 pub struct TunDirectionHandle {
     sink: Sender<AppliedSnapshot>,
     state: Arc<AtomicU8>,
     dpi: Arc<AtomicU8>,
+    /// DNS-направление рабочего режима (AUD-T2-15): ячейка состояния +
+    /// публикация машины + канал операций (контрольный владелец живёт
+    /// до закрытия канала — воркер-экзит).
+    dns: DnsDirection,
 }
 
 impl TunDirectionHandle {
@@ -273,11 +281,42 @@ impl TunDirectionHandle {
     pub fn dpi_failed(&self) -> bool {
         self.dpi.load(Ordering::Acquire) == DPI_STATE_FAILED
     }
+
+    /// AUD-T2-15: DNS-машина жива (SERVICE-гейт включён) — признак
+    /// НЕЗАВИСИМ от сессии TUN (AGENTS §2; ARCHITECTURE:61 — Always
+    /// On: DNS работает при отключённом пользовательском VPN).
+    pub fn dns_running(&self) -> bool {
+        self.dns.dns_running()
+    }
+
+    /// AUD-T2-15: DNS-машина собрана, SERVICE-гейт `dns.enable`
+    /// выключен (AUD-T2-04 — честный `ServerFailure`-эхо) — маппинг
+    /// статуса: `stopped`.
+    pub fn dns_stopped(&self) -> bool {
+        self.dns.dns_stopped()
+    }
+
+    /// AUD-T2-15 (`dns restart` — ARCHITECTURE:27): перезапуск
+    /// DNS-машины (ReCreate-паритет `executor.go:283-304`) —
+    /// fire-and-forget (прецедент 12-6b: канал, не работа).
+    pub fn restart_dns(&self) {
+        self.dns.restart();
+    }
+
+    /// AUD-T2-15 (`dns flush` — ARCHITECTURE:27; UI-SPECIFICATION:49):
+    /// независимая очистка DNS-кэша + таблицы Fake-IP (паритет
+    /// `cache.go:11-30`) — fire-and-forget.
+    pub fn flush_dns(&self) {
+        self.dns.flush();
+    }
 }
 
-/// Spawn the direction: (ручка, поток-директор). The owner thread
-/// joins при воркер-экзите (после `drop` ручки — директор стопит
-/// сессию и завершается; дисциплина `run_on` как у NTP/провайдера).
+/// Spawn the direction: (ручка, поток-директор, поток DNS-контроля).
+/// The owner thread joins при воркер-экзите (после `drop` ручки —
+/// директор стопит сессию и завершается; дисциплина `run_on` как у
+/// NTP/провайдера). AUD-T2-15: третье звено — контрольный владелец
+/// DNS-направления (живёт до закрытия канала операций — воркер-экзит;
+/// join — после директора: sender-ы ручки и директора дропнуты).
 ///
 /// `router` — слот наблюдателя провайдера (срез 12-23 — B-проводка):
 /// директор меняет sender-слот ПЕРЕД спавном каждой генерации, сессия
@@ -285,23 +324,38 @@ impl TunDirectionHandle {
 /// провайдер-направление отсутствует честно (шов не инъецируется).
 pub fn spawn_tun_direction(
     router: Option<ProviderRoutingRouter>,
-) -> (TunDirectionHandle, JoinHandle<()>) {
+) -> (TunDirectionHandle, JoinHandle<()>, JoinHandle<()>) {
     let (tx, rx) = channel::<AppliedSnapshot>();
     let state = Arc::new(AtomicU8::new(STATE_IDLE));
     let dpi_state = Arc::new(AtomicU8::new(DPI_STATE_ABSENT));
+    // AUD-T2-15: DNS-направление (Always On — lifecycle машины
+    // НЕЗАВИСИМ от TUN-сессии: ячейки + контрольный владелец).
+    let (dns, dns_owner) = DnsDirection::spawn();
     let thread_state = Arc::clone(&state);
     let thread_dpi = Arc::clone(&dpi_state);
+    let thread_dns = dns.clone();
     let owner = std::thread::Builder::new()
         .name("aeris-tun-direction".to_owned())
-        .spawn(move || director_loop(rx, thread_state, thread_dpi, router, production_spawner))
+        .spawn(move || {
+            director_loop(
+                rx,
+                thread_state,
+                thread_dpi,
+                thread_dns,
+                router,
+                production_spawner,
+            )
+        })
         .expect("the direction thread spawns (fail-visible — the tun_runtime::start precedent)");
     (
         TunDirectionHandle {
             sink: tx,
             state,
             dpi: dpi_state,
+            dns,
         },
         owner,
+        dns_owner,
     )
 }
 
@@ -313,6 +367,10 @@ pub fn spawn_tun_direction(
 /// ПРЕДЫДУЩЕЙ сессии ПЕРЕД спавном новой — прецедент `NtpOwner`);
 /// закрытие канала (воркер-экзит) — стоп последней сессии → join.
 ///
+/// AUD-T2-15: директор несёт DNS-направление (Always On — lifecycle
+/// машины поколения НЕЗАВИСИМ от сессии): на выходе (воркер-экзит)
+/// состояние честно `ABSENT` (машины поколений более нет).
+///
 /// `spawn_session` — ДЖЕНЕРИК-ШОВ (D-54): прод спавнит
 /// поток-владельца ([`production_spawner`]); тесты инъецируют
 /// фейковую сессию (порядок детерминирован без OS-эффектов).
@@ -320,6 +378,7 @@ fn director_loop<F>(
     rx: Receiver<AppliedSnapshot>,
     state: Arc<AtomicU8>,
     dpi_state: Arc<AtomicU8>,
+    dns_direction: DnsDirection,
     router: Option<ProviderRoutingRouter>,
     mut spawn_session: F,
 ) where
@@ -328,6 +387,7 @@ fn director_loop<F>(
         StopHandle,
         Arc<AtomicU8>,
         Arc<AtomicU8>,
+        DnsDirection,
         Option<Receiver<Arc<BoundRouting>>>,
     ) -> JoinHandle<()>,
 {
@@ -353,6 +413,7 @@ fn director_loop<F>(
             stop.clone(),
             Arc::clone(&state),
             Arc::clone(&dpi_state),
+            dns_direction.clone(),
             snapshot_rx,
         );
         current = Some((stop, join));
@@ -363,6 +424,11 @@ fn director_loop<F>(
         let _ = join.join();
     }
     state.store(STATE_IDLE, Ordering::Release);
+    // AUD-T2-15: воркер-экзит — поколений более нет: DNS честно
+    // ABSENT (машины умирают с направлением; контрольный владелец
+    // завершается закрытием канала — sender-ы ручки/директора
+    // дропнуты).
+    dns_direction.reset();
 }
 
 /// The production session spawner: поток-владелец (D-g21 — устройство
@@ -373,23 +439,28 @@ fn production_spawner(
     stop: StopHandle,
     state: Arc<AtomicU8>,
     dpi_state: Arc<AtomicU8>,
+    dns_direction: DnsDirection,
     snapshot_rx: Option<Receiver<Arc<BoundRouting>>>,
 ) -> JoinHandle<()> {
     std::thread::Builder::new()
         .name("aeris-tun-session".to_owned())
-        .spawn(move || session_thread(snapshot, stop, state, dpi_state, snapshot_rx))
+        .spawn(move || session_thread(snapshot, stop, state, dpi_state, dns_direction, snapshot_rx))
         .expect("the session thread spawns (fail-visible — the tun_runtime::start precedent)")
 }
 
 /// The session thread body: результат сессии — структурная
 /// диагностика (причины НЕ содержат значений профиля); состояние
 /// чествует `IDLE`/DPI `ABSENT` на выходе (нормальный путь;
-/// директор дублирует `IDLE` как страховку).
+/// директор дублирует `IDLE` как страховку). AUD-T2-15: DNS-состояние
+/// НЕ сбрасывается на выходе сессии — Always On (машина живёт время
+/// поколения: ячейку держит направление; следующая генерация её
+/// заменяет, воркер-экзит — сбрасывает директор).
 fn session_thread(
     snapshot: AppliedSnapshot,
     stop: StopHandle,
     state: Arc<AtomicU8>,
     dpi_state: Arc<AtomicU8>,
+    dns_direction: DnsDirection,
     snapshot_rx: Option<Receiver<Arc<BoundRouting>>>,
 ) {
     match run_session(
@@ -397,6 +468,7 @@ fn session_thread(
         &stop,
         &state,
         &dpi_state,
+        &dns_direction,
         snapshot_rx,
         Arc::clone(&snapshot.pools),
     ) {
@@ -580,9 +652,15 @@ fn run_session(
     stop: &StopHandle,
     state: &AtomicU8,
     dpi_state: &AtomicU8,
+    dns_direction: &DnsDirection,
     snapshot_rx: Option<Receiver<Arc<BoundRouting>>>,
     pools: Arc<NodePoolRegistry>,
 ) -> Result<(), String> {
+    // AUD-T2-15: начало поколения — DNS честно ABSENT (текущее
+    // поколение машины не несёт, пока ассембль не выполнен;
+    // предыдущая сессия к этому моменту уже стопита —
+    // ReCreate-порядок директора).
+    dns_direction.reset();
     // (0-pre) TUN-D2/D3 (срез 12-42, владелец Q14a/Q14b «все —
     // предупреждения»): честная отчётность инертных ключей —
     // тихих потерь нет (AGENTS §3). PURE-проход, порядок
@@ -623,12 +701,12 @@ fn run_session(
     // VPN-захватом, без VPN плоскости нет).
     let Some(section) = document.tun_section() else {
         eprintln!("aeris-core: the document carries no tun section; the session stays off");
-        return run_sessionless_dpi(document, stop, dpi_state);
+        return run_sessionless(document, stop, dpi_state, dns_direction);
     };
     let raw = map_raw_tun(section).map_err(|error| format!("the tun section: {error}"))?;
     if !raw.enable {
         eprintln!("aeris-core: tun.enable is off; the session stays off");
-        return run_sessionless_dpi(document, stop, dpi_state);
+        return run_sessionless(document, stop, dpi_state, dns_direction);
     }
 
     // (0b) V6 (срез 12-47B, транспорт — 12-48C): `tun.stack`
@@ -753,7 +831,10 @@ fn run_session(
         Arc::clone(&injections.tls),
     ));
     let router_clone: Arc<crate::dns_endpoint_router::DnsEndpointRouter> = Arc::clone(&dns_router);
-    let router_seam: Arc<dyn aeris_dns::EndpointRouter> = router_clone;
+    // КЛОН до консюма швом (AUD-T2-15: рецепт DNS-машины несёт ТОТ ЖЕ
+    // роутер — хот-своп-хук сессии и пересборка направления видят
+    // ОДИН инстанс).
+    let router_seam: Arc<dyn aeris_dns::EndpointRouter> = router_clone.clone();
     injections.endpoint_router = Some(router_seam);
     // D-73 срез 2в (п.4(б)): ресурсы DNS-привязки WG-ног — те же
     // инъекции, что у роутера (прецедент (3a): bootstrap Clone,
@@ -824,6 +905,24 @@ fn run_session(
     });
     let dns = assemble_dns(document, injections, &lan_addresses)
         .map_err(|error| format!("the dns assembly: {error}"))?;
+    // AUD-T2-15 (Always On — AGENTS §2, ARCHITECTURE:61): машина
+    // поколения ПУБЛИКУЕТСЯ в ячейку направления — DNS-lifecycle
+    // НЕ привязан к TUN-сессии: сессия консумирует слот (пайплайн/
+    // ребинд), контрольный владелец направления перезапускает/чистит;
+    // выход сессии машину НЕ гасит (время жизни = поколение),
+    // воркер-экзит сбрасывает директор. Рецепт — результат маппера
+    // (документ не хранится; пересборка детерминирована — D-66 п.2).
+    let recipe_router: Arc<dyn aeris_dns::EndpointRouter> = router_clone.clone();
+    dns_direction.publish(
+        dns.relay.clone(),
+        DnsMachineRecipe {
+            raw: mapping.raw.clone(),
+            enabled: mapping.enabled,
+            hosts_env: hosts_env.clone(),
+            router: Some(recipe_router),
+        },
+    );
+    dns_direction.mark_state(dns.enabled);
 
     // (4) The production dialer (нода-шаблоны 12-12-iii + WG-шаблоны
     // ног 12-17-iv + системный траст TLS + транспорт + свой рантайм —
@@ -1653,36 +1752,54 @@ fn run_session(
 /// AUD-T5-04).
 const SESSIONLESS_DPI_POLL_MS: u64 = 50;
 
-/// AUD-T5-01: DPI-only форма сессии БЕЗ VPN (SPEC §4:43 —
-/// независимость VPN и Zapret2; D-55 — `standalone` — режим без
-/// захвата VPN; ARCHITECTURE:53 «Standalone DPI может работать
-/// без захвата VPN»). Вызывается с ветвей гейта (0): нет TUN-
-/// секции / `tun.enable: false`.
+/// AUD-T5-01 + AUD-T2-15: сессионная-без-VPN форма — DNS-машина
+/// (Always On) + плоскость DPI (своя ветвь). Вызывается с ветвей
+/// гейта (0): нет TUN-секции / `tun.enable: false`.
 ///
-/// Честные ветви: секции нет / `standalone: false` (дефолт) —
-/// DPI едет с VPN-захватом: без VPN-сессии плоскости нет (честно
-/// off); невалидная форма — отказ сессии (конфиг-гейт
-/// fail-closed — та же дисциплина, что и у полного пути); резолв
-/// DLL отклонён / движок отказал — диагностика на месте,
-/// DPI-only сессии нечего наблюдать (статус-ячейка видима
-/// сервису).
-fn run_sessionless_dpi(
+/// AUD-T2-15 (ARCHITECTURE:61 — DNS Always On, D-07/DNS-05):
+/// DNS-машина строится НЕЗАВИСИМО от VPN-сессии (независимая работа
+/// при отключённом пользовательском VPN); время жизни машины =
+/// время поколения (ячейку держит направление: следующая генерация
+/// заменяет машину, воркер-экзит сбрасывает директор). Сессионные
+/// поверхности (роутер-шов, direct/node-резолверы, WG-привязка)
+/// едут С СЕССИЕЙ — здесь их нет (групповой эндпоинт без роутера
+/// FAIL-CLOSED — D-66 п.5).
+///
+/// Честные ветви DPI (AUD-T5-01): секции нет / `standalone: false`
+/// (дефолт) — DPI едет с VPN-захватом: без VPN-сессии плоскости нет
+/// (честно off); невалидная форма — отказ сессии (конфиг-гейт
+/// fail-closed — та же дисциплина, что и у полного пути; гейт
+/// СРАБАТЫВАЕТ ДО машины — «гейты до эффектов»); резолв DLL
+/// отклонён / движок отказал — диагностика на месте, DPI-only
+/// сессии нечего наблюдать (статус-ячейка видима сервису).
+fn run_sessionless(
     document: &ConfigDocument,
     stop: &StopHandle,
     dpi_state: &AtomicU8,
+    dns_direction: &DnsDirection,
 ) -> Result<(), String> {
-    match ZapretSettings::from_document(document) {
-        Err(error) => Err(format!("the zapret section: {error}")),
+    // (a) DPI-конфиг-гейт — ПЕРВЫЙ (дешёвый и чистый; отказ
+    //     предшествует машине — дисциплина «гейты до эффектов»).
+    let settings = match ZapretSettings::from_document(document) {
+        Err(error) => return Err(format!("the zapret section: {error}")),
+        Ok(other) => other,
+    };
+    // (b) DNS-машина (Always On — строится в ЛЮБОЙ сессионной-без-TUN
+    //     форме; публикация + честное состояние; провал ассембли —
+    //     честный отказ поколения).
+    build_sessionless_dns(document, dns_direction)?;
+    // (c) DPI-only форма (как прежде — AUD-T5-01).
+    match settings {
         // Секции нет — DPI-планирования нет (честно off).
-        Ok(None) => Ok(()),
+        None => Ok(()),
         // `standalone: false` (дефолт) — DPI едет с VPN-захватом:
         // без VPN-сессии плоскости нет (D-55 — честная ветвь).
-        Ok(Some(settings)) if !settings.standalone => Ok(()),
+        Some(settings) if !settings.standalone => Ok(()),
         // DPI-only сессия: движок живёт до стопа сессии; честный
         // статус — опрос перехода на интервале опроса (тот же
         // переход-детектор шва — без пайплайна и наблюдателя
         // плоскости: наблюдатель шва `None`).
-        Ok(Some(_)) => {
+        Some(_) => {
             let mut seam = SessionDpiPlane {
                 owner: build_dpi_owner(None, dpi_state),
                 document,
@@ -1711,6 +1828,49 @@ fn run_sessionless_dpi(
             Ok(())
         }
     }
+}
+
+/// AUD-T2-15 (Always On — DNS-05): DNS-машина БЕЗ VPN-сессии.
+/// Ядро сборки — как у сессионного пути (LAN-проба + маппинг +
+/// инъекции + `assemble_dns`); сессионные поверхности едут с
+/// сессией (доке [`run_sessionless`]). LAN-проба: провал
+/// энумерации деградирует в пустой список (прецедент T2-16 —
+/// `lan`-маркер при пустом списке честно отказывает маппингом;
+/// доступность Always On важнее отказа поколения).
+fn build_sessionless_dns(
+    document: &ConfigDocument,
+    dns_direction: &DnsDirection,
+) -> Result<(), String> {
+    let lan_addresses = match crate::dns_bundle::probe_lan_addresses() {
+        Ok(addresses) => addresses,
+        Err(_) => {
+            eprintln!(
+                "aeris-core: the lan probe refused; the sessionless dns takes an empty address list"
+            );
+            Vec::new()
+        }
+    };
+    let mapping = map_from_document(document, &lan_addresses)
+        .map_err(|error| format!("the dns mapping: {error}"))?;
+    let hosts_env = std::env::var("DISABLE_SYSTEM_HOSTS").ok();
+    let injections = compose_resolver_injections(&mapping.raw, hosts_env.as_deref())
+        .map_err(|error| format!("the resolver bundle: {error}"))?;
+    let dns = assemble_dns(document, injections, &lan_addresses)
+        .map_err(|error| format!("the dns assembly: {error}"))?;
+    // Публикация + честное состояние (рецепт БЕЗ роутер-шва —
+    // сессионная форма нод не имеет: групповой эндпоинт
+    // FAIL-CLOSED, D-66 п.5).
+    dns_direction.publish(
+        dns.relay.clone(),
+        DnsMachineRecipe {
+            raw: mapping.raw.clone(),
+            enabled: mapping.enabled,
+            hosts_env,
+            router: None,
+        },
+    );
+    dns_direction.mark_state(dns.enabled);
+    Ok(())
 }
 
 /// AUD-T5-01/T5-03: прод-конструктор владельца DPI — резолв DLL +
@@ -1763,6 +1923,7 @@ mod tests {
             stop: StopHandle,
             _state: Arc<AtomicU8>,
             dpi_state: Arc<AtomicU8>,
+            _dns_direction: DnsDirection,
             snapshot_rx: Option<Receiver<Arc<BoundRouting>>>,
         ) -> JoinHandle<()> {
             let log = Arc::clone(&self.log);
@@ -1883,6 +2044,7 @@ mod tests {
         let thread_state = Arc::clone(&state);
         let dpi_state = Arc::new(AtomicU8::new(DPI_STATE_ABSENT));
         let thread_dpi = Arc::clone(&dpi_state);
+        let dns_direction = DnsDirection::detached();
         let (tx, rx) = channel::<AppliedSnapshot>();
         let owner = {
             let spawner = spawner;
@@ -1891,9 +2053,10 @@ mod tests {
                     rx,
                     thread_state,
                     thread_dpi,
+                    dns_direction,
                     None,
-                    |generation, stop, state, dpi, snap| {
-                        spawner.body(generation, stop, state, dpi, snap)
+                    |generation, stop, state, dpi, dns, snap| {
+                        spawner.body(generation, stop, state, dpi, dns, snap)
                     },
                 )
             })
@@ -1980,6 +2143,7 @@ mod tests {
         let thread_state = Arc::clone(&state);
         let dpi_state = Arc::new(AtomicU8::new(DPI_STATE_ABSENT));
         let thread_dpi = Arc::clone(&dpi_state);
+        let dns_direction = DnsDirection::detached();
         let (tx, rx) = channel::<AppliedSnapshot>();
         let owner = {
             let spawner = spawner;
@@ -1988,9 +2152,10 @@ mod tests {
                     rx,
                     thread_state,
                     thread_dpi,
+                    dns_direction,
                     Some(router),
-                    |generation, stop, state, dpi, snap| {
-                        spawner.body(generation, stop, state, dpi, snap)
+                    |generation, stop, state, dpi, dns, snap| {
+                        spawner.body(generation, stop, state, dpi, dns, snap)
                     },
                 )
             })
@@ -2033,14 +2198,16 @@ mod tests {
         let thread_state = Arc::clone(&state);
         let dpi_state = Arc::new(AtomicU8::new(DPI_STATE_ABSENT));
         let thread_dpi = Arc::clone(&dpi_state);
+        let dns_direction = DnsDirection::detached();
         let (tx, rx) = channel::<AppliedSnapshot>();
         let owner = std::thread::spawn(move || {
             director_loop(
                 rx,
                 thread_state,
                 thread_dpi,
+                dns_direction,
                 None,
-                |_generation, _stop, _state, _dpi, _snap| -> JoinHandle<()> {
+                |_generation, _stop, _state, _dpi, _dns, _snap| -> JoinHandle<()> {
                     panic!("no generations — the spawner stays idle")
                 },
             )
@@ -2059,7 +2226,16 @@ mod tests {
         let state = AtomicU8::new(STATE_IDLE);
         let dpi_state = AtomicU8::new(DPI_STATE_ABSENT);
         let pools = Arc::new(NodePoolRegistry::new());
-        run_session(&doc, &stop, &state, &dpi_state, None, pools).expect("skip is ok");
+        run_session(
+            &doc,
+            &stop,
+            &state,
+            &dpi_state,
+            &DnsDirection::detached(),
+            None,
+            pools,
+        )
+        .expect("skip is ok");
         assert_eq!(state.load(Ordering::Acquire), STATE_IDLE);
         assert_eq!(
             dpi_state.load(Ordering::Acquire),
@@ -2076,7 +2252,16 @@ mod tests {
         let state = AtomicU8::new(STATE_IDLE);
         let dpi_state = AtomicU8::new(DPI_STATE_ABSENT);
         let pools = Arc::new(NodePoolRegistry::new());
-        run_session(&doc, &stop, &state, &dpi_state, None, pools).expect("skip is ok");
+        run_session(
+            &doc,
+            &stop,
+            &state,
+            &dpi_state,
+            &DnsDirection::detached(),
+            None,
+            pools,
+        )
+        .expect("skip is ok");
         assert_eq!(state.load(Ordering::Acquire), STATE_IDLE);
     }
 
@@ -2094,7 +2279,16 @@ mod tests {
         let state = AtomicU8::new(STATE_IDLE);
         let dpi_state = AtomicU8::new(DPI_STATE_ABSENT);
         let pools = Arc::new(NodePoolRegistry::new());
-        run_session(&doc, &stop, &state, &dpi_state, None, pools).expect("skip is ok");
+        run_session(
+            &doc,
+            &stop,
+            &state,
+            &dpi_state,
+            &DnsDirection::detached(),
+            None,
+            pools,
+        )
+        .expect("skip is ok");
         assert_eq!(state.load(Ordering::Acquire), STATE_IDLE);
         assert_eq!(
             dpi_state.load(Ordering::Acquire),
@@ -2115,8 +2309,16 @@ mod tests {
         let state = AtomicU8::new(STATE_IDLE);
         let dpi_state = AtomicU8::new(DPI_STATE_ABSENT);
         let pools = Arc::new(NodePoolRegistry::new());
-        let error = run_session(&doc, &stop, &state, &dpi_state, None, pools)
-            .expect_err("невалидная форма — честный отказ");
+        let error = run_session(
+            &doc,
+            &stop,
+            &state,
+            &dpi_state,
+            &DnsDirection::detached(),
+            None,
+            pools,
+        )
+        .expect_err("невалидная форма — честный отказ");
         assert!(
             error.contains("the zapret section"),
             "честная конфиг-ошибка: {error}"
@@ -2127,6 +2329,117 @@ mod tests {
             DPI_STATE_ABSENT,
             "плоскость не планировалась (конфиг-гейт до OS-эффектов)"
         );
+    }
+
+    // ===== AUD-T2-15: DNS-направление в сессионных формах =====
+
+    /// AUD-T2-15 (Always On — ARCHITECTURE:61): документ БЕЗ TUN-
+    /// секции — DNS-машина ВСЁ РАВНО строится и публикуется (ячейка
+    /// направления); `dns.enable` по умолчанию ВЫКЛ (дефолты D-66
+    /// п.2) → честно `stopped` (машина собрана — НЕ `unavailable`).
+    #[test]
+    fn a_document_without_tun_still_builds_the_dns_machine() {
+        let doc = document("mode: rule\n");
+        let stop = StopHandle::new();
+        let state = AtomicU8::new(STATE_IDLE);
+        let dpi_state = AtomicU8::new(DPI_STATE_ABSENT);
+        let dns = DnsDirection::detached();
+        let pools = Arc::new(NodePoolRegistry::new());
+        run_session(&doc, &stop, &state, &dpi_state, &dns, None, pools)
+            .expect("сессионная-без-TUN форма — Ok");
+        assert!(dns.has_machine(), "машина опубликована (Always On)");
+        assert!(
+            dns.dns_stopped(),
+            "дефолт `dns.enable: false` — честно stopped (AUD-T2-04)"
+        );
+        assert!(!dns.dns_running());
+    }
+
+    /// AUD-T2-15: `dns.enable: true` в сессионной-без-TUN форме —
+    /// SERVICE-гейт ВКЛ → честно `running` НЕЗАВИСИМО от сессии.
+    #[test]
+    fn an_enabled_dns_section_marks_the_sessionless_machine_running() {
+        let doc = document("mode: rule\ndns:\n  enable: true\n");
+        let stop = StopHandle::new();
+        let state = AtomicU8::new(STATE_IDLE);
+        let dpi_state = AtomicU8::new(DPI_STATE_ABSENT);
+        let dns = DnsDirection::detached();
+        let pools = Arc::new(NodePoolRegistry::new());
+        run_session(&doc, &stop, &state, &dpi_state, &dns, None, pools)
+            .expect("сессионная-без-TUN форма — Ok");
+        assert!(dns.has_machine());
+        assert!(dns.dns_running(), "SERVICE-гейт ВКЛ — running");
+        assert!(!dns.dns_stopped());
+    }
+
+    /// AUD-T2-15: `tun.enable: false` — TUN-сессии нет, но DNS-
+    /// машина живёт (независимый lifecycle — AGENTS §2).
+    #[test]
+    fn a_disabled_tun_keeps_the_dns_machine_alive() {
+        let doc = document("mode: rule\ntun:\n  enable: false\n");
+        let stop = StopHandle::new();
+        let state = AtomicU8::new(STATE_IDLE);
+        let dpi_state = AtomicU8::new(DPI_STATE_ABSENT);
+        let dns = DnsDirection::detached();
+        let pools = Arc::new(NodePoolRegistry::new());
+        run_session(&doc, &stop, &state, &dpi_state, &dns, None, pools)
+            .expect("tun выключен — сессионная-без-TUN форма — Ok");
+        assert!(dns.has_machine(), "DNS живёт при выключенном TUN");
+    }
+
+    /// AUD-T2-15: конец директора (воркер-экзит) — DNS-ячейки честно
+    /// ABSENT (машины поколений более нет).
+    #[test]
+    fn the_director_exit_resets_the_dns_cells() {
+        let dns = DnsDirection::detached();
+        // Seeding: машина опубликована (рецепт — через маппер: как в
+        // проде, дефолты D-66 п.2).
+        let doc = document("mode: rule\ndns:\n  enable: true\n");
+        let mapping = map_from_document(&doc, &[]).expect("маппинг");
+        let injections =
+            crate::dns_bundle::compose_resolver_injections(&mapping.raw, None).expect("инъекции");
+        let recipe = crate::dns_direction::DnsMachineRecipe {
+            raw: mapping.raw.clone(),
+            enabled: mapping.enabled,
+            hosts_env: None,
+            router: None,
+        };
+        dns.publish(
+            crate::dns_runtime::DnsRelaySlot::new_with_service(
+                crate::dns_runtime::build_relay_resolver(&mapping.raw, injections)
+                    .expect("сборка чистая (D-54 — фабрика PURE)"),
+                mapping.enabled,
+            ),
+            recipe,
+        );
+        dns.mark_state(mapping.enabled);
+        assert!(dns.has_machine() && dns.dns_running());
+        // Директор без снимков: закрытие канала — выход + сброс.
+        let thread_dns = dns.clone();
+        let state = Arc::new(AtomicU8::new(STATE_IDLE));
+        let thread_state = Arc::clone(&state);
+        let dpi_state = Arc::new(AtomicU8::new(DPI_STATE_ABSENT));
+        let thread_dpi = Arc::clone(&dpi_state);
+        let (tx, rx) = channel::<AppliedSnapshot>();
+        let owner = std::thread::spawn(move || {
+            director_loop(
+                rx,
+                thread_state,
+                thread_dpi,
+                thread_dns,
+                None,
+                |_generation, _stop, _state, _dpi, _dns, _snap| -> JoinHandle<()> {
+                    panic!("no generations — the spawner stays idle")
+                },
+            )
+        });
+        drop(tx);
+        let _ = owner.join();
+        assert!(
+            !dns.has_machine(),
+            "воркер-экзит — машин поколений более нет (честный ABSENT)"
+        );
+        assert!(!dns.dns_running() && !dns.dns_stopped());
     }
 
     // ===== AUD-T5-03/T5-04: шов плоскости DPI — старт + тик-фаза =====

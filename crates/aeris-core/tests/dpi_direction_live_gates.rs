@@ -115,7 +115,7 @@ fn direction_brings_the_dpi_plane_up_and_takes_it_down() {
     let device_name = format!("AerisDpiGate{}", std::process::id());
     let document = gated_doc(&device_name);
 
-    let (handle, owner) = aeris_core::tun_direction::spawn_tun_direction(None);
+    let (handle, owner, dns_owner) = aeris_core::tun_direction::spawn_tun_direction(None);
     handle.push(aeris_core::node_pools::AppliedSnapshot {
         document: Arc::new(document),
         pools: Arc::new(aeris_core::node_pools::NodePoolRegistry::new()),
@@ -142,4 +142,5 @@ fn direction_brings_the_dpi_plane_up_and_takes_it_down() {
     // DPI-стоу rides выход сессии; признаки чествуются обратно.
     drop(handle);
     let _ = owner.join();
+    let _ = dns_owner.join();
 }
