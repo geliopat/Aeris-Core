@@ -22,6 +22,24 @@ pub const NEGATIVE_TTL_SECS: u32 = 30;
 /// имён; вытеснение — самое свежеистекающее (см. [`DnsCache::put`]).
 pub const MAX_ENTRIES: usize = 4096;
 
+/// AUD-T2-22 (DNS-04 stale; D-26 внутреннее решение): окно STALE —
+/// срок, в котором ИСТЕКШАЯ запись ещё может быть выдана как stale
+/// при провале обновления. Эталон выдаёт ЛЮБУЮ истёкшую запись с
+/// TTL 1 + фоновое обновление (mihomo `dns/resolver.go:170-180`);
+/// синхронный слой Aeris выдаёт stale ТОЛЬКО в окне (док
+/// [`DnsCache::get_stale`]: «никогда не выдавать молча произвольно
+/// старые данные»). 30 с — компромисс между живучестью при мёртвом
+/// апстриме и свежестью выданных данных.
+pub const STALE_WINDOW_SECS: u64 = 30;
+
+/// AUD-T2-22 (DNS-04 prefetch; D-26 внутреннее решение): окно
+/// PREFETCH — остаток жизни СВЕЖЕЙ записи, ниже которого доступ
+/// запускает синхронное обновление ПЕРЕД выдачей (синхронный
+/// аналог фонового обновления эталона: эталон обновляет после
+/// истечения, синхронный слой — на доступе). 10 с — короткий
+/// горизонт: здоровая запись не перерезачивается слишком рано.
+pub const PREFETCH_WINDOW_SECS: u64 = 10;
+
 #[derive(Clone, Debug)]
 struct Entry {
     resp: DnsResponse,
@@ -207,6 +225,18 @@ impl DnsCache {
         self.map.retain(|_, e| now < e.expires_at);
         before - self.map.len()
     }
+
+    /// AUD-T2-22 (DNS-04 «очистка» + паритет флеш-поверхностей эталона
+    /// — `hub/route/cache.go:11-30`: `/dns/flush` = полная очистка
+    /// кэша): ПОЛНАЯ очистка кэша (НЕ только истёкшее — TTL-чистка
+    /// остаётся у [`DnsCache::purge_expired`]). Возвращает число
+    /// удалённых записей. Потребители — поверхности слота/пайплайна
+    /// (раздельные вызовы: кэш и таблица fake-IP не пересекаются).
+    pub fn clear(&mut self) -> usize {
+        let before = self.map.len();
+        self.map.clear();
+        before
+    }
 }
 
 #[cfg(test)]
@@ -322,6 +352,20 @@ mod tests {
         c.advance(Duration::from_secs(11));
         assert_eq!(c.purge_expired(), 1);
         assert_eq!(c.len(), 1);
+    }
+
+    #[test]
+    fn clear_wipes_fresh_and_expired_alike() {
+        // AUD-T2-22 (паритет `/dns/flush` — hub/route/cache.go:28-30):
+        // полная очистка — СВЕЖИЕ записи не выживают (в отличие от
+        // TTL-чистки `purge_expired`).
+        let mut c = DnsCache::new();
+        c.put("f.example", Qtype::A, resp(0, vec![600]));
+        c.put("e.example", Qtype::A, resp(0, vec![10]));
+        c.advance(Duration::from_secs(11));
+        assert_eq!(c.clear(), 2, "обе записи удалены (свежая + истёкшая)");
+        assert!(c.is_empty());
+        assert_eq!(c.clear(), 0, "повторный флеш пуст");
     }
 
     // ----- AUD-T2-09 / AUD-T2-27: TTL на выдаче + ограниченный размер -----

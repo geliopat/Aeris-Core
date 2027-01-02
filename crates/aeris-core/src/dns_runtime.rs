@@ -922,6 +922,30 @@ impl DnsRelaySlot {
             .purge_expired_fake_ips()
     }
 
+    /// AUD-T2-22 (DNS-04 «независимая очистка» + паритет флеш-
+    /// эндпоинтов эталона — `hub/route/cache.go:11-30`): ПОЛНЫЙ
+    /// флеш кэша ответов (зеркало [`Self::purge_cache`] — та чистит
+    /// ТОЛЬКО истёкшее; паритет `/dns/flush`).
+    pub fn flush_cache(&self) -> usize {
+        self.inner
+            .lock()
+            .expect("the dns relay slot lock")
+            .resolver_mut()
+            .resolver()
+            .flush_cache()
+    }
+
+    /// AUD-T2-22: ПОЛНЫЙ флеш таблицы fake-IP (зеркало
+    /// [`Self::purge_fake_ips`] — паритет `/fakeip/flush`).
+    pub fn flush_fake_ips(&self) -> usize {
+        self.inner
+            .lock()
+            .expect("the dns relay slot lock")
+            .resolver_mut()
+            .resolver()
+            .flush_fake_ips()
+    }
+
     /// The fake-ip engine attach (делегат
     /// [`PolicyRelayResolver::set_fake_ip_engine`] — тестовая/
     /// диагностическая поверхность: короткая TTL-политика).

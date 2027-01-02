@@ -54,7 +54,7 @@ pub use quic_sniff::{INITIAL_SALT, QuicInitialInfo, QuicSniffError, sniff_quic_i
 pub use rebind::{RebindGuard, guard_response, is_private_addr};
 pub use system::{SYSTEM_DNS_FLUSH_TIME, SystemResolver};
 
-pub use cache::{DnsCache, NEGATIVE_TTL_SECS};
+pub use cache::{DnsCache, NEGATIVE_TTL_SECS, PREFETCH_WINDOW_SECS, STALE_WINDOW_SECS};
 pub use client::{DnsClient, DnsResolveError, build_client};
 pub use dnssec::{
     ChainValidator, ChainVerdict, DnsKey, DnssecFetchError, DnssecFetcher, DnssecStatus, RawRecord,

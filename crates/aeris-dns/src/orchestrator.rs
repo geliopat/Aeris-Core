@@ -13,9 +13,10 @@
 
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::bootstrap::{BootstrapError, BootstrapResolver};
-use crate::cache::DnsCache;
+use crate::cache::{DnsCache, PREFETCH_WINDOW_SECS, STALE_WINDOW_SECS};
 use crate::dhcp::DhcpResolver;
 use crate::dnssec::{ChainVerdict, DnssecFetchError, DnssecFetcher, Sections};
 use crate::hosts_file::HostsFile;
@@ -388,6 +389,23 @@ impl OrchestratedResolver {
             .map_or(0, |engine| engine.purge_expired())
     }
 
+    /// AUD-T2-22 (DNS-04 «независимая очистка» + паритет флеш-
+    /// эндпоинтов эталона — `hub/route/cache.go:11-30`): ПОЛНЫЙ
+    /// флеш кэша ответов (зеркало [`Self::purge_expired_cache`] —
+    /// та чистит ТОЛЬКО истёкшее; эталонный `/dns/flush` стирает
+    /// всё). Потребители — поверхности слота/пайплайна (раздельные
+    /// вызовы: кэш и таблица fake-IP не пересекаются).
+    pub fn flush_cache(&mut self) -> usize {
+        self.cache.clear()
+    }
+
+    /// AUD-T2-22: ПОЛНЫЙ флеш таблицы fake-IP (зеркало
+    /// [`Self::purge_expired_fake_ips`] — паритет `/fakeip/flush`,
+    /// `hub/route/cache.go:13,18-24`).
+    pub fn flush_fake_ips(&mut self) -> usize {
+        self.fakeip.as_mut().map_or(0, |engine| engine.clear())
+    }
+
     /// The DNSSEC gate state (observability hook — the stage-11
     /// factory wiring report surface; mirrors the DnsCache len/is_empty
     /// test-hook precedent).
@@ -431,22 +449,62 @@ impl OrchestratedResolver {
                 "hosts plan already handled".into(),
             ));
         };
-        // Cache-first (audit DNS-CACHE-2 / DNS-04): serve a fresh cached
-        // answer before touching the network. Semantics decision (this
-        // synchronous layer serves fresh entries only — stale-window and
-        // prefetch hints stay available to an async consumer, stage 11):
-        // - plans carrying an `rcode://` endpoint SKIP the cache: a
-        //   blocking policy must never be shadowed by a cached real
-        //   answer from an earlier plan for the same name;
-        // - entries are only ever written by verified network answers
-        //   (see `accept_response`), so cache hits inherit the
-        //   DNS-SEC-1 guarantees of their write.
+        // Cache-first (audit DNS-CACHE-2 / DNS-04 + AUD-T2-22
+        // проводка): ответ кэша выдаётся ПЕРЕД сетью. AUD-T2-22
+        // (свойства DNS-04 в синхронной семантике — D-26):
+        // - свежая запись с остатком БОЛЬШЕ окна prefetch → выдаётся
+        //   сразу (быстрый путь прежний);
+        // - свежая запись В окне prefetch → синхронное обновление
+        //   перед выдачей; при провале выдаётся существующая
+        //   (свойство prefetch: околоистекающая запись обновляется
+        //   на доступе, а не после истечения);
+        // - истёкшая запись В окне stale → обновление; при провале
+        //   выдаётся stale (TTL 0 — AUD-T2-09); эталон выдаёт stale
+        //   НЕМЕДЛЕННО + фоновое обновление (resolver.go:170-180) —
+        //   у синхронного слоя потоков НЕТ, обновление
+        //   синхронное (документированная дивергенция);
+        // - планы с `rcode://`-эндпоинтом кэш ПРОПУСКАЮТ: блокирующая
+        //   политика не должна затеняться кэшированным реальным
+        //   ответом раннего плана того же имени;
+        // - записи пишутся ТОЛЬКО верифицированными сетевыми ответами
+        //   (см. `accept_response`) — кэш-хиты наследуют гарантии
+        //   DNS-SEC-1 своей записи.
+        //
+        // Coalescing (AUD-T2-22 — эталонный singleflight
+        // resolver.go:223): эталон объединяет одинаковые КОНКУРЕНТНЫЕ
+        // запросы в один uplink-фетч. Архитектура Aeris сохраняет
+        // свойство СТРУКТУРНО, без таблицы singleflight: резолвер
+        // берёт `&mut self` (сериализация на уровне типов — два
+        // вызывающих одновременно внутри НЕ могут), прод-потребители
+        // оборачивают инстанс замком слота (DnsRelaySlot — живой
+        // объём однопоточен), а cache-first обслуживает второй и
+        // последующие запросы одинакового всплеска из кэша после
+        // завершения первого фетча (один uplink-фетч на всплеск).
         let policy_shortcircuit = endpoints
             .iter()
             .chain(fallback)
             .any(|ep| matches!(ep.kind, EndpointKind::Rcode(_)));
-        if !policy_shortcircuit && let Some(hit) = self.cache.get(name, qtype) {
-            return Ok(hit);
+        // Ответ, выдаваемый при ПРОВАЛЕ обновления (prefetch —
+        // существующая свежая запись; stale — устаревшее значение).
+        // `None` — промах / истечение вне окна: обычный вердикт фетча.
+        let mut refresh_fallback: Option<DnsResponse> = None;
+        if !policy_shortcircuit {
+            let (fresh, stale) =
+                self.cache
+                    .get_stale(name, qtype, Duration::from_secs(STALE_WINDOW_SECS));
+            if let Some(hit) = fresh {
+                let near_expiry = self.cache.needs_prefetch(
+                    name,
+                    qtype,
+                    Duration::from_secs(PREFETCH_WINDOW_SECS),
+                );
+                if !near_expiry {
+                    return Ok(hit);
+                }
+                refresh_fallback = Some(hit);
+            } else {
+                refresh_fallback = stale;
+            }
         }
         let mut errors = Vec::new();
 
@@ -476,6 +534,12 @@ impl OrchestratedResolver {
             // Провал фолбэка ПОСЛЕ триггера — честный отказ (паритет:
             // ошибка фолбэка замещает основной ответ —
             // resolver.go:340-341; основной ответ НЕ тихо сохраняется).
+            // AUD-T2-22: если обновление шло при наличии
+            // существующего ответа (prefetch/stale) — выдаётся он
+            // (живучесть DNS-04 при мёртвом апстриме).
+            if let Some(hit) = refresh_fallback {
+                return Ok(hit);
+            }
             return Err(OrchestratorError::AllEndpointsFailed(errors.join("; ")));
         }
         // Fallback chain (на провал основной — паритет
@@ -485,6 +549,11 @@ impl OrchestratedResolver {
             && let Some(resp) = self.try_chain(fallback, name, qtype, &mut errors)
         {
             return Ok(resp);
+        }
+        // AUD-T2-22: живучесть DNS-04 — провал цепи при обновлении
+        // существующего ответа (prefetch/stale) выдаёт его.
+        if let Some(hit) = refresh_fallback {
+            return Ok(hit);
         }
         Err(OrchestratorError::AllEndpointsFailed(errors.join("; ")))
     }
@@ -1601,6 +1670,162 @@ mod tests {
             assert_eq!(&raw[..4], b"RESP");
             let text = server.join().expect("join");
             assert!(text.starts_with(expected), "{text}");
+        }
+    }
+
+    // ---- AUD-T2-22: проводка stale/prefetch (DNS-04) ----------------
+
+    /// Разобранный A-ответ для засевки кэша (TTL — секунды).
+    fn cached_a(name: &str, ttl: u32) -> DnsResponse {
+        DnsResponse {
+            id: 0x3344,
+            rcode: 0,
+            truncated: false,
+            answers: vec![wire::Record {
+                name: name.to_owned(),
+                qtype: Qtype::A,
+                ttl,
+                data: wire::RecordData::A(std::net::Ipv4Addr::new(93, 184, 216, 34)),
+            }],
+        }
+    }
+
+    /// Одноразовый UDP DNS-респондер (офлайн loopback): один запрос
+    /// — полный A-ответ 93.184.216.34 (TTL 60); ID + вопрос эхо
+    /// (гейты оркестратора).
+    fn udp_responder() -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let addr = sock.local_addr().expect("addr");
+        let handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            // Конец секции вопроса: скан меток до root.
+            if let Ok((n, peer)) = sock.recv_from(&mut buf)
+                && n >= 12
+            {
+                let mut pos = 12usize;
+                while pos < n && buf[pos] != 0 {
+                    pos += 1 + (buf[pos] & 0x3F) as usize;
+                }
+                pos += 1; // root
+                let mut resp = buf[..pos + 4].to_vec(); // заголовок + вопрос-эхо
+                resp[2] = 0x81; // QR | RD, без TC
+                resp[3] = 0x80; // RA, rcode 0
+                resp[4..6].copy_from_slice(&[0x00, 0x01]); // QDCOUNT
+                resp[6..8].copy_from_slice(&[0x00, 0x01]); // ANCOUNT
+                resp[8..10].copy_from_slice(&[0x00, 0x00]); // NSCOUNT
+                resp[10..12].copy_from_slice(&[0x00, 0x00]); // ARCOUNT
+                // Ответ: указатель на offset 12, тип A, класс IN, TTL 60.
+                resp.extend_from_slice(&[0xC0, 0x0C]);
+                resp.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+                resp.extend_from_slice(&60u32.to_be_bytes());
+                resp.extend_from_slice(&4u16.to_be_bytes());
+                resp.extend_from_slice(&[93, 184, 216, 34]);
+                let _ = sock.send_to(&resp, peer);
+            }
+        });
+        (addr, handle)
+    }
+
+    #[test]
+    fn stale_hit_survives_a_dead_upstream() {
+        // DNS-04 stale: истёкшая В окне запись выдаётся при провале
+        // обновления (TTL 0 — AUD-T2-09). Пустая цепь — детерминированный
+        // мёртвый апстрим (try_chain отказывает мгновенно, БЕЗ I/O —
+        // механизм провала неважен проводке кэша).
+        let mut res = dead_resolver();
+        res.cache
+            .put("stale.example", Qtype::A, cached_a("stale.example", 60));
+        res.cache.advance(Duration::from_secs(70)); // истекла 10 с назад (≤ 30)
+        let plan = ResolutionPlan::Chain(vec![], vec![], FallbackPolicy::Never);
+        let resp = res
+            .resolve(&plan, "stale.example", Qtype::A)
+            .expect("stale served");
+        assert_eq!(resp.rcode, 0);
+        assert_eq!(resp.answers[0].ttl, 0, "stale не заявляет срок жизни");
+        match &resp.answers[0].data {
+            RecordData::A(ip) => {
+                assert_eq!(*ip, std::net::Ipv4Addr::new(93, 184, 216, 34))
+            }
+            other => panic!("expected an A record: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn prefetch_hit_serves_the_existing_entry_when_refresh_fails() {
+        // DNS-04 prefetch: остаток ниже окна — обновление перед
+        // выдачей; при провале выдаётся существующая запись (TTL —
+        // остаток жизни, AUD-T2-09).
+        let mut res = dead_resolver();
+        res.cache
+            .put("pre.example", Qtype::A, cached_a("pre.example", 60));
+        res.cache.advance(Duration::from_secs(55)); // остаток ~5 с (< 10)
+        let plan = ResolutionPlan::Chain(vec![], vec![], FallbackPolicy::Never);
+        let resp = res
+            .resolve(&plan, "pre.example", Qtype::A)
+            .expect("existing served");
+        let ttl = resp.answers[0].ttl;
+        assert!(ttl > 0 && ttl <= 5, "остаток жизни едет: {ttl}");
+    }
+
+    #[test]
+    fn expired_beyond_the_window_fails_honestly() {
+        // Истечение ВНЕ окна stale — НЕ stale: честный отказ (молчливой
+        // выдаче произвольно старых данных нет — док `get_stale`).
+        let mut res = dead_resolver();
+        res.cache
+            .put("old.example", Qtype::A, cached_a("old.example", 60));
+        res.cache.advance(Duration::from_secs(100)); // истекла 40 с назад (> 30)
+        let plan = ResolutionPlan::Chain(vec![], vec![], FallbackPolicy::Never);
+        let err = res
+            .resolve(&plan, "old.example", Qtype::A)
+            .expect_err("fail closed");
+        assert!(matches!(err, OrchestratorError::AllEndpointsFailed(_)));
+    }
+
+    #[test]
+    fn fresh_fast_path_never_touches_the_network() {
+        // Свежая запись с остатком ВЫШЕ окна prefetch — выдаётся
+        // сразу (мёртвая пустая цепь доказывает: обновления на
+        // быстром пути НЕТ).
+        let mut res = dead_resolver();
+        res.cache
+            .put("fast.example", Qtype::A, cached_a("fast.example", 60));
+        let plan = ResolutionPlan::Chain(vec![], vec![], FallbackPolicy::Never);
+        let resp = res
+            .resolve(&plan, "fast.example", Qtype::A)
+            .expect("fresh served");
+        assert!(resp.answers[0].ttl > 0 && resp.answers[0].ttl <= 60);
+    }
+
+    #[test]
+    fn prefetch_refresh_success_serves_the_fresh_answer() {
+        // Prefetch с ЖИВЫМ апстримом (loopback UDP-респондер):
+        // выдаётся ответ обновления — свежий результат фетча (TTL
+        // респондера 60), а не зажатая существующая запись.
+        let (addr, responder) = udp_responder();
+        let mut res = dead_resolver();
+        res.cache
+            .put("dual.example", Qtype::A, cached_a("dual.example", 60));
+        res.cache.advance(Duration::from_secs(55)); // остаток ниже окна
+        let ep = ResolverEndpoint {
+            kind: EndpointKind::Plain,
+            host: "127.0.0.1".to_owned(),
+            port: Some(addr.port()),
+            path: None,
+            group: None,
+            params: Default::default(),
+        };
+        let plan = ResolutionPlan::Chain(vec![ep], vec![], FallbackPolicy::Never);
+        let resp = res
+            .resolve(&plan, "dual.example", Qtype::A)
+            .expect("refreshed answer");
+        responder.join().expect("responder");
+        assert_eq!(resp.answers[0].ttl, 60, "свежий фетч, не остаток");
+        match &resp.answers[0].data {
+            RecordData::A(ip) => {
+                assert_eq!(*ip, std::net::Ipv4Addr::new(93, 184, 216, 34))
+            }
+            other => panic!("expected an A record: {other:?}"),
         }
     }
 

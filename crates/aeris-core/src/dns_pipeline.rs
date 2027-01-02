@@ -378,6 +378,21 @@ pub fn purge_fake_ip_table(relay: &DnsRelaySlot) -> usize {
     relay.purge_fake_ips()
 }
 
+/// AUD-T2-22 (DNS-04 «очистка» + паритет флеш-эндпоинтов эталона —
+/// `hub/route/cache.go:11-30`): ПОЛНЫЙ флеш кэша ответов (зеркало
+/// [`purge_dns_cache`] — та чистит ТОЛЬКО истёкшее; паритет
+/// `/dns/flush`).
+pub fn flush_dns_cache(relay: &DnsRelaySlot) -> usize {
+    relay.flush_cache()
+}
+
+/// AUD-T2-22: ПОЛНЫЙ флеш таблицы fake-IP (зеркало
+/// [`flush_dns_cache`] — паритет `/fakeip/flush`; раздельные
+/// хранилища, раздельные вызовы).
+pub fn flush_fake_ip_table(relay: &DnsRelaySlot) -> usize {
+    relay.flush_fake_ips()
+}
+
 // ---------------------------------------------------------------------------
 // the composition binding
 // ---------------------------------------------------------------------------

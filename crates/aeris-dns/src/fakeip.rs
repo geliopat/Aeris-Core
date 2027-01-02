@@ -216,6 +216,19 @@ impl FakeIpEngine {
         });
         before - self.by_name.len()
     }
+
+    /// AUD-T2-22 (DNS-04 «очистка» + паритет `/fakeip/flush` —
+    /// `hub/route/cache.go:13,18-24`): ПОЛНАЯ очистка таблицы
+    /// привязок (ОБЕ стороны: name→ip и ip→name — обратный поиск не
+    /// переживает привязку). TTL-чистка остаётся у
+    /// [`FakeIpEngine::purge_expired`]. Возвращает число удалённых
+    /// привязок.
+    pub fn clear(&mut self) -> usize {
+        let before = self.by_name.len();
+        self.by_name.clear();
+        self.by_ip.clear();
+        before
+    }
 }
 
 #[cfg(test)]
@@ -399,5 +412,21 @@ mod tests {
         }
         // Reverse-таблица честна: слот перешёл d.test.
         assert_eq!(e.reverse(IpAddr::V4(a4)).as_deref(), Some("d.test"));
+    }
+
+    #[test]
+    fn clear_wipes_both_directions() {
+        // AUD-T2-22 (паритет `/fakeip/flush` —
+        // hub/route/cache.go:13,18-24): полная очистка — ОБЕ
+        // стороны (name→ip И ip→name); после флеша слоты пула
+        // свободны (перераспределение честна).
+        let mut e = engine(&[]);
+        let a = e.allocate("a.test").expect("first");
+        let b = e.allocate("b.test").expect("second");
+        assert_eq!(e.clear(), 2);
+        assert_eq!(e.reverse(IpAddr::V4(a)), None, "обратная сторона стёрта");
+        assert_eq!(e.reverse(IpAddr::V4(b)), None);
+        // Слоты освобождены: имя аллоцируется заново.
+        assert!(e.allocate("a.test").is_some());
     }
 }
