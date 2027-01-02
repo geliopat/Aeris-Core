@@ -238,8 +238,18 @@ where
     if status != 101 {
         return Err(Error::UnexpectedStatus(status));
     }
+    // AUD-T3B-07: `Connection` — ТОЧНОЕ совпадение
+    // (регистронезависимое), НЕ подстрока: `NotUpgrade`
+    // содержит «upgrade» — проверка ПОДСТРОКИ пропускала бы
+    // 101-ответ БЕЗ корректного переключения (клиент начал бы
+    // обмен поверх не-апгрейд-согласования). Паритет mihomo @
+    // transport/vmess/websocket.go:453-454,466-467
+    // (`strings.EqualFold(..., "upgrade")`); RFC 6455 §4.1 п.2.
+    // СтРОЖЕ RFC-токен-правила для списков («keep-alive,
+    // Upgrade» — mihomo отклоняет; эталон — функциональный
+    // референс, AGENTS §2).
     let connection = find_header(&headers, "connection").unwrap_or_default();
-    if !connection.to_ascii_lowercase().contains("upgrade") {
+    if !connection.eq_ignore_ascii_case("upgrade") {
         return Err(Error::BadUpgradeHeaders("Connection != upgrade"));
     }
     let upgrade = find_header(&headers, "upgrade").unwrap_or_default();
@@ -683,6 +693,69 @@ mod tests {
             write_upgrade_request(&mut sink, &opts).await,
             Err(Error::InvalidHeader("key"))
         ));
+    }
+
+    /// AUD-T3B-07 регрессия: `Connection: NotUpgrade` в 101-ответе —
+    /// ОТКЛОНЯЕТСЯ (токена «upgrade» в значении нет; проверка
+    /// ПОДСТРОКИ прежде пропускала такой ответ — клиент мог начать
+    /// обмен без корректного переключения). Паритет mihomo
+    /// `strings.EqualFold` @ transport/vmess/websocket.go:453-454,
+    /// 466-467; RFC 6455 §4.1 п.2.
+    #[tokio::test]
+    async fn connection_not_upgrade_is_rejected() {
+        let response = b"HTTP/1.1 101 Switching Protocols\r\n\
+                        Connection: NotUpgrade\r\n\
+                        Upgrade: websocket\r\n\
+                        \r\n";
+        let (mut writer, mut reader) = tokio::io::duplex(256);
+        writer.write_all(response).await.expect("write");
+        drop(writer);
+        let opts = UpgradeOptions::default();
+        // v2ray-http-upgrade форма: accept-валидация пропускается.
+        let err = read_upgrade_response(&mut reader, &opts, None)
+            .await
+            .expect_err("NotUpgrade без токена upgrade — отказ");
+        assert!(matches!(err, Error::BadUpgradeHeaders(_)), "{err:?}");
+    }
+
+    /// AUD-T3B-07: валидные формы `Connection` принимаются — точное
+    /// совпадение регистронезависимо («Upgrade»/«upgrade»);
+    /// MULTI-TOKEN список («keep-alive, Upgrade») — ОТКЛОНЯЕТСЯ
+    /// (СТРОЖЕ RFC-токен-правила; паритет mihomo `EqualFold` —
+    /// функциональный референс).
+    #[tokio::test]
+    async fn connection_exact_match_accepted() {
+        for value in ["Upgrade", "upgrade", "UPGRADE"] {
+            let response = format!(
+                "HTTP/1.1 101 Switching Protocols\r\n\
+                 Connection: {value}\r\n\
+                 Upgrade: websocket\r\n\
+                 \r\n"
+            );
+            let (mut writer, mut reader) = tokio::io::duplex(256);
+            writer.write_all(response.as_bytes()).await.expect("write");
+            drop(writer);
+            let leftover = read_upgrade_response(&mut reader, &UpgradeOptions::default(), None)
+                .await
+                .unwrap_or_else(|e| panic!("Connection: {value} должен приниматься: {e:?}"));
+            assert!(leftover.is_empty());
+        }
+        // MULTI-TOKEN — отказ (mihomo-паритет).
+        let (mut writer, mut reader) = tokio::io::duplex(256);
+        writer
+            .write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\n\
+                  Connection: keep-alive, Upgrade\r\n\
+                  Upgrade: websocket\r\n\
+                  \r\n",
+            )
+            .await
+            .expect("write");
+        drop(writer);
+        let err = read_upgrade_response(&mut reader, &UpgradeOptions::default(), None)
+            .await
+            .expect_err("multi-token Connection — отказ (mihomo-паритет)");
+        assert!(matches!(err, Error::BadUpgradeHeaders(_)), "{err:?}");
     }
 
     // --- mock стримов ---
