@@ -19,13 +19,13 @@
 //!
 //! * **Connect** — [`connect_anytls`] resolves the node server and calls
 //!   the crate `connect` (spawns the pool supervisor; NO network I/O —
-//!   TCP+TLS+auth happen at the first stream creation).
-//!   Documented deviation from the hy2/tuic slices: the crate client is
-//!   bound to ONE `server_addr` for its lifetime (lazy pool), so
-//!   cross-address iteration is impossible without a probe dial — the
-//!   FIRST resolved address is used (resolver order). Transport errors
-//!   surface at the first [`connect_anytls_tcp`] instead (mapped,
-//!   authoritative).
+//!   TCP+TLS+auth happen at the first stream creation). AUD-T3A-08:
+//!   клиент получает ВСЕ разрешённые адреса (порядок резолвера), и
+//!   каждая попытка сессии итерирует их SERIAL-но (паритет mihomo
+//!   `serialDialContext` @ `dialer.go:358-370`) — прежнее
+//!   «привязка к ОДНОМУ адресу» (отклонение от hy2/tuic) СНЯТО.
+//!   Transport errors surface at the first [`connect_anytls_tcp`]
+//!   instead (mapped, authoritative).
 //! * **TCP tunnel** — [`connect_anytls_tcp`] = connect + `create_stream`
 //!   (SYN/SYN-ACK handshake → multiplexed session from the pool), wrapped
 //!   in [`AnytlsTcpTunnel`]. The client owns the pool and MUST outlive
@@ -469,10 +469,10 @@ fn reject_unsupported(
 ///
 /// The crate `connect` performs NO network I/O (lazy pool: TCP+TLS+auth
 /// happen at the first stream creation), so errors here are config-class
-/// only. Documented deviation from the hy2/tuic slices: the client is
-/// bound to ONE server address — the FIRST resolved address is used
-/// (resolver order); cross-address iteration is impossible without a
-/// probe dial (module docs).
+/// only. AUD-T3A-08: клиент получает ВСЕ разрешённые адреса (порядок
+/// резолвера); каждая попытка сессии итерирует их SERIAL-но (паритет
+/// mihomo `serialDialContext`) — прежнее «привязка к ОДНОМУ адресу»
+/// СНЯТО (модуль-док).
 pub async fn connect_anytls(
     spec: &AnytlsNodeSpec,
     tls: Arc<ClientConfig>,
@@ -482,17 +482,15 @@ pub async fn connect_anytls(
     // C7 12-40c: фильтр семейств резолва (`ip-version`); QUIC-привязка
     // интерфейса — документированный разрыв C7. M-16г: шов нодного
     // резолвера (профиль `connect_node` — прецедент `trojan.rs`);
-    // клиент привязан к ОДНОМУ адресу: шов влияет на ВЫБОР адреса
-    // (первый в порядке резолвера), кросс-адресная итерация —
-    // документированное отклонение (модуль-док выше).
+    // AUD-T3A-08: шов влияет на СПИСОК адресов целиком — клиент
+    // итерирует адреса SERIAL-но (паритет dialer'а).
     let addrs =
         crate::resolve_server_with(&spec.server, spec.port, spec.dial.ip_version, node_resolver)
             .await?;
-    let addr = addrs
-        .first()
-        .copied()
-        .ok_or(ConnectError::Resolve(std::io::ErrorKind::NotFound))?;
-    aeris_anytls::connect(addr, tls, &opts)
+    if addrs.is_empty() {
+        return Err(ConnectError::Resolve(std::io::ErrorKind::NotFound));
+    }
+    aeris_anytls::connect(addrs, tls, &opts)
         .await
         .map_err(ConnectError::Anytls)
 }

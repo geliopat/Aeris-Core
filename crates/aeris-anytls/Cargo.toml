@@ -29,6 +29,10 @@ md5 = "=0.7.0"
 aws-lc-rs = { version = "=1.20.0", features = ["aws-lc-sys"] }
 
 [dev-dependencies]
+# Из-под-палки (сертификаты для офлайн-теста SERIAL-итерации адресов,
+# AUD-T3A-08): пин КАК у aeris-connect (rcgen уже в lock-графе
+# workspace — ноль новых внешних узлов, DEPENDENCY-POLICY).
+rcgen = "=0.14.12"
 # tokio: макрос #[tokio::test] + multi-thread рантайм для интероп-тестов
 # (прецедент среза C/D/E).
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "net"] }

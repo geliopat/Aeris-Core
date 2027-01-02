@@ -24,6 +24,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "md5",
+ "rcgen",
  "rustls",
  "serde",
  "serde_json",

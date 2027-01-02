@@ -37,12 +37,12 @@ use std::time::Instant;
 
 use tokio::sync::mpsc;
 
-use crate::Result;
 use crate::addr::{Address, FamilyScheme};
 use crate::config::ConnectOptions;
 use crate::padding::PaddingScheme;
 use crate::session::{AnytlsStream, ClientEvent, Session};
 use crate::uot::UdpStream;
+use crate::{Error, ErrorKind, Result};
 
 /// Состояние реестра сессий (один мьютекс — все мутации сериализованы;
 /// вложенных блокировок реестра нет).
@@ -65,7 +65,10 @@ pub(crate) fn empty_state() -> ClientState {
 
 /// Разделяемое состояние клиента.
 pub(crate) struct ClientInner {
-    pub(crate) server_addr: SocketAddr,
+    /// Предразрешённые адреса сервера в порядке резолвера (AUD-T3A-08:
+    /// SERIAL-итерация при каждой попытке сессии — паритет
+    /// mihomo `serialDialContext`; непустой — гейт [`crate::connect`]).
+    pub(crate) server_addrs: Vec<SocketAddr>,
     pub(crate) tls: rustls::ClientConfig,
     pub(crate) opts: ConnectOptions,
     /// `sha256(password)` — на wire после TLS-хендшейка (mihomo
@@ -232,7 +235,21 @@ impl AnytlsClient {
     }
 
     /// Сессия из пула (самая новая idle) или новая.
+    ///
+    /// AUD-T3A-07: паритет mihomo `session/client.go:64-69` —
+    /// `CreateStream` ПЕРВЫМ утверждением проверяет `c.die.Done()` →
+    /// `io.ErrClosedPipe`; Aeris зеркалит [`ErrorKind::Closed`]
+    /// (семантика собственного закрытия — прецедент session.rs:
+    /// «IsClosed → ErrClosedPipe»). Без гейта `create_stream` /
+    /// `create_udp_stream` после [`AnytlsClient::close`] открывали бы
+    /// НОВУЮ сессию без фонового обработчика пула (супервайзер-таск
+    /// уже abort'нут): утечка TLS-соединения без супервизии/очистки.
     async fn acquire_session(&self) -> Result<Arc<Session>> {
+        // AUD-T3A-07: клиент закрыт → отказ ДО пула/диала (первое
+        // утверждение пути — порядок эталона).
+        if self.inner.die.load(Ordering::Acquire) {
+            return Err(Error::new(ErrorKind::Closed, "client closed"));
+        }
         // 1. Idle: первый элемент = самая новая сессия (mihomo
         //    getIdleSession). Мёртвая — следующий ключ / создать.
         loop {
@@ -291,7 +308,7 @@ impl Drop for AnytlsClient {
 impl std::fmt::Debug for AnytlsClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AnytlsClient")
-            .field("server", &self.inner.server_addr)
+            .field("server_addrs", &self.inner.server_addrs)
             .field("sessions", &self.session_count())
             .field("idle_sessions", &self.idle_session_count())
             .finish()
@@ -324,5 +341,111 @@ pub(crate) async fn idle_cleanup_task(inner: Arc<ClientInner>) {
             break;
         }
         inner.idle_cleanup();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// AUD-T3A-07: test-only верификатор (паттерн зонда
+    /// `anytls_stand_probe.rs`) — TLS в тесте НЕДОСТИЖИМ: гейт `die`
+    /// есть первое утверждение пути до диала.
+    #[derive(Debug)]
+    struct AcceptAll;
+
+    impl rustls::client::danger::ServerCertVerifier for AcceptAll {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &rustls::pki_types::CertificateDer<'_>,
+            _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+            _server_name: &rustls::pki_types::ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: rustls::pki_types::UnixTime,
+        ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error>
+        {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls::pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+        {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls::pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+        {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            // Паттерн зонда `anytls_stand_probe.rs`: список широк
+            // (верификатор принимает всё — схемы лишь предложения
+            // клиенту).
+            vec![
+                rustls::SignatureScheme::RSA_PSS_SHA256,
+                rustls::SignatureScheme::RSA_PSS_SHA384,
+                rustls::SignatureScheme::RSA_PSS_SHA512,
+                rustls::SignatureScheme::RSA_PKCS1_SHA256,
+                rustls::SignatureScheme::RSA_PKCS1_SHA384,
+                rustls::SignatureScheme::RSA_PKCS1_SHA512,
+                rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+                rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
+                rustls::SignatureScheme::ED25519,
+            ]
+        }
+    }
+
+    fn tls_config() -> rustls::ClientConfig {
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        // TEST-ONLY: принятие любой цепочки (см. AcceptAll).
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAll))
+        .with_no_client_auth()
+    }
+
+    /// AUD-T3A-07 регрессия: `create_stream` / `create_udp_stream`
+    /// после [`AnytlsClient::close`] отклоняются [`ErrorKind::Closed`]
+    /// (паритет mihomo `session/client.go:64-69`: `CreateStream` →
+    /// `io.ErrClosedPipe` по `c.die.Done()`), а НЕ открывают новую
+    /// сессию без фонового обработчика пула (супервайзер уже
+    /// abort'нут — утечка TLS-соединения без супервизии/очистки).
+    /// Сервер (127.0.0.1:9 — discard) НЕДОСТИЖИМ: гейт — первое
+    /// утверждение [`AnytlsClient::acquire_session`] до диала.
+    #[tokio::test]
+    async fn create_stream_after_close_is_rejected() {
+        let client = crate::connect::connect(
+            vec!["127.0.0.1:9".parse().expect("addr")],
+            Arc::new(tls_config()),
+            &ConnectOptions::new("anytls-test", "test-password").expect("опции"),
+        )
+        .await
+        .expect("клиент (сессии ленивы — диала нет)");
+        client.close();
+        let dest = Address::ipv4([198, 51, 100, 1], 443);
+        // TCP-туннель: отказ ДО пула/диала.
+        let err = client.create_stream(&dest).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Closed);
+        // UoT-ассоциация: тот же гейт (идёт через `create_stream`).
+        let err = client
+            .create_udp_stream(&Address::domain("example.com", 53).expect("домен"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Closed);
+        // Сессия не создана (реестр пуст) — утечки нет.
+        assert_eq!(client.session_count(), 0);
     }
 }
