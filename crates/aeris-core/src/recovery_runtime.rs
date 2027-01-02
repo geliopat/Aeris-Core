@@ -452,10 +452,13 @@ impl<'a> RecoveryStepRunner for LiveRecoveryRunner<'a> {
                 // (адреса — документированная дисциплина; маршруты —
                 // выравнивка 12-15). ЕДИНАЯ грамматика повторов —
                 // execute_recovery (вложенная — нейтрализована:
-                // attempts=1).
+                // attempts=1). AUD-T1-01: recovery — ПОВТОРНОЕ
+                // применение поверх уже живой конфигурации (идем-
+                //потентный ensure), частичный откат не требуется —
+                // нужна только диагностика отказа.
                 let mut ops = IphlpapiInterfaceOps;
                 apply_interface_config(&mut ops, &self.iface_plan, 1, Duration::ZERO, &mut |_| {})
-                    .map_err(|error| format!("the interface reapply: {error}"))
+                    .map_err(|failure| format!("the interface reapply: {}", failure.error))
             }
             RecoveryStep::ReapplyKillSwitch => {
                 // Граница (модуль-док «Граница ReapplyKillSwitch»):

@@ -213,24 +213,63 @@ fn config_exhausted(attempts: usize, last_reason: String) -> TunError {
     }
 }
 
+/// How far a tracked interface apply got (AUD-T1-01): the number of
+/// entries applied per reversible phase BEFORE the failure. The
+/// composition rolls back EXACTLY the applied prefix — a whole-plan
+/// teardown is NOT an option: the driver deletes are not idempotent
+/// (`delete_route` fails on a route that was never added — the
+/// iphlpapi discipline), so a whole-plan rollback would abort on the
+/// first never-applied entry and leave the applied ones behind.
+/// DNS/NLMTU have no progress field: they ride the adapter lifetime
+/// (no teardown operation — the module docs), so the rollback surface
+/// is exactly routes + addresses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InterfaceApplyProgress {
+    /// Addresses applied (the phase-1 prefix).
+    pub addresses_applied: usize,
+    /// Routes applied (the phase-2 prefix).
+    pub routes_applied: usize,
+}
+
+/// The failure of a tracked interface apply (AUD-T1-01): the typed
+/// exhaustion diagnostics PLUS the progress reached — the composition
+/// owns the partial rollback of the applied prefix (C.7d4c decision
+/// 5: the drivers never silently roll back; the caller decides the
+/// teardown of the partial application).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InterfaceApplyFailure {
+    /// The typed exhaustion diagnostics of the failed op.
+    pub error: TunError,
+    /// How far the apply got (the rollback targets exactly this prefix).
+    pub progress: InterfaceApplyProgress,
+}
+
 /// Apply the interface configuration plan (addresses → routes → DNS →
 /// NLMTU) through the injected operations, each through the retry
-/// policy (FACT D6-6). On exhaustion the typed diagnostics surface and
-/// the caller decides the teardown of the partial application (the
-/// drivers never silently roll back — the runtime composition owns the
-/// discipline, C.7d4c decision 5).
+/// policy (FACT D6-6). On exhaustion the typed diagnostics AND the
+/// progress reached surface: the caller decides the teardown of the
+/// partial application through [`teardown_interface_config_prefix`]
+/// (the drivers never silently roll back — the runtime composition
+/// owns the discipline, C.7d4c decision 5; AUD-T1-01: a failure after
+/// partially applied entries leaves those entries applied until the
+/// caller rolls back the prefix).
 pub fn apply_interface_config(
     ops: &mut impl InterfaceOps,
     plan: &InterfaceConfigPlan,
     attempts: usize,
     delay: Duration,
     scheduler: &mut impl FnMut(Duration),
-) -> Result<(), TunError> {
+) -> Result<(), InterfaceApplyFailure> {
+    // The progress rides every exit (AUD-T1-01): the failure arms
+    // carry the applied prefix for the partial rollback.
+    let mut progress = InterfaceApplyProgress::default();
     // Phase 1: the addresses (the interface needs them before the
     // routes can reference them).
     for address in &plan.addresses {
         let mut op = |_| ops.set_address(plan.if_index, address.addr, address.prefix_len);
-        with_retry_policy(attempts, delay, scheduler, &mut op, config_exhausted)?;
+        with_retry_policy(attempts, delay, scheduler, &mut op, config_exhausted)
+            .map_err(|error| InterfaceApplyFailure { error, progress })?;
+        progress.addresses_applied += 1;
     }
     // Phase 2: the routes (via the derived gateways).
     for route in &plan.routes {
@@ -243,18 +282,24 @@ pub fn apply_interface_config(
                 route.metric,
             )
         };
-        with_retry_policy(attempts, delay, scheduler, &mut op, config_exhausted)?;
+        with_retry_policy(attempts, delay, scheduler, &mut op, config_exhausted)
+            .map_err(|error| InterfaceApplyFailure { error, progress })?;
+        progress.routes_applied += 1;
     }
     // Phase 3: DNS (only when servers are present — the empty policy
-    // skips the call).
+    // skips the call). A DNS failure carries the same progress (the
+    // reversible surface is routes + addresses — the DNS phase itself
+    // has no teardown).
     if !plan.dns.is_empty() {
         let mut op = |_| ops.set_dns(plan.if_index, &plan.dns);
-        with_retry_policy(attempts, delay, scheduler, &mut op, config_exhausted)?;
+        with_retry_policy(attempts, delay, scheduler, &mut op, config_exhausted)
+            .map_err(|error| InterfaceApplyFailure { error, progress })?;
     }
     // Phase 4: NLMTU (only when present).
     if let Some(nlmtu) = plan.nlmtu {
         let mut op = |_| ops.set_nlmtu(plan.if_index, nlmtu);
-        with_retry_policy(attempts, delay, scheduler, &mut op, config_exhausted)?;
+        with_retry_policy(attempts, delay, scheduler, &mut op, config_exhausted)
+            .map_err(|error| InterfaceApplyFailure { error, progress })?;
     }
     Ok(())
 }
@@ -277,6 +322,39 @@ pub fn teardown_interface_config(
     }
     // The addresses in reverse.
     for address in plan.addresses.iter().rev() {
+        let mut op = |_| ops.delete_address(plan.if_index, address.addr, address.prefix_len);
+        with_retry_policy(attempts, delay, scheduler, &mut op, config_exhausted)?;
+    }
+    Ok(())
+}
+
+/// Teardown EXACTLY the applied prefix of the plan (AUD-T1-01 — the
+/// composition's partial rollback of a failed [`apply_interface_config`]):
+/// the first `progress.routes_applied` routes in reverse, then the
+/// first `progress.addresses_applied` addresses in reverse. Never
+/// touches entries the apply did not reach — the driver deletes are
+/// NOT idempotent (a never-added route delete would fail the whole
+/// rollback and strand the applied entries). Same retry grammar as
+/// [`teardown_interface_config`]; DNS/NLMTU ride the adapter lifetime
+/// (no teardown operation — the module docs).
+pub fn teardown_interface_config_prefix(
+    ops: &mut impl InterfaceOps,
+    plan: &InterfaceConfigPlan,
+    progress: InterfaceApplyProgress,
+    attempts: usize,
+    delay: Duration,
+    scheduler: &mut impl FnMut(Duration),
+) -> Result<(), TunError> {
+    // The routes in reverse (a route depends on its next-hop address).
+    // `take` clamps defensively (progress never exceeds the plan
+    // through the tracked apply — the counts ride the same loops).
+    for route in plan.routes.iter().take(progress.routes_applied).rev() {
+        let mut op =
+            |_| ops.delete_route(plan.if_index, route.dest, route.prefix_len, route.next_hop);
+        with_retry_policy(attempts, delay, scheduler, &mut op, config_exhausted)?;
+    }
+    // The addresses in reverse.
+    for address in plan.addresses.iter().take(progress.addresses_applied).rev() {
         let mut op = |_| ops.delete_address(plan.if_index, address.addr, address.prefix_len);
         with_retry_policy(attempts, delay, scheduler, &mut op, config_exhausted)?;
     }
@@ -694,20 +772,28 @@ mod tests {
         let mut ops = FakeOps::default();
         ops.scripted.push(("set_address".to_owned(), usize::MAX));
         let mut pause = DelayLog::default();
-        let err = apply_interface_config(&mut ops, &plan, 3, Duration::from_millis(10), &mut |d| {
-            pause.delays.push(d)
-        })
-        .expect_err("the policy exhausts");
-        match err {
+        let failure =
+            apply_interface_config(&mut ops, &plan, 3, Duration::from_millis(10), &mut |d| {
+                pause.delays.push(d)
+            })
+            .expect_err("the policy exhausts");
+        match &failure.error {
             TunError::ConfigRetryExhausted {
                 attempts,
                 last_reason,
             } => {
-                assert_eq!(attempts, 3);
+                assert_eq!(*attempts, 3);
                 assert!(last_reason.contains("set_address"), "{last_reason}");
             }
             other => panic!("unexpected error: {other:?}"),
         }
+        // AUD-T1-01: прогресс — ДО первого адреса (отказ на самой
+        // первой операции): откатывать нечего.
+        assert_eq!(
+            failure.progress,
+            InterfaceApplyProgress::default(),
+            "the failure arms carry the applied prefix"
+        );
         // The exhaustion waits attempts-1 times (no wait after the last).
         assert_eq!(pause.delays.len(), 2);
         // Only the failing op ran (the v6 address never started).
@@ -736,11 +822,119 @@ mod tests {
         })
         .expect_err("zero attempts fails closed");
         assert!(matches!(
-            err,
+            err.error,
             TunError::ConfigRetryExhausted { attempts: 0, .. }
         ));
         assert!(ops.calls.is_empty());
         assert!(pause.delays.is_empty());
+    }
+
+    // ----- AUD-T1-01: отслеживаемый прогресс + откат префикса -----
+
+    /// The failure arms carry the applied prefix: an exhaustion AFTER
+    /// applied entries reports exactly how far the apply got (the
+    /// composition rolls back that prefix — AUD-T1-01).
+    #[test]
+    fn tracked_apply_reports_the_progress_reached() {
+        let wiring = test_wiring();
+        let routes = test_routes();
+        let dns: Vec<IpAddr> = vec![];
+        let plan = build_interface_config_plan(&InterfaceConfigInput {
+            if_index: 7,
+            wiring: &wiring,
+            routes: &routes,
+            dns_servers: &dns,
+            nlmtu: Some(1400),
+            route_metric: 25,
+        });
+        let mut ops = FakeOps::default();
+        // Fail EVERY route attempt (the address phase completes).
+        ops.scripted.push((
+            "add_route 7 0.0.0.0/0 via 10.0.0.2 metric 25".to_owned(),
+            usize::MAX,
+        ));
+        let failure = apply_interface_config(&mut ops, &plan, 2, Duration::ZERO, &mut |_| {})
+            .expect_err("the route policy exhausts");
+        // Прогресс: оба адреса применены, ноль маршрутов.
+        assert_eq!(
+            failure.progress,
+            InterfaceApplyProgress {
+                addresses_applied: 2,
+                routes_applied: 0,
+            }
+        );
+        // Откат ТОЧНО применённого префикса: адреса в обратном
+        // порядке, неиспользованные записи НЕ трогаются.
+        let mut rollback_ops = FakeOps::default();
+        teardown_interface_config_prefix(
+            &mut rollback_ops,
+            &plan,
+            failure.progress,
+            2,
+            Duration::ZERO,
+            &mut |_| {},
+        )
+        .expect("the prefix rollback succeeds");
+        assert_eq!(
+            rollback_ops.calls,
+            vec![
+                "delete_address 7 fdfe::1/126".to_owned(),
+                "delete_address 7 10.0.0.1/30".to_owned(),
+            ],
+            "the rollback targets exactly the applied prefix"
+        );
+    }
+
+    /// A mid-route exhaustion rolls back the routes applied BEFORE the
+    /// failure (in reverse) plus all addresses.
+    #[test]
+    fn prefix_rollback_targets_the_routes_applied_before_the_failure() {
+        let wiring = test_wiring();
+        let routes = test_routes();
+        let dns: Vec<IpAddr> = vec![];
+        let plan = build_interface_config_plan(&InterfaceConfigInput {
+            if_index: 7,
+            wiring: &wiring,
+            routes: &routes,
+            dns_servers: &dns,
+            nlmtu: None,
+            route_metric: 25,
+        });
+        let mut ops = FakeOps::default();
+        // Fail only the SECOND route (v6) — the first rides through.
+        ops.scripted.push((
+            "add_route 7 ::/0 via fdfe::2 metric 25".to_owned(),
+            usize::MAX,
+        ));
+        let failure = apply_interface_config(&mut ops, &plan, 2, Duration::ZERO, &mut |_| {})
+            .expect_err("the second route exhausts");
+        assert_eq!(
+            failure.progress,
+            InterfaceApplyProgress {
+                addresses_applied: 2,
+                routes_applied: 1,
+            }
+        );
+        let mut rollback_ops = FakeOps::default();
+        teardown_interface_config_prefix(
+            &mut rollback_ops,
+            &plan,
+            failure.progress,
+            2,
+            Duration::ZERO,
+            &mut |_| {},
+        )
+        .expect("the prefix rollback succeeds");
+        assert_eq!(
+            rollback_ops.calls,
+            vec![
+                "delete_route 7 0.0.0.0/0 via 10.0.0.2".to_owned(),
+                "delete_address 7 fdfe::1/126".to_owned(),
+                "delete_address 7 10.0.0.1/30".to_owned(),
+            ],
+            "the applied route rolls back first (reverse), the second \
+             route was never applied"
+        );
     }
 
     // -------------------------------------------------------------------------

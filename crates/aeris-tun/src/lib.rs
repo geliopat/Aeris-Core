@@ -152,8 +152,9 @@ pub use icmp_handler::{IcmpHandler, IcmpOutcome};
 pub use iface_config::IphlpapiInterfaceOps;
 pub use iface_config::{
     INTERFACE_CONFIG_RETRY_ATTEMPTS, INTERFACE_CONFIG_RETRY_DELAY, InterfaceAddress,
-    InterfaceConfigInput, InterfaceConfigPlan, InterfaceOps, InterfaceRoute,
-    apply_interface_config, build_interface_config_plan, teardown_interface_config,
+    InterfaceApplyFailure, InterfaceApplyProgress, InterfaceConfigInput, InterfaceConfigPlan,
+    InterfaceOps, InterfaceRoute, apply_interface_config, build_interface_config_plan,
+    teardown_interface_config, teardown_interface_config_prefix,
 };
 pub use killswitch::{
     Condition, ConditionField, ConditionValue, FILTER_DISPLAY_PREFIX, FilterDescriptor,

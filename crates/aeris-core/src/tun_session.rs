@@ -29,9 +29,15 @@
 //!
 //! # Failure discipline
 //!
-//! - Phase (a) fails → nothing else runs (nothing was applied; the
-//!   drivers never silently roll back — the composition owns the
-//!   discipline, C.7d4c decision 5).
+//! - Phase (a) fails → the composition rolls back EXACTLY the applied
+//!   prefix through [`teardown_interface_config_prefix`] (AUD-T1-01:
+//!   the apply is phase-sequential, so an exhaustion AFTER applied
+//!   entries leaves them applied until the caller rolls back — the
+//!   drivers never silently roll back, the composition owns the
+//!   discipline, C.7d4c decision 5). The firewall phase and the loop
+//!   never run; the rollback outcome rides the report (`iface_teardown`
+//!   — the same field the flush records: a partial rollback IS an
+//!   interface reversal).
 //! - Phase (б) fails → the interface phase rolls back through the
 //!   drain guard, the loop never runs (fail-closed — a half-composed
 //!   session never carries traffic; AGENTS.md §2: no Kill Switch
@@ -54,6 +60,7 @@ use std::time::Duration;
 use aeris_tun::{
     INTERFACE_CONFIG_RETRY_ATTEMPTS, INTERFACE_CONFIG_RETRY_DELAY, InterfaceConfigPlan,
     InterfaceOps, WfpPlan, WfpSessionOps, apply_interface_config, teardown_interface_config,
+    teardown_interface_config_prefix,
 };
 
 /// The outcome of one composition phase (the typed diagnostics
@@ -93,7 +100,9 @@ pub struct SessionReport {
     pub firewall_teardown: PhaseOutcome,
     /// Phase (г) firewall teardown error text (when `Failed`).
     pub firewall_teardown_error: Option<String>,
-    /// Phase (г): the interface reversal outcome.
+    /// Phase (г): the interface reversal outcome — OR the partial
+    /// rollback of a failed phase (a) (AUD-T1-01: the same field,
+    /// the same reversal discipline over the applied prefix).
     pub iface_teardown: PhaseOutcome,
     /// Phase (г) interface reversal error text (when `Failed`).
     pub iface_teardown_error: Option<String>,
@@ -163,9 +172,31 @@ where
         scheduler,
     ) {
         Ok(()) => report.iface_apply = PhaseOutcome::Ok,
-        Err(err) => {
+        Err(failure) => {
             report.iface_apply = PhaseOutcome::Failed;
-            report.iface_apply_error = Some(err.to_string());
+            report.iface_apply_error = Some(failure.error.to_string());
+            // AUD-T1-01: partial rollback of the APPLIED prefix — the
+            // apply is phase-sequential, so an exhaustion after
+            // applied entries leaves them applied until the caller
+            // rolls back (decision 5: the composition owns the
+            // discipline). A whole-plan teardown is NOT the tool: the
+            // driver deletes are not idempotent (a never-added route
+            // delete would abort the rollback), so the prefix targets
+            // exactly what the apply reached.
+            match teardown_interface_config_prefix(
+                iface_ops,
+                iface_plan,
+                failure.progress,
+                INTERFACE_CONFIG_RETRY_ATTEMPTS,
+                INTERFACE_CONFIG_RETRY_DELAY,
+                scheduler,
+            ) {
+                Ok(()) => report.iface_teardown = PhaseOutcome::Ok,
+                Err(err) => {
+                    report.iface_teardown = PhaseOutcome::Failed;
+                    report.iface_teardown_error = Some(err.to_string());
+                }
+            }
             return report;
         }
     }
@@ -578,11 +609,15 @@ mod tests {
         assert!(!report.succeeded());
     }
 
-    /// Phase (a) failure: the retry grammar exhausts (every attempt
-    /// rides the injected failure), the firewall phase never runs,
-    /// the loop never runs, no teardown (nothing was applied).
+    /// Phase (a) failure (AUD-T1-01 shape): the retry grammar exhausts
+    /// (every attempt rides the injected failure), the firewall phase
+    /// never runs, the loop never runs — AND the applied prefix is
+    /// rolled back: the address phase succeeded before the route
+    /// exhaustion, so the composition deletes exactly that address
+    /// (the whole-plan teardown would be wrong: the driver deletes are
+    /// not idempotent).
     #[test]
-    fn iface_failure_aborts_before_firewall() {
+    fn iface_failure_aborts_before_firewall_and_rolls_back_the_prefix() {
         let log = Rc::new(RefCell::new(Vec::new()));
         let mut iface = RecordingIface {
             log: Rc::clone(&log),
@@ -607,8 +642,22 @@ mod tests {
             attempts, INTERFACE_CONFIG_RETRY_ATTEMPTS,
             "the retry grammar exhausts on the injected failure"
         );
+        // The exact sequence: the applied address, the exhausted
+        // route attempts, the partial rollback of the applied prefix
+        // (the address — reversed apply order; the never-applied
+        // route is NEVER touched).
+        let mut expected = vec!["set_address".to_string()];
+        expected.extend(std::iter::repeat_n(
+            "add_route".to_string(),
+            INTERFACE_CONFIG_RETRY_ATTEMPTS,
+        ));
+        expected.push("delete_address".to_string());
+        assert_eq!(log_of(&log), expected, "the partial rollback discipline");
         assert_eq!(report.iface_apply, PhaseOutcome::Failed);
         assert!(report.iface_apply_error.is_some());
+        // The rollback outcome rides the report (the same field the
+        // flush records — a partial rollback IS an interface reversal).
+        assert_eq!(report.iface_teardown, PhaseOutcome::Ok);
         assert_eq!(report.firewall_apply, PhaseOutcome::Skipped);
         assert!(!report.loop_ran);
         assert!(!report.succeeded());
