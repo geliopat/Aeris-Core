@@ -300,24 +300,41 @@ impl DlogSink for CoreLogSink {
 // the semantic settings layer (D-55)
 // ---------------------------------------------------------------------------
 
-/// The ZAPRET-outbound processing scope (D-55 `mode`).
+/// The ZAPRET-outbound processing scope (D-55 `mode`). The axis is
+/// CONSUMED at the engine build (AUD-T5-02 — D-74 п.1).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ZapretMode {
     /// Process DIRECT-marked flows by default (the D-06 default).
+    /// The composition consequence (D-74 п.1): NO list-source
+    /// requirement — the DIRECT-flow scope rides the packet-plane
+    /// composition (the VPN-transport boundary stays fixed).
     #[default]
     DirectOnly,
-    /// Process the list-matching traffic.
+    /// Process the list-matching traffic. The capture surface is
+    /// determined by the declared lists (include/exclude/auto).
+    /// The composition consequence (D-74 п.1): the declared scope
+    /// needs a source — an all-empty list surface refuses the build
+    /// (fail-closed `zapret.lists`).
     ListBased,
 }
 
-/// The strategy application mode (D-55 `strategy-mode`).
+/// The strategy application mode (D-55 `strategy-mode`). The axis is
+/// CONSUMED at the engine build (AUD-T5-02 — D-74 п.2-3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StrategyMode {
     /// Apply compatible strategies to the list-matching traffic only.
+    /// The composition consequence (D-74 п.2): the schema include/auto
+    /// lists compose as the restriction surface (the D-g14 list
+    /// gating restricts the application); exclude stays
+    /// exclusion-first (DPI-03).
     #[default]
     StrictSplit,
     /// Apply a strategy on its hijacked ports WITHOUT cancelling the
     /// VPN-transport boundary (DIRECT-NO-ZAPRET, REJECT, Kill Switch).
+    /// The composition consequence (D-74 п.3): the schema include/auto
+    /// surfaces do NOT restrict the application (they stay
+    /// uncomposed AND unresolved — the hijacked ports govern); the
+    /// exclude surface IS a boundary and composes.
     FullBypass,
 }
 
@@ -363,9 +380,12 @@ pub struct ZapretLists {
 // D-55 parity values; the doc on each field states the parity).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ZapretSettings {
-    /// The processing scope (`mode`).
+    /// The processing scope (`mode`). Consumed at the engine build
+    /// (D-74 п.1: `list-based` requires a non-empty list surface).
     pub mode: ZapretMode,
-    /// The strategy application mode (`strategy-mode`).
+    /// The strategy application mode (`strategy-mode`). Consumed at
+    /// the engine build (D-74 п.2-3: the schema list composition
+    /// depends on the mode).
     pub strategy_mode: StrategyMode,
     /// The standalone deployment flag (no VPN capture —
     /// ARCHITECTURE:53).
@@ -754,12 +774,12 @@ struct CombinedLists {
 /// The assembled ZAPRET engine (the 10g-2 bridge product): the parsed
 /// strategy set + the resolved lists + the Lua runtime (clocks + sink
 /// injected) + the transport handle. The D-55 settings are CONSUMED at
-/// build and NOT retained (AUD-T5-02: the policy axes `mode` /
-/// `strategy-mode` parse at the schema layer but carry NO consumption
-/// mechanism yet — the composition surface stays honest until the
-/// owner decision; the dead `settings()` accessor is removed with the
-/// field). The runtime composition drives [`ZapretEngine::engine_step`]
-/// on its tick grid; the production WinDivert adapter lands in 10g-3.
+/// build and NOT retained (AUD-T5-02 — CLOSED 02.01, D-74: the policy
+/// axes `mode` / `strategy-mode` ride the composition — the list-based
+/// source gate + the strict-split/full-bypass list composition; the
+/// dead `settings()` accessor stays removed). The runtime composition
+/// drives [`ZapretEngine::engine_step`] on its tick grid; the
+/// production WinDivert adapter lands in 10g-3.
 pub struct ZapretEngine {
     args: EngineArgs,
     profiles: Vec<DesyncProfile>,
@@ -800,6 +820,9 @@ pub struct ZapretEngine {
 impl ZapretEngine {
     /// Assemble the engine (the build procedure — D-g2b/c/g):
     ///
+    /// 0. the axis consumption gate (AUD-T5-02 — D-74 п.1: the
+    ///    list-based scope requires a list source — fail-closed
+    ///    BEFORE any side effect);
     /// 1. the strategy token lists concatenate into ONE stream (the
     ///    declaration order);
     /// 2. the 10a grammar validates the stream (the error path bisects
@@ -812,8 +835,10 @@ impl ZapretEngine {
     ///    the conntrack binding flags ride the engine args, the init
     ///    runs (blobs → constants → functions → scripts → the
     ///    desync-call existence check);
-    /// 6. the lists resolve (the schema + the per-profile collections —
-    ///    D-g2c); the applist specs resolve;
+    /// 6. the lists resolve (the schema + the per-profile collections
+    ///    — D-g2c; the schema include/auto composition rides the
+    ///    strategy-mode axis — AUD-T5-02, D-74 п.2-3); the applist
+    ///    specs resolve;
     /// 7. the per-profile fail pools + the purge state size to the
     ///    profile count.
     pub fn build(
@@ -824,6 +849,20 @@ impl ZapretEngine {
         now: SystemTime,
         transport: Rc<RefCell<dyn PacketTransport>>,
     ) -> Result<Self, ZapretError> {
+        // AUD-T5-02 (D-74 п.1): the axis consumption — the build IS
+        // the composition surface (D-55/§7). `mode: list-based`
+        // declares the list-driven processing scope: the scope needs
+        // a source — an all-empty list surface refuses fail-closed.
+        // The gate lands BEFORE any side effect (the chdir block
+        // below mutates the process CWD; the list resolution reads
+        // the file surface).
+        if settings.mode == ZapretMode::ListBased
+            && settings.lists.include.is_empty()
+            && settings.lists.exclude.is_empty()
+            && settings.lists.auto.is_empty()
+        {
+            return Err(config_error("zapret.lists"));
+        }
         // 1. the token stream (D-g2b).
         let mut stream: Vec<String> = Vec::new();
         for strategy in &settings.strategies {
@@ -932,12 +971,38 @@ impl ZapretEngine {
         let mut schema_include: Vec<RegisteredList> = Vec::new();
         let mut schema_exclude: Vec<RegisteredList> = Vec::new();
         let mut schema_auto: Vec<RegisteredList> = Vec::new();
-        for reference in &settings.lists.include {
-            schema_include.push(
-                registry
-                    .register(ListKind::Hostlist, reference, Origin::User, false)
-                    .map_err(ZapretError::List)?,
+        // AUD-T5-02 (D-74 п.2-3): the strategy-mode composition —
+        // strict-split (default): the schema include/auto surfaces
+        // compose as the restriction surface (the D-g14 list gating
+        // restricts the application). full-bypass: the application
+        // scope is the strategy's hijacked ports — the include/auto
+        // surfaces do NOT restrict: they stay UNCOMPOSED AND
+        // UNRESOLVED (a declared-but-inert surface never reads the
+        // file); the exclude surface IS a boundary and resolves
+        // (D-55 уточнение 2 — FULL BYPASS invariants: DIRECT-NO-
+        // ZAPRET/REJECT/Kill Switch/VPN-transport stay fixed OUTSIDE
+        // the engine).
+        let compose_include_auto = settings.strategy_mode != StrategyMode::FullBypass;
+        if !compose_include_auto
+            && (!settings.lists.include.is_empty() || !settings.lists.auto.is_empty())
+        {
+            // AUD-T5-11 discipline: the partial-effect visibility
+            // rides an honest line (Error — the default log level
+            // warn keeps Debug invisible).
+            dlog.log(
+                DlogLevel::Error,
+                false,
+                "zapret: strategy-mode full-bypass — the declared include/auto lists do not restrict the application (the hijacked ports govern); they stay unresolved; the exclude surface still composes (a boundary)\n",
             );
+        }
+        if compose_include_auto {
+            for reference in &settings.lists.include {
+                schema_include.push(
+                    registry
+                        .register(ListKind::Hostlist, reference, Origin::User, false)
+                        .map_err(ZapretError::List)?,
+                );
+            }
         }
         for reference in &settings.lists.exclude {
             schema_exclude.push(
@@ -953,12 +1018,14 @@ impl ZapretEngine {
         // схему-поверхность). Слот записи (auto_files) — пер-
         // профильный (10g-13), цикл обучения — только у профильного
         // `--hostlist-auto`; см. [`ZapretLists::auto`].
-        for reference in &settings.lists.auto {
-            schema_auto.push(
-                registry
-                    .register(ListKind::Hostlist, reference, Origin::Auto, true)
-                    .map_err(ZapretError::List)?,
-            );
+        if compose_include_auto {
+            for reference in &settings.lists.auto {
+                schema_auto.push(
+                    registry
+                        .register(ListKind::Hostlist, reference, Origin::Auto, true)
+                        .map_err(ZapretError::List)?,
+                );
+            }
         }
         let profiles = set.profiles;
         let mut combined: Vec<CombinedLists> = Vec::with_capacity(profiles.len());
@@ -2142,6 +2209,130 @@ mod tests {
         let engine = build(&settings, transport).expect("build");
         assert!(!engine.args().applist_present);
         assert!(!engine.lua.conntrack_binding().borrow().pool.has_applist());
+    }
+
+    // ===== AUD-T5-02 (D-74): the axis consumption =====
+
+    /// A temp hostlist file for the composition tests (the schema
+    /// registration reads the surface — AUD-T5-07: the file MUST
+    /// exist); the caller deletes it after the build.
+    fn temp_list_file(tag: &str) -> String {
+        let path =
+            std::env::temp_dir().join(format!("aeris_t5_02_{tag}_{}.txt", std::process::id()));
+        std::fs::write(&path, "example.com\n").expect("write the temp list");
+        path.display().to_string()
+    }
+
+    #[test]
+    fn engine_build_list_based_requires_a_list_source() {
+        // D-74 п.1: the list-based scope needs a source — an
+        // all-empty list surface refuses fail-closed (the field
+        // path only — the house diagnostics discipline).
+        let transport = mock_transport();
+        let mut settings = settings_with_args(&["--filter-tcp=443"]);
+        settings.mode = ZapretMode::ListBased;
+        match build(&settings, transport) {
+            Err(ZapretError::Config { path }) => assert_eq!(path, "zapret.lists"),
+            Ok(_) => panic!("expected the Config(zapret.lists) refusal, got Ok"),
+            Err(other) => panic!("expected Config(zapret.lists), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn engine_build_list_based_with_a_source_builds() {
+        // The declared scope rides the lists (strict-split default —
+        // D-74 п.2: the schema surface composes).
+        let transport = mock_transport();
+        let list = temp_list_file("list_based");
+        let mut settings = settings_with_args(&["--filter-tcp=443"]);
+        settings.mode = ZapretMode::ListBased;
+        settings.lists.include = vec![list.clone()];
+        let engine = build(&settings, transport).expect("build");
+        assert_eq!(engine.combined[0].hl_include.len(), 1);
+        let _ = std::fs::remove_file(&list);
+    }
+
+    #[test]
+    fn engine_build_direct_only_empty_lists_builds() {
+        // The default path stays parity-permissive (D-74 п.1: no
+        // list-source requirement under direct-only — the scope
+        // rides the packet plane).
+        let transport = mock_transport();
+        let settings = settings_with_args(&["--filter-tcp=443"]);
+        assert!(build(&settings, transport).is_ok());
+    }
+
+    #[test]
+    fn engine_build_strict_split_composes_the_schema_lists() {
+        // D-74 п.2: the schema include/auto compose as the
+        // restriction surface; exclude stays exclusion-first. The
+        // test profile carries NO own lists — the combined
+        // collections are the schema surface alone.
+        let transport = mock_transport();
+        let include = temp_list_file("strict_include");
+        let exclude = temp_list_file("strict_exclude");
+        let auto = temp_list_file("strict_auto");
+        let mut settings = settings_with_args(&["--filter-tcp=443"]);
+        settings.lists.include = vec![include.clone()];
+        settings.lists.exclude = vec![exclude.clone()];
+        settings.lists.auto = vec![auto.clone()];
+        let engine = build(&settings, transport).expect("build");
+        assert_eq!(engine.combined[0].hl_include.len(), 2, "include + auto");
+        assert_eq!(engine.combined[0].hl_exclude.len(), 1);
+        let _ = std::fs::remove_file(&include);
+        let _ = std::fs::remove_file(&exclude);
+        let _ = std::fs::remove_file(&auto);
+    }
+
+    #[test]
+    fn engine_build_full_bypass_composes_the_exclude_boundary_only() {
+        // D-74 п.3: the include/auto surfaces do NOT restrict the
+        // application (the hijacked ports govern); the exclude
+        // boundary composes. The honest visibility line rides the
+        // dlog (AUD-T5-11 discipline — Error level).
+        let transport = mock_transport();
+        let include = temp_list_file("bypass_include");
+        let exclude = temp_list_file("bypass_exclude");
+        let auto = temp_list_file("bypass_auto");
+        let mut settings = settings_with_args(&["--filter-tcp=443"]);
+        settings.strategy_mode = StrategyMode::FullBypass;
+        settings.lists.include = vec![include.clone()];
+        settings.lists.exclude = vec![exclude.clone()];
+        settings.lists.auto = vec![auto.clone()];
+        let sink = RecordingDlogSink::new();
+        let widened: Rc<RefCell<dyn PacketTransport>> = transport;
+        let engine = ZapretEngine::build(
+            &settings,
+            Arc::new(sink.clone()),
+            fake_clock(1000),
+            fake_ctrack_clock(),
+            fake_now(),
+            widened,
+        )
+        .expect("build");
+        assert!(engine.combined[0].hl_include.is_empty(), "ports govern");
+        assert_eq!(engine.combined[0].hl_exclude.len(), 1, "the boundary");
+        assert!(
+            sink.lines()
+                .iter()
+                .any(|(level, _, msg)| *level == DlogLevel::Error && msg.contains("full-bypass")),
+            "the visibility line rides"
+        );
+        let _ = std::fs::remove_file(&include);
+        let _ = std::fs::remove_file(&exclude);
+        let _ = std::fs::remove_file(&auto);
+    }
+
+    #[test]
+    fn engine_build_full_bypass_leaves_unconsumed_surfaces_unresolved() {
+        // D-74 п.3: the declared-but-inert include surface does NOT
+        // ride — a missing file does not refuse the build (the
+        // surface stays unresolved).
+        let transport = mock_transport();
+        let mut settings = settings_with_args(&["--filter-tcp=443"]);
+        settings.strategy_mode = StrategyMode::FullBypass;
+        settings.lists.include = vec!["Z:/no/such/aeris_t5_02_list.txt".to_owned()];
+        assert!(build(&settings, transport).is_ok());
     }
 
     // ===== the engine loop =====
