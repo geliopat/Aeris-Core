@@ -30,6 +30,19 @@
 //! decides WHEN a cycle is due; this module executes WHAT (probe the
 //! pool → decide against the baseline → revalidate).
 //!
+//! # Staging status (AUD-T5-13 — зафиксировано явно)
+//!
+//! Цикл — БИБЛИОТЕЧНАЯ операция (ядро-мост владеет исполнением;
+//! тесты — этот модуль), но рабочий процесс его ПОКА не консумит:
+//! manual-apply — утверждённый дефолт (DPI-04; DEFAULTS:32 «Ручной
+//! выбор по умолчанию; наблюдение/автоопционально»; D4 — применение
+//! есть явная операция API). Рантайм-проводка (API-команды + воркер-
+//! цикл) относится к стадии сервиса/API (PARITY §7 остаток:
+//! рантайм-сервис/CLI/инсталлятор + живая проводка); схема каденса
+//! watchdog-цикла НЕ утверждена (AGENTS §2 — не вводить
+//! неподтверждённые параметры). Проводка = отдельный срез после
+//! утверждения схемы (вопрос владельца — триаж аудита).
+//!
 //! # Divergences (documented, D-36 discipline)
 //!
 //! 1. **Candidate pool = engine input** (autoselect divergence 1):
@@ -165,6 +178,15 @@ impl CandidateTransport for ZapretCandidateTransport {
             Ok(ZapretStart::FilterSaved { path }) => Err(format!(
                 "wf-save mode: the candidate saved the filter to {path} instead of starting the capture"
             )),
+            // AUD-T5-11: the dry-run validation mode validated
+            // without starting the capture — a candidate MUST run
+            // the capture to serve the probes: an honest refusal
+            // (the schema does not expose `--dry-run` to the
+            // candidates; the arm keeps the surface exhaustive).
+            Ok(ZapretStart::DryRun) => Err(
+                "dry-run mode: the candidate validated the settings without starting the capture"
+                    .to_owned(),
+            ),
             // The honest reason (the rendered text — no secrets,
             // AGENTS §2): the engine cannot run for this candidate.
             Err(err) => Err(err.to_string()),

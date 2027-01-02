@@ -489,6 +489,9 @@ fn unblock_live_proof() {
         Ok(ZapretStart::FilterSaved { path }) => {
             panic!("unexpected wf-save mode: {path}")
         }
+        // AUD-T5-11: corpus strategies never carry `--dry-run` —
+        // the arm keeps the surface exhaustive.
+        Ok(ZapretStart::DryRun) => panic!("unexpected dry-run mode"),
         Err(
             ZapretRuntimeError::Capture(WinDivertError::OpenFailed { code })
             | ZapretRuntimeError::Capture(WinDivertError::DriverImageHash { code }),

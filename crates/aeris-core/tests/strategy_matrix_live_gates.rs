@@ -755,6 +755,21 @@ fn strategy_matrix_live() {
                 });
                 continue;
             }
+            // AUD-T5-11: corpus strategies never carry `--dry-run` —
+            // the arm keeps the surface exhaustive (the row would
+            // document the outcome like the wf-save class).
+            Ok(ZapretStart::DryRun) => {
+                rows.push(MatrixRow {
+                    ident: entry.ident.clone(),
+                    fires: 0,
+                    drops: 0,
+                    youtube: "-".into(),
+                    discord: "-".into(),
+                    voice: "-".into(),
+                    note: "dry-run mode".into(),
+                });
+                continue;
+            }
             Err(err) => {
                 let note = match &err {
                     ZapretRuntimeError::Capture(WinDivertError::OpenFailed { code }) => {

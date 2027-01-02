@@ -110,9 +110,12 @@
 //! this module invents NO FFI clock.
 //!
 //! Deferred to the runtime family (10g-3/11, recorded): the
-//! `--version`/`--dry-run`/`--nlm-list` request flags stay inert in
-//! the engine build (the reference exits/acts during parsing — the
-//! composition layer owns them). The blob CONTENT loading is wired
+//! `--version`/`--nlm-list` request flags stay inert in the engine
+//! build (the reference exits/acts during parsing — the composition
+//! layer owns them); AUD-T5-11 wired `--dry-run` (the validation
+//! short-cycle rides the composition — zapret_runtime) and
+//! `--chdir` (the effect rides the build below — BEFORE ANY file
+//! resolution). The blob CONTENT loading is wired
 //! (10g-6в: the user specs load into the defaults collection —
 //! [`ZapretError::Blob`] carries the typed source failure).
 //!
@@ -131,7 +134,7 @@ use std::time::SystemTime;
 
 use aeris_config::ConfigDocument;
 use aeris_dpi::applist::ApplistRegistry;
-use aeris_dpi::args::{EngineArgs, StrategySet};
+use aeris_dpi::args::{Chdir, EngineArgs, StrategySet};
 use aeris_dpi::auto::HostFailPool;
 use aeris_dpi::blobs::BlobCollection;
 use aeris_dpi::capture::CaptureParams;
@@ -210,6 +213,15 @@ pub enum ZapretError {
     /// The Lua runtime failed to CONSTRUCT (mlua-level — OOM-only per
     /// the runtime contract; the text rides for diagnostics).
     Runtime(String),
+    /// AUD-T5-11: the `--chdir` effect failed at the composition
+    /// chain (the reference changes dir at parse time — before ANY
+    /// file resolution; Aeris defers the side effect to the runtime,
+    /// lib.rs divergence note 6 — so the build applies it HERE). The
+    /// text carries the honest diagnostic: the unresolved `EXEDIR`
+    /// fallback ([`DpiError::ChdirUnknown`]) or the refused directory
+    /// change (the OS error text). The directory path rides — it is
+    /// operator-declared config, never a runtime secret.
+    Chdir(String),
 }
 
 impl fmt::Display for ZapretError {
@@ -224,11 +236,30 @@ impl fmt::Display for ZapretError {
             Self::Applist(err) => write!(f, "applist: {err}"),
             Self::Lua(err) => write!(f, "lua init: {err}"),
             Self::Runtime(text) => write!(f, "lua runtime: {text}"),
+            // The text is already self-describing (the parity
+            // "chdir: directory unknown" or "chdir <dir>: <OS text>").
+            Self::Chdir(text) => write!(f, "{text}"),
         }
     }
 }
 
 impl std::error::Error for ZapretError {}
+
+/// AUD-T5-11: the `--chdir` resolution core (PURE — the env read
+/// only; the process-wide CWD change rides the build below). Parity:
+/// the reference resolves the `EXEDIR` fallback during parsing (Aeris
+/// defers it to the runtime — lib.rs divergence note 6); an
+/// unresolved fallback is [`DpiError::ChdirUnknown`] ("chdir:
+/// directory unknown").
+fn resolve_chdir(chdir: &Chdir) -> Result<PathBuf, DpiError> {
+    match chdir {
+        Chdir::Value(dir) => Ok(PathBuf::from(dir)),
+        Chdir::FromEnv => std::env::var_os("EXEDIR")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .ok_or(DpiError::ChdirUnknown),
+    }
+}
 
 // ---------------------------------------------------------------------------
 // the DlogSink binding (D2 — D-g2f)
@@ -310,6 +341,15 @@ pub struct ZapretLists {
     /// The exclude list references (the separate key area — DPI-03).
     pub exclude: Vec<String>,
     /// The auto list references (the autolist semantics — D-g2c).
+    /// AUD-T5-07 (уточнение — санкционированное разрешение находки):
+    /// схема-поверхность `auto` — ПАССИВНЫЙ источник совпадения:
+    /// записи включаются в коллекции с флагом `b_autolist`
+    /// (совпадение считается исключением), файл ДОЛЖЕН уже
+    /// существовать (создающая проба `fopen "a+b"` — только у
+    /// профильного `--hostlist-auto`). Цикл обучения (негчек-гейт
+    /// пайплайна + запись выученных хостов) — только у профильного
+    /// `--hostlist-auto`: слот записи пер-профильный (10g-13),
+    /// глобальный schema-список аппендов НЕ получает.
     pub auto: Vec<String>,
 }
 
@@ -804,6 +844,21 @@ impl ZapretEngine {
         if !args.intercept {
             args.applist_present = false;
         }
+        // AUD-T5-11: the `--chdir` effect (parity: the reference
+        // changes the working dir during parsing — BEFORE ANY file
+        // resolution; Aeris defers the side effect to the runtime,
+        // lib.rs divergence note 6 — so the build applies it HERE,
+        // before the blob/list/lua path resolution below: those ride
+        // relative paths against the CWD). The CWD change is
+        // process-wide BY DESIGN (the reference semantics — the
+        // operator-declared effect; the runtime thread owns the
+        // composition, the CWD is the process surface the reference
+        // mutates the same way).
+        if let Some(chdir) = &args.chdir {
+            let dir = resolve_chdir(chdir).map_err(|err| ZapretError::Chdir(err.to_string()))?;
+            std::env::set_current_dir(&dir)
+                .map_err(|err| ZapretError::Chdir(format!("chdir {}: {err}", dir.display())))?;
+        }
         // 4. the blob content loading (parity ordering: ApplyDefaultBlobs
         // runs BEFORE the option loop — nfqws.c:2351 — so the defaults
         // register first and a user `--blob` colliding with a default
@@ -891,6 +946,13 @@ impl ZapretEngine {
                     .map_err(ZapretError::List)?,
             );
         }
+        // AUD-T5-07 (уточнение): схема-поверхность `lists.auto` —
+        // ПАССИВНЫЙ источник совпадения: `b_autolist`-флаг (исключение-
+        // через-совпадение) + обязательное существование файла
+        // (регистрация — read-only, создающая проба НЕ входит в
+        // схему-поверхность). Слот записи (auto_files) — пер-
+        // профильный (10g-13), цикл обучения — только у профильного
+        // `--hostlist-auto`; см. [`ZapretLists::auto`].
         for reference in &settings.lists.auto {
             schema_auto.push(
                 registry
@@ -2419,6 +2481,97 @@ mod tests {
         assert!(inc[0].is_autolist);
         assert_eq!(inc[0].origin, Origin::Auto);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// AUD-T5-07 (офлайн-assert порядка): схема-поверхность
+    /// `lists.auto` — ПАССИВНЫЙ источник совпадения: (1) b_autolist-
+    /// флаг + слот записи НЕ создан (цикл обучения — только у
+    /// профильного `--hostlist-auto`); (2) файл ДОЛЖЕН существовать
+    /// (регистрация read-only — создающая проба в схему не входит).
+    #[test]
+    fn schema_auto_hostlist_is_passive_and_requires_existing_file() {
+        let dir = temp_dir_10g13("passive-auto");
+        let auto_path = dir.join("passive.txt");
+        std::fs::write(&auto_path, "baseline.example\n").unwrap();
+
+        // 1. существующий файл: b_autolist + ВЕДЁТ слота записи.
+        let mut settings = settings_with_args(&["--filter-tcp=443"]);
+        settings.lists.auto = vec![auto_path.display().to_string()];
+        let engine = build(&settings, mock_transport()).unwrap();
+        let inc = &engine.combined[0].hl_include;
+        assert_eq!(inc.len(), 1);
+        assert!(inc[0].is_autolist);
+        assert_eq!(inc[0].origin, Origin::Auto);
+        assert!(
+            engine.auto_files[0].is_none(),
+            "AUD-T5-07: the schema auto list is passive — no write slot"
+        );
+
+        // 2. отсутствующий файл: честный отказ (класс —
+        //    недоступный файл списка; создание НЕ происходит).
+        let missing = dir.join("missing.txt");
+        let mut settings = settings_with_args(&["--filter-tcp=443"]);
+        settings.lists.auto = vec![missing.display().to_string()];
+        match build(&settings, mock_transport()) {
+            Ok(_) => panic!("expected the passive-auto refusal"),
+            Err(ZapretError::List(err)) => {
+                assert!(
+                    matches!(err, DpiError::ListFileInaccessible(_)),
+                    "honest inaccessibility class, got: {err}"
+                );
+            }
+            Err(other) => panic!("unexpected error class: {other}"),
+        }
+        assert!(!missing.exists(), "the probe must NOT create the file");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // -- AUD-T5-11: the --chdir effect (resolution core + the build
+    // wiring). The SUCCESS path mutates the process CWD (the
+    // reference semantics) — racy against parallel tests, so the
+    // tests ride the FAILURE paths only (they leave the CWD
+    // untouched: a refused change never lands). --
+
+    #[test]
+    fn chdir_resolution_value_passes_through() {
+        // Прямое значение — чистый резолв без изменений.
+        assert_eq!(
+            resolve_chdir(&Chdir::Value("some\\dir".to_owned())).unwrap(),
+            PathBuf::from("some\\dir")
+        );
+    }
+
+    #[test]
+    fn chdir_resolution_env_fallback_unknown_fails_closed() {
+        // EXEDIR — дистрибутивная переменная (ставит Flowseal BAT-
+        // слой, не система); в тестовом окружении считается
+        // НЕзаданной (прецедент lua_fixtures::blobs_lua_
+        // distribution_loader).
+        if std::env::var_os("EXEDIR").is_some() {
+            // Окружение с EXEDIR: фолбэк резолвится — гейт неприменим.
+            return;
+        }
+        let err = resolve_chdir(&Chdir::FromEnv).unwrap_err();
+        // Честный паритетный текст (DpiError::ChdirUnknown).
+        assert_eq!(err.to_string(), "chdir: directory unknown");
+    }
+
+    #[test]
+    fn engine_build_chdir_refused_directory_fails_closed() {
+        // --chdir с несуществующим каталогом: build отказывает
+        // (CWD НЕ меняется — отказ ставит CWD до изменений).
+        let cwd_before = std::env::current_dir().unwrap();
+        let settings =
+            settings_with_args(&["--filter-tcp=443", "--chdir=__aeris_t5_11_no_such_dir__"]);
+        let err = match build(&settings, mock_transport()) {
+            Ok(_) => panic!("expected the chdir refusal"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, ZapretError::Chdir(_)),
+            "honest chdir refusal, got: {err}"
+        );
+        assert_eq!(std::env::current_dir().unwrap(), cwd_before);
     }
 
     /// Build with an OWN sink so the parity DLOG lines are

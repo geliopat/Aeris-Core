@@ -72,6 +72,9 @@ fn runtime_start_stop_join_lifecycle_is_explicit_with_or_without_driver() {
         Ok(ZapretStart::FilterSaved { path }) => {
             panic!("unexpected wf-save mode: {path}")
         }
+        // AUD-T5-11: the default settings never carry `--dry-run` —
+        // the arm keeps the surface exhaustive.
+        Ok(ZapretStart::DryRun) => panic!("unexpected dry-run mode"),
         Err(
             ZapretRuntimeError::Capture(WinDivertError::OpenFailed { code })
             | ZapretRuntimeError::Capture(WinDivertError::DriverImageHash { code }),
@@ -81,5 +84,35 @@ fn runtime_start_stop_join_lifecycle_is_explicit_with_or_without_driver() {
             println!("open failed (Win32 {code}) — explicit failure verified");
         }
         Err(other) => panic!("unexpected startup error: {other}"),
+    }
+}
+
+/// AUD-T5-11: the `--dry-run` validation short-cycle — the settings
+/// validate (engine build + filter construction), NO startup side
+/// effect rides (no wf-save write, no dedup guard, no capture open —
+/// the open never happens, so NO admin rights are needed) and the
+/// thread exits with the `DryRun` outcome.
+#[test]
+fn dry_run_validation_short_cycle_exits_without_capture() {
+    let Some(library) = library() else {
+        eprintln!("skip: no AERIS_WINDIVERT_DLL");
+        return;
+    };
+    let settings = ZapretSettings {
+        strategies: vec![ZapretStrategy {
+            id: "dry".to_owned(),
+            source: None,
+            args: vec!["--wf-tcp-in=443".to_owned(), "--dry-run".to_owned()],
+        }],
+        ..Default::default()
+    };
+    match ZapretRuntime::start(library, settings, Arc::new(RecordingDlogSink::new())) {
+        Ok(ZapretStart::DryRun) => {
+            println!("dry-run validation short-cycle verified (no capture open)");
+        }
+        // The settings never carry the diagnostic modes — the arms
+        // keep the surface exhaustive.
+        Ok(other) => panic!("unexpected start outcome: {other:?}"),
+        Err(err) => panic!("unexpected startup error: {err}"),
     }
 }

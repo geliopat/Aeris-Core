@@ -146,6 +146,12 @@ pub enum ZapretStart {
         /// The written target path.
         path: String,
     },
+    /// AUD-T5-11: `--dry-run` — the validation phases rode (engine
+    /// build + filter construction), NO startup side effect (wf-save/
+    /// dedup guard/capture open) and no loop (the parity
+    /// validate-and-exit class — lib.rs divergence 6 defers the
+    /// effect to the runtime; the composition owns it).
+    DryRun,
 }
 
 // The manual Debug keeps the runtime internals out of the rendered
@@ -158,6 +164,7 @@ impl std::fmt::Debug for ZapretStart {
             Self::FilterSaved { path } => {
                 f.debug_struct("FilterSaved").field("path", path).finish()
             }
+            Self::DryRun => f.write_str("DryRun"),
         }
     }
 }
@@ -169,6 +176,9 @@ enum ZapretStartup {
     Opened,
     /// The filter was saved; the thread exits (no capture).
     Saved(String),
+    /// AUD-T5-11: `--dry-run` validated and exited; the thread ends
+    /// (no side effect, no capture).
+    DryRun,
 }
 
 // ---------------------------------------------------------------------------
@@ -294,12 +304,14 @@ impl ZapretRuntime {
     ///
     /// The startup phase is SYNCHRONOUS: the spawned thread builds
     /// the clocks/adapter/engine, constructs the filter, runs the
-    /// `--wf-save` early-exit phase (D-g32), takes the singleton
-    /// guard (D-g30) and opens the capture under the open
-    /// serialization (D-g31), then reports through the startup
-    /// channel — those failures surface HERE. On success the thread
-    /// keeps driving the step loop (the caller stops via
-    /// [`ZapretRuntime::stop`] and reaps via [`ZapretRuntime::join`]).
+    /// `--dry-run` validation exit (AUD-T5-11 — the validation
+    /// phases rode, no side effect), the `--wf-save` early-exit
+    /// phase (D-g32), takes the singleton guard (D-g30) and opens
+    /// the capture under the open serialization (D-g31), then
+    /// reports through the startup channel — those failures surface
+    /// HERE. On success the thread keeps driving the step loop (the
+    /// caller stops via [`ZapretRuntime::stop`] and reaps via
+    /// [`ZapretRuntime::join`]).
     ///
     /// The `library` is the loaded WinDivert boundary (the path
     /// resolution is the stage-11/12 composition concern — R10-D3).
@@ -343,6 +355,12 @@ impl ZapretRuntime {
                 // nothing opened, the thread already exited (the
                 // parity early-exit class — nfqws.c:3531-3532).
                 return Ok(ZapretStart::FilterSaved { path });
+            }
+            Ok(Ok(ZapretStartup::DryRun)) => {
+                // AUD-T5-11: the validation short-cycle — the settings
+                // validated, nothing opened, the thread already exited
+                // (the parity validate-and-exit class).
+                return Ok(ZapretStart::DryRun);
             }
             Ok(Err(err)) => return Err(err),
             Err(_) => {
@@ -476,6 +494,36 @@ fn composition(
             return;
         }
     };
+    // AUD-T5-11: честная диагностика ssid/nlm-фильтров — в эталоне
+    // они влияют на идентификатор экземпляра (dedup-ключ), НЕ на
+    // решение захвата; эффект решения захвата требует SSID/NLM-
+    // контекста, источника которого в Aeris нет. Dedup-эффект
+    // СОХРАНЯЕТСЯ (windivert_filter: DEDUP_SLOT_SSID/NLM); здесь —
+    // видимость частичности эффекта вместо молчания (ARCHITECTURE:77
+    // «явно диагностировать неподдерживаемые возможности»).
+    // Значения списков НЕ раскрываются (SSID/NLM-имена — контекст
+    // оператора); уровень — Error (дефолт логов warn: Debug не
+    // видим, «явная» диагностика обязана проходить).
+    if !capture.ssid_filter.is_empty() || !capture.nlm_filter.is_empty() {
+        teardown_dlog.log(
+            DlogLevel::Error,
+            false,
+            "zapret runtime: --ssid-filter/--nlm-filter declared — Aeris has no SSID/NLM context source, so the capture-decision effect is not available; the declared lists ride the instance identity (the dedup key) only (a visibility report, not a refusal)\n",
+        );
+    }
+    // AUD-T5-11: the `--dry-run` effect — the validation
+    // short-cycle: the validation phases rode (the engine build +
+    // the filter construction above — grammar/lists/blobs/lua all
+    // resolved), the startup side effects (wf-save write, dedup
+    // guard, capture open) and the loop do NOT ride — the parity
+    // validate-and-exit class (lib.rs divergence note 6 defers the
+    // effect to the runtime — the composition owns it). Precedence:
+    // `--dry-run` wins over `--wf-save` (the file write IS a side
+    // effect; the validation-only request outranks it).
+    if engine.args().dry_run {
+        let _ = report.send(Ok(ZapretStartup::DryRun));
+        return;
+    }
     // 4a. the `--wf-save` phase (D-g32; parity nfqws.c:3527-3539):
     // the finished filter rides to the path (EXACT bytes, no NUL) and
     // the startup exits WITHOUT the open (the early-exit class — the

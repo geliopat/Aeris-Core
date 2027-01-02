@@ -1026,6 +1026,14 @@ impl DpiModule for WindowsDpiModule {
                     "wf-save mode: the dpi start saved the filter to {path} instead of opening the capture (the diagnostic mode — the lifecycle requires a running runtime)"
                 ))
             }
+            // AUD-T5-11: the dry-run validation mode validated
+            // without opening — the SAME lifecycle requirement as
+            // wf-save (a start must produce a RUNNING runtime): the
+            // honest refusal (the FilterSaved precedent).
+            Ok(crate::zapret_runtime::ZapretStart::DryRun) => {
+                self.state = ModuleState::Failed;
+                Err("dry-run mode: the dpi start validated the settings without opening the capture (the validation mode — the lifecycle requires a running runtime)".to_owned())
+            }
             Err(err) => {
                 self.state = ModuleState::Failed;
                 Err(err.to_string())

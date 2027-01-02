@@ -195,7 +195,7 @@ fn accepts_zapret_section_schema_per_d55() {
     // TBD №3): the full schema shape validates, and `zapret` counts
     // as a CHECKED top-level field.
     let source = format!(
-        "zapret:\n  mode: direct-only\n  strategy-mode: strict-split\n  standalone: false\n  strategies:\n    - id: youtube-discord-standard\n      source: flowseal@25e5ea9\n    - id: custom-1\n      args: [\"--filter-tcp=443\", \"--lua-desync=fake\"]\n  lists:\n    include: [\"split-list.txt\"]\n    exclude: [\"exclude-list.txt\"]\n    auto: [\"auto-list.txt\"]\n  engine:\n    ctrack-timeouts: {{ syn: 60, est: 300, fin: 60, udp: 60 }}\n{}",
+        "zapret:\n  mode: direct-only\n  strategy-mode: strict-split\n  standalone: false\n  strategies:\n    - id: youtube-discord-standard\n      source: flowseal@25e5ea9\n    - id: custom-1\n      args: [\"--wf-tcp-in=443\", \"--wf-tcp-out=443\", \"--filter-tcp=443\", \"--lua-init=@strategies/fake.lua\", \"--lua-desync=fake\"]\n  lists:\n    include: [\"split-list.txt\"]\n    exclude: [\"exclude-list.txt\"]\n    auto: [\"auto-list.txt\"]\n  engine:\n    ctrack-timeouts: {{ syn: 60, est: 300, fin: 60, udp: 60 }}\n{}",
         include_str!("fixtures/basic.yaml")
     );
     let document = parse(&source);

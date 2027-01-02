@@ -38,6 +38,16 @@
 //! `now_ns`; the scheduler measures elapsed against the cadence —
 //! it owns NO independent timer; «минутный счётчик — производный
 //! от тиков грида»).
+//!
+//! # Staging status (AUD-T5-13 — зафиксировано явно)
+//!
+//! Планировщик — чистая примитивная машина решения «когда цикл
+//! назрел» (тесты — этот модуль); рабочий процесс его ПОКА не
+//! драйвит: наблюдение/авто — ОПЦИОНАЛЬНАЯ возможность (DEFAULTS:32;
+//! ARCHITECTURE:81 — ручное переключение по умолчанию), схема
+//! каденса НЕ утверждена (AGENTS §2 — не вводить неподтверждённые
+//! параметры). Рантайм-проводка = отдельный срез после утверждения
+//! схемы (вопрос владельца — триаж аудита).
 
 use crate::escalation::{EscalationStreak, StreakStep, clamp_tick_interval, light_check_verdict};
 use crate::probe::ProbeRecord;
