@@ -1554,6 +1554,22 @@ mod socket_tests {
     /// The TFO dial to a refused port PROPAGATES the failure (the
     /// `Fallback=false` parity — `component/dialer/tfo.go:130`; no
     /// silent plain fallback).
+    ///
+    /// Test hygiene (стабилизация CI, 02.01.2027): отказ на loopback
+    /// может всплыть через ЛЮБУЮ из задокументированных форм пути
+    /// диала — выбор зависит от тайминга окружения:
+    /// (1) синхронный провал ConnectEx — ошибка с WSA-кодом;
+    /// (2) pending-завершение на поллинг-гриде — формы отказа
+    /// `poll_connect` («the connect failed (revents …)» / «the
+    /// connect failed (socket error …)», «WSAPoll failed (…)»,
+    /// «SO_ERROR read failed (…)»); (3) истечение дедлайна — форма
+    /// `TimedOut`. Локально отказывающий коннект завершался
+    /// синхронно (форма 1); ран CI-прогона выдал форму (2) —
+    /// «revents 13» (инфраструктурный флейк формы, НЕ регрессия:
+    /// ПАРИТИТ — ПРОПАГАЦИЯ — выполнен, expect_err выше). Ассерт
+    /// принимает задокументированные поверхности (дом-прецедент
+    /// `aeris-transport/tfo_lazy.rs`: `raw_os_error` ИЛИ форма
+    /// сообщения «failed»).
     #[test]
     fn dial_tfo_to_a_refused_port_errors() {
         let port = loopback_port();
@@ -1568,8 +1584,17 @@ mod socket_tests {
             Instant::now() + Duration::from_secs(2),
         )
         .expect_err("the refused connect must propagate");
+        // The documented propagation shapes (the dial-path surfaces):
+        // the synchronous WSA code; the deadline timeout; the
+        // poll-grid failure messages (the socket error state rides
+        // them).
+        let message = error.to_string();
         assert!(
-            error.raw_os_error().is_some() || error.kind() == std::io::ErrorKind::TimedOut,
+            error.raw_os_error().is_some()
+                || error.kind() == std::io::ErrorKind::TimedOut
+                || message.starts_with("the connect failed")
+                || message.starts_with("WSAPoll failed")
+                || message.starts_with("SO_ERROR read failed"),
             "the propagation shape: {error}"
         );
     }
