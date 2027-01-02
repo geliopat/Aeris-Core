@@ -47,6 +47,7 @@
 
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use aeris_ntp::NtpHandle;
@@ -188,6 +189,38 @@ pub fn resolve_system(server: &str, port: u16) -> Option<SocketAddr> {
     (server, port).to_socket_addrs().ok()?.next()
 }
 
+/// Waits for the next settings WITHOUT starving the runtime
+/// (AUD-T6-05): the blocking `recv` rides `spawn_blocking` (a
+/// blocking-pool thread) while `block_on` keeps driving the
+/// runtime's tasks — the spawned NTP service task (exchanges,
+/// timers) stays ALIVE during the idle wait. A bare
+/// `receiver.recv()` between `block_on` calls would freeze every
+/// task until the next settings message arrives (the offset would
+/// never update between config changes).
+///
+/// The receiver rides behind a mutex: the blocking task borrows it
+/// for the duration of the wait (a single waiter by construction —
+/// the owner thread is the only consumer). `None` — the channel
+/// disconnected (the worker exit: the sender dropped).
+fn recv_settings_driven(
+    runtime: &tokio::runtime::Runtime,
+    receiver: &Arc<Mutex<Receiver<NtpSettings>>>,
+) -> Option<NtpSettings> {
+    let receiver = Arc::clone(receiver);
+    // `spawn_blocking` — свободная функция рантайм-контекста: вызов
+    // внутри async-блока происходит при poll-е `block_on` (контекст
+    // установлен), а не до входа в него.
+    let received = runtime
+        .block_on(async {
+            tokio::task::spawn_blocking(move || {
+                receiver.lock().expect("receiver not poisoned").recv()
+            })
+            .await
+        })
+        .expect("the settings wait task panicked");
+    received.ok()
+}
+
 /// The detached owner thread (12-6b): owns the tokio current-thread
 /// runtime (the 11-6 spawn seam requires a runtime context — «the
 /// caller owns it») and the [`NtpOwner`]. The settings arrive over
@@ -195,9 +228,11 @@ pub fn resolve_system(server: &str, port: u16) -> Option<SocketAddr> {
 /// exit): the handle is stopped with the offset reset awaited, then
 /// the runtime ends.
 ///
-/// ALWAYS-ON (12-6b decision 4): the thread drifts on `recv` — the
-/// runtime has no tasks while NTP is disabled (simplicity over
-/// laziness, documented).
+/// ALWAYS-ON (12-6b decision 4): the thread drifts on the settings
+/// wait — the wait itself rides the runtime
+/// ([`recv_settings_driven`], AUD-T6-05), so a spawned task keeps
+/// being driven between settings; while NTP is disabled there are
+/// simply no tasks (simplicity over laziness, documented).
 #[must_use = "the sender owns the NTP direction; dropping it ends the thread"]
 pub fn spawn_owner_thread() -> (Sender<NtpSettings>, JoinHandle<()>) {
     let (sender, receiver) = channel::<NtpSettings>();
@@ -218,8 +253,12 @@ fn owner_thread(receiver: Receiver<NtpSettings>) {
             return;
         }
     };
+    // AUD-T6-05: ожидание настроек ДРАЙВИТ рантайм — запущенная
+    // задача службы NTP (обмены/таймеры) не голодает между
+    // настройками (см. `recv_settings_driven`).
+    let receiver = Arc::new(Mutex::new(receiver));
     let mut owner = NtpOwner::<NtpHandle>::new();
-    while let Ok(settings) = receiver.recv() {
+    while let Some(settings) = recv_settings_driven(&runtime, &receiver) {
         // Реальный резолв/спавн: продакшн-путь (тесты не зовут его —
         // дисциплина границы 11-6; см. док-стринг модуля).
         let outcome = runtime.block_on(async {
@@ -242,7 +281,9 @@ fn owner_thread(receiver: Receiver<NtpSettings>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     /// The event journal (the D-54 seam): the fake handle logs its
     /// drop, the resolver/spawner log their calls — the ORDER
@@ -584,5 +625,57 @@ mod tests {
             .expect("the owner thread is alive");
         drop(sender);
         worker.join().expect("the owner thread joins");
+    }
+
+    /// AUD-T6-05 — паттерн-тест ожидания: пока владелец ждёт
+    /// следующую настройку, рантайм ПРОДОЛЖАЕТ драйвить запущенные
+    /// задачи (паритет задачи службы NTP: обмены/таймеры). Голый
+    /// блокирующий `recv()` между `block_on`-вызовами заморозил бы
+    /// их все до следующего сообщения — счётчик тиков остался бы на
+    /// нуле. (`owner_thread` тестами не зовётся с живым спавном —
+    /// дисциплина границы 11-6; тестируется вынесенный шов
+    /// ожидания + существующий `owner_thread_drains_and_joins_on_channel_close`
+    /// с disabled-настройками покрывает жизненный цикл потока.)
+    #[test]
+    fn the_settings_wait_drives_the_runtime() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime builds");
+        let (sender, receiver) = channel::<NtpSettings>();
+        let receiver = Arc::new(Mutex::new(receiver));
+
+        // Задача-«служба»: тики во время ожидания (как обмены/
+        // таймеры запущенной NTP-службы).
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticking = Arc::clone(&ticks);
+        runtime.block_on(async {
+            tokio::spawn(async move {
+                for _ in 0..10 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    ticking.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        });
+
+        // Отправитель через 80 мс: пока владелец ждёт, задача
+        // тикает. Sender дропается концом потока — канал
+        // отсоединяется (проверка обрыва ниже).
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            sender
+                .send(settings(true, "time.example", 30))
+                .expect("receiver alive");
+        });
+        let received = recv_settings_driven(&runtime, &receiver);
+        assert!(received.is_some(), "the settings arrive over the wait");
+        assert!(
+            ticks.load(Ordering::Relaxed) >= 3,
+            "the runtime must drive the spawned task during the wait"
+        );
+
+        // Обрыв канала (выход воркера — sender дропнут потоком):
+        // ожидание завершается честно (None).
+        assert!(recv_settings_driven(&runtime, &receiver).is_none());
     }
 }
