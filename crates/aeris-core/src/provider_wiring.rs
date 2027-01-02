@@ -407,6 +407,148 @@ pub fn spawn_provider_owner_thread(
     (apply_tx, worker)
 }
 
+/// The geo generation state of the owner loop (ReCreate per applied
+/// snapshot — AUD-T4-01: состояние собрано в структуру для
+/// тестируемого шва обработчика поколения): планировщик + тик
+/// потребления.
+struct GeoGeneration {
+    /// The spawned scheduler task (предыдущее поколение abort +
+    /// дожидание выхода ПЕРЕД следующей композицией — the 12-6b join
+    /// discipline).
+    scheduler: Option<tokio::task::JoinHandle<()>>,
+    /// The first consumption tick deadline (один интервал после
+    /// поколения; `None` — тик в пенса: планировщика нет / состояние
+    /// прежнего поколения сохранено).
+    tick_at: Option<tokio::time::Instant>,
+    /// The consumption tick interval (период re-arm; `None` —
+    /// планировщика нет).
+    tick_interval: Option<Duration>,
+}
+
+impl GeoGeneration {
+    fn new() -> Self {
+        Self {
+            scheduler: None,
+            tick_at: None,
+            tick_interval: None,
+        }
+    }
+}
+
+/// The applied-snapshot generation handler (AUD-T4-01 — вынесен из
+/// owner_loop для тестируемого шва): транзакционная последовательность
+/// паритета `provider_cycle.rs:408-434` — подмена wiring (механическая
+/// необходимость: `apply_document` биндится по ней) → FALLIBLE apply →
+/// ТОЛЬКО при успехе geo ReCreate (abort старого планировщика +
+/// дожидание выхода + новая композиция + re-arm тика). Отвергнутый
+/// кандидат оставляет ПРЕЖНЕЕ поколение нетронутым (снимок + гео-
+/// расписание + тик): кандидат, выключающий `geo-auto-update`, более
+/// не останавливает молча периодическое обновление прежнего снимка.
+async fn handle_applied_snapshot(
+    owner: &mut ProviderCycleOwner,
+    geo: &mut GeoGeneration,
+    doc: Arc<ConfigDocument>,
+    pools: Arc<NodePoolRegistry>,
+    home_dir: &str,
+    ping_sink: &ProviderUpdateSink,
+    observer: &Option<ProviderRoutingRouter>,
+) {
+    // The composition inputs ReCreate (12-9b): the wiring
+    // (http — документные фабрики; layout — сессионно-фикс)
+    // + the geo composition (планировщик на поколение).
+    let http = http_wiring_from_document(&doc);
+    // Срез 12-46 P12: шов именованного фетч-диала —
+    // фабрика на каждое поколение (отказ — честный пропуск).
+    let fetch_dialer = fetch_dialer_from_document(&doc, pools);
+    // AUD-T4-01: wiring меняется ДО apply — `apply_document` биндится
+    // по нему (механическая необходимость). Документно-производные
+    // поля (http/fetch_dialer) консумируются ТОЛЬКО следующим биндом
+    // (переподмена); layout — сессионно-фикс — прежний снимок подменой
+    // не затронут.
+    owner.set_wiring(production_wiring(
+        home_dir,
+        http.clone(),
+        Arc::clone(ping_sink),
+        fetch_dialer,
+    ));
+    let settings = geo_settings_from_document(&doc);
+    let interval_hours = settings.update_interval_hours;
+    // AUD-T4-01: транзакционный порядок (паритет
+    // `provider_cycle.rs:408-434`: fallible apply ПЕРВЫМ — при
+    // отказе прежнее состояние остаётся нетронутым): geo ReCreate
+    // следует за УСПЕХОМ apply.
+    // ReCreate-цикл документа (пользовательские правила —
+    // None: явный остаток PROJECT 12-9b решение 2).
+    match owner.apply_document(doc, None).await {
+        Ok(report) => {
+            // Структурная диагностика: исход БЕЗ значений
+            // (отчёты — счётчики; DIAGNOSTICS-дисциплина).
+            eprintln!("aeris-core: provider cycle: applied {report:?}");
+            notify_observer(observer, owner);
+            // The geo scheduler generation ReCreate: abort the
+            // previous task + await its exit (the 12-6b join
+            // discipline — a half-stopped fetcher never outlives
+            // its generation), then the new composition spawns.
+            // AUD-T4-01: ТОЛЬКО после того, как новое поколение
+            // доказано (apply успешен) — прежнее расписание живёт
+            // до этого шага.
+            if let Some(handle) = geo.scheduler.take() {
+                handle.abort();
+                let _ = handle.await;
+            }
+            owner.set_geo_updater(None);
+            geo.tick_at = None;
+            geo.tick_interval = None;
+            let layout = PathLayout::new(home_dir.to_owned());
+            match spawn_geo_auto_update(settings, &layout, &http) {
+                Ok(mut composition) => {
+                    owner.set_geo_updater(Some(composition.updater()));
+                    if let Some(handle) = composition.take_scheduler() {
+                        geo.scheduler = Some(handle);
+                        // The first consumption tick — один интервал
+                        // после поколения (п.4 планировщик владеет
+                        // немедленной фазой файлов; потребление
+                        // следует за ней).
+                        let interval = Duration::from_secs(
+                            (interval_hours.max(1) as u64).saturating_mul(3600),
+                        );
+                        geo.tick_interval = Some(interval);
+                        geo.tick_at = Some(tokio::time::Instant::now() + interval);
+                    }
+                }
+                Err(error) => {
+                    eprintln!("aeris-core: provider cycle: geo composition rejected: {error}");
+                }
+            }
+            // Первичное гео-потребление (срез C): бундл
+            // поверх п.4-файлов УЖЕ на диске (фаза
+            // скачивания — за планировщиком; первый тик
+            // потребителя = интервал ПОСЛЕ поколения — до
+            // этого шага гео-правила инертны за
+            // `RequiresResource` на весь интервал).
+            // Absent-файлы → честный пустой бундл; битый
+            // файл → диагностика, состояние нетронуто
+            // (дисциплина refresh_geo).
+            match owner.load_initial_geo().await {
+                Ok(geo_report) => {
+                    if geo_report.published() {
+                        notify_observer(observer, owner);
+                    }
+                }
+                Err(error) => {
+                    eprintln!("aeris-core: provider cycle: initial geo load failed: {error}");
+                }
+            }
+        }
+        Err(error) => {
+            eprintln!("aeris-core: provider cycle: apply failed: {error}");
+            // AUD-T4-01: ПРЕЖНЕЕ поколение остаётся нетронутым —
+            // снимок + гео-расписание + тик (честный путь отказа;
+            // паритет `provider_cycle.rs:408-434`).
+        }
+    }
+}
+
 /// The owner thread body (the spawn seam splits for the test
 /// injection — the machine itself is the production one).
 async fn owner_loop(
@@ -433,13 +575,11 @@ async fn owner_loop(
         ),
         None,
     );
-    let mut geo_scheduler: Option<tokio::task::JoinHandle<()>> = None;
-    let mut tick_at: Option<tokio::time::Instant> = None;
-    let mut tick_interval: Option<Duration> = None;
+    let mut geo = GeoGeneration::new();
     loop {
         // The tick future rebuilds per iteration (the deadline copies —
         // no borrow conflict with the handler re-arm).
-        let deadline = tick_at;
+        let deadline = geo.tick_at;
         let tick = async move {
             match deadline {
                 Some(at) => tokio::time::sleep_until(at).await,
@@ -457,87 +597,18 @@ async fn owner_loop(
                 // пулов (фетч-шов консумирует пул ноды из реестра
                 // генерации — решения владельца узлы 5/6).
                 let AppliedSnapshot { document: doc, pools } = snapshot;
-                // The composition inputs ReCreate (12-9b): the wiring
-                // (http — документные фабрики; layout — сессионно-фикс)
-                // + the geo composition (планировщик на поколение).
-                let http = http_wiring_from_document(&doc);
-                // Срез 12-46 P12: шов именованного фетч-диала —
-                // фабрика на каждое поколение (отказ — честный пропуск).
-                let fetch_dialer = fetch_dialer_from_document(&doc, pools);
-                owner.set_wiring(production_wiring(
+                // AUD-T4-01: транзакционный порядок генерации — шов
+                // обработчика вынесен для тестируемости.
+                handle_applied_snapshot(
+                    &mut owner,
+                    &mut geo,
+                    doc,
+                    pools,
                     &home_dir,
-                    http.clone(),
-                    Arc::clone(&ping_sink),
-                    fetch_dialer,
-                ));
-                // The geo scheduler generation ReCreate: abort the
-                // previous task + await its exit (the 12-6b join
-                // discipline — a half-stopped fetcher never outlives
-                // its generation), then the new composition spawns.
-                if let Some(handle) = geo_scheduler.take() {
-                    handle.abort();
-                    let _ = handle.await;
-                }
-                owner.set_geo_updater(None);
-                tick_at = None;
-                tick_interval = None;
-                let settings = geo_settings_from_document(&doc);
-                let interval_hours = settings.update_interval_hours;
-                let layout = PathLayout::new(home_dir.clone());
-                match spawn_geo_auto_update(settings, &layout, &http) {
-                    Ok(mut composition) => {
-                        owner.set_geo_updater(Some(composition.updater()));
-                        if let Some(handle) = composition.take_scheduler() {
-                            geo_scheduler = Some(handle);
-                            // The first consumption tick — один интервал
-                            // после поколения (п.4 планировщик владеет
-                            // немедленной фазой файлов; потребление
-                            // следует за ней).
-                            let interval = Duration::from_secs(
-                                (interval_hours.max(1) as u64).saturating_mul(3600),
-                            );
-                            tick_interval = Some(interval);
-                            tick_at = Some(tokio::time::Instant::now() + interval);
-                        }
-                    }
-                    Err(error) => {
-                        eprintln!("aeris-core: provider cycle: geo composition rejected: {error}");
-                    }
-                }
-                // ReCreate-цикл документа (пользовательские правила —
-                // None: явный остаток PROJECT 12-9b решение 2).
-                match owner.apply_document(doc, None).await {
-                    Ok(report) => {
-                        // Структурная диагностика: исход БЕЗ значений
-                        // (отчёты — счётчики; DIAGNOSTICS-дисциплина).
-                        eprintln!("aeris-core: provider cycle: applied {report:?}");
-                        notify_observer(&observer, &owner);
-                        // Первичное гео-потребление (срез C): бундл
-                        // поверх п.4-файлов УЖЕ на диске (фаза
-                        // скачивания — за планировщиком; первый тик
-                        // потребителя = интервал ПОСЛЕ поколения — до
-                        // этого шага гео-правила инертны за
-                        // `RequiresResource` на весь интервал).
-                        // Absent-файлы → честный пустой бундл; битый
-                        // файл → диагностика, состояние нетронуто
-                        // (дисциплина refresh_geo).
-                        match owner.load_initial_geo().await {
-                            Ok(geo_report) => {
-                                if geo_report.published() {
-                                    notify_observer(&observer, &owner);
-                                }
-                            }
-                            Err(error) => {
-                                eprintln!(
-                                    "aeris-core: provider cycle: initial geo load failed: {error}"
-                                );
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        eprintln!("aeris-core: provider cycle: apply failed: {error}");
-                    }
-                }
+                    &ping_sink,
+                    &observer,
+                )
+                .await;
             }
             ping = ping_rx.recv() => {
                 if ping.is_none() {
@@ -573,8 +644,8 @@ async fn owner_loop(
                 }
                 // Re-arm (фаза-сохраняющий такт — паритет
                 // п.4 periodic_loop).
-                if let Some(interval) = tick_interval {
-                    tick_at = Some(tokio::time::Instant::now() + interval);
+                if let Some(interval) = geo.tick_interval {
+                    geo.tick_at = Some(tokio::time::Instant::now() + interval);
                 }
             }
         }
@@ -583,7 +654,7 @@ async fn owner_loop(
     // (п.4 Close-паритет), планировщик гео — abort + дожидание выхода
     // (задача живёт внутри рантайма владельца).
     owner.close().await;
-    if let Some(handle) = geo_scheduler {
+    if let Some(handle) = geo.scheduler {
         handle.abort();
         let _ = handle.await;
     }
@@ -629,7 +700,7 @@ mod tests {
     use aeris_config::ConfigDocument;
     use aeris_routing::Metadata;
     use std::path::Path;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
     fn document(yaml: &str) -> ConfigDocument {
@@ -835,6 +906,178 @@ mod tests {
         let (sink, worker) = spawn_provider_owner_thread(root.to_string_lossy().to_string(), None);
         drop(sink);
         worker.join().expect("join");
+        cleanup(&root);
+    }
+
+    // -- (N) AUD-T4-01: транзакционный порядок генерации ----------------------
+
+    /// Sentinel-задача с Drop-флагом: abort → future дропается →
+    /// флаг растёт (детерминированно после `handle.await` обработчика).
+    struct DropFlag(Arc<AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// «Планировщик прежнего поколения»-сентинел: НАСТОЯЩАЯ задача
+    /// гео-планировщика сетевозависима (ошибка немедленной фазы её
+    /// завершает — `spawn_scheduler` паритет «error → return»), так
+    /// что наблюдателем порядка abort служит независимый сентинел.
+    fn spawn_sentinel() -> (tokio::task::JoinHandle<()>, Arc<AtomicBool>) {
+        let flag = Arc::new(AtomicBool::new(false));
+        let handle = tokio::spawn({
+            let flag = Arc::clone(&flag);
+            async move {
+                let _guard = DropFlag(Arc::clone(&flag));
+                std::future::pending::<()>().await;
+            }
+        });
+        (handle, flag)
+    }
+
+    /// Owner с производственной проводкой (та же сборка, что у
+    /// owner_loop — шов обработчика поколения).
+    fn owner_for(root: &Path) -> ProviderCycleOwner {
+        ProviderCycleOwner::new(
+            production_wiring(
+                &root.to_string_lossy(),
+                HttpWiring::defaults(),
+                Arc::new(|| {}),
+                None,
+            ),
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn rejected_candidate_keeps_the_previous_geo_schedule() {
+        // AUD-T4-01 регрессия: кандидат ВЫКЛЮЧАЕТ geo-auto-update и
+        // отвергается (недопустимый behavior — пример отказа находки
+        // @ `provider_runtime.rs:884`). Прежнее поколение (снимок +
+        // гео-расписание + тик) остаётся нетронутым — периодическое
+        // обновление прежнего снимка НЕ прекращается.
+        let root = temp_root("t4-reject");
+        let doc = Arc::new(document(
+            "geox-url:\n  geoip: https://example.invalid/geoip.dat\n\
+             geo-auto-update: false\n\
+             rule-providers:\n  bad:\n    type: inline\n    behavior: bogus\n    payload:\n      - DOMAIN-SUFFIX,set.example,FINAL\n",
+        ));
+        let mut owner = owner_for(&root);
+        let (sentinel, flag) = spawn_sentinel();
+        // Сентинел ДОЛЖЕН запуститься (паркется на `pending`) —
+        // abort parked-задачи детерминированно дропает future.
+        tokio::task::yield_now().await;
+        let mut geo = GeoGeneration::new();
+        geo.scheduler = Some(sentinel);
+        let tick_at = tokio::time::Instant::now() + Duration::from_secs(3600);
+        geo.tick_at = Some(tick_at);
+        geo.tick_interval = Some(Duration::from_secs(3600));
+        let ping_sink: ProviderUpdateSink = Arc::new(|| {});
+        handle_applied_snapshot(
+            &mut owner,
+            &mut geo,
+            doc,
+            Arc::new(NodePoolRegistry::new()),
+            &root.to_string_lossy(),
+            &ping_sink,
+            &None,
+        )
+        .await;
+        // Прежнее поколение нетронуто: сентинел жив (НЕ aborted),
+        // тик сохранён, ничего не опубликовано.
+        assert!(
+            !flag.load(Ordering::SeqCst),
+            "планировщик прежнего поколения не должен abort-иться"
+        );
+        assert!(geo.scheduler.is_some(), "расписание сохранено");
+        assert_eq!(geo.tick_at, Some(tick_at), "тик сохранён");
+        assert_eq!(
+            geo.tick_interval,
+            Some(Duration::from_secs(3600)),
+            "интервал сохранён"
+        );
+        assert!(!owner.published(), "при отказе ничего не публикуется");
+        cleanup(&root);
+    }
+
+    #[tokio::test]
+    async fn successful_generation_recreates_the_geo_schedule() {
+        // AUD-T4-01: apply успешен — старое поколение abort-ится,
+        // новая композиция ставится (auto-update ВЫКЛ → планировщика
+        // нет, тик очищен — прежнее расписание больше не живёт).
+        let root = temp_root("t4-success");
+        let doc = Arc::new(document(
+            "geox-url:\n  geoip: https://example.invalid/geoip.dat\n\
+             geo-auto-update: false\n\
+             rule-providers:\n  myset:\n    type: inline\n    behavior: classical\n    payload:\n      - DOMAIN-SUFFIX,set.example,FINAL\n\
+             rules:\n  - RULE-SET,myset,FINAL\n",
+        ));
+        let mut owner = owner_for(&root);
+        let (sentinel, flag) = spawn_sentinel();
+        // Сентинел ДОЛЖЕН запуститься (паркется на `pending`) —
+        // abort parked-задачи детерминированно дропает future.
+        tokio::task::yield_now().await;
+        let mut geo = GeoGeneration::new();
+        geo.scheduler = Some(sentinel);
+        geo.tick_at = Some(tokio::time::Instant::now() + Duration::from_secs(3600));
+        geo.tick_interval = Some(Duration::from_secs(3600));
+        let ping_sink: ProviderUpdateSink = Arc::new(|| {});
+        handle_applied_snapshot(
+            &mut owner,
+            &mut geo,
+            doc,
+            Arc::new(NodePoolRegistry::new()),
+            &root.to_string_lossy(),
+            &ping_sink,
+            &None,
+        )
+        .await;
+        assert!(flag.load(Ordering::SeqCst), "старый планировщик abort-ился");
+        assert!(
+            geo.scheduler.is_none(),
+            "auto-update выключен — планировщика нет"
+        );
+        assert_eq!(geo.tick_at, None, "тик очищен");
+        assert_eq!(geo.tick_interval, None, "интервал очищен");
+        assert!(owner.published(), "документ применён");
+        cleanup(&root);
+    }
+
+    #[tokio::test]
+    async fn successful_generation_rearms_the_consumption_tick() {
+        // AUD-T4-01: auto-update ВКЛ → новый планировщик заспавнен,
+        // тик re-arm-нут (один интервал после поколения).
+        let root = temp_root("t4-tick");
+        let doc = Arc::new(document(
+            "geox-url:\n  geoip: https://example.invalid/geoip.dat\n\
+             geo-auto-update: true\n\
+             geo-update-interval: 24\n\
+             rule-providers:\n  myset:\n    type: inline\n    behavior: classical\n    payload:\n      - DOMAIN-SUFFIX,set.example,FINAL\n\
+             rules:\n  - RULE-SET,myset,FINAL\n",
+        ));
+        let mut owner = owner_for(&root);
+        let mut geo = GeoGeneration::new();
+        let ping_sink: ProviderUpdateSink = Arc::new(|| {});
+        handle_applied_snapshot(
+            &mut owner,
+            &mut geo,
+            doc,
+            Arc::new(NodePoolRegistry::new()),
+            &root.to_string_lossy(),
+            &ping_sink,
+            &None,
+        )
+        .await;
+        assert!(geo.scheduler.is_some(), "новый планировщик заспавнен");
+        assert_eq!(
+            geo.tick_interval,
+            Some(Duration::from_secs(24 * 3600)),
+            "интервал поколения"
+        );
+        assert!(geo.tick_at.is_some(), "тик re-arm-нут");
+        assert!(owner.published(), "документ применён");
         cleanup(&root);
     }
 
