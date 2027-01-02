@@ -91,8 +91,8 @@ pub type DpiPlaneObserver = Arc<dyn Fn(DpiPlane) + Send + Sync>;
 /// вызывает [`on_tick`](DpiTickPhase::on_tick) на каждом тике
 /// (`None` — инертный NO-OP; прецедент аддитивных фаз recovery /
 /// health / consume_runtime_seams: фазы/грид/дисциплина остановки
-/// д4a целы). Потребитель — сессийный наблюдатель
-/// ([`SessionDpiWatchdog`](crate::tun_direction)): спонтанная
+/// д4a целы). Потребитель — сессийный шов плоскости
+/// ([`SessionDpiPlane`](crate::tun_direction)): спонтанная
 /// смерть цикла движка (bQuit/транспорт) меняет честное состояние
 /// модуля ВНЕ apply-циклов — наблюдатель пингует плоскость и
 /// ячейку сессии, не дожидаясь следующего конфигурационного цикла.
@@ -100,6 +100,29 @@ pub trait DpiTickPhase {
     /// Один тик наблюдения (дешёвый: чтение состояния + сравнение;
     /// работа — только при ИЗМЕНЕНИИ).
     fn on_tick(&mut self);
+}
+
+/// AUD-T5-03: шов жизненного цикла плоскости DPI в композиции
+/// ЖИВОЙ сессии — контракт порядка `zapret_alignment` §3
+/// (WFP-план коммитится ДО запуска захвата DPI; отказ WFP НЕ
+/// достигает запуска захвата — fail-closed; DPI останавливается
+/// ДО снятия WFP-guard — kill switch в силе, пока DPI работает,
+/// окна утечки нет).
+///
+/// Точки вызова — границы тела лупа ([`drive_live_session`](
+/// crate::worker_runtime::drive_live_session) → замыкание лупа
+/// [`compose_session`](crate::tun_session::compose_session)):
+/// [`dpi_start`](DpiPlaneSeam::dpi_start) — после фазы (б)
+/// (WFP), до лупа (тело лупа вызывается только если firewall-
+/// фаза не провалилась); [`dpi_stop`](DpiPlaneSeam::dpi_stop) —
+/// после лупа, до сброса DrainGuard. Надстройка
+/// [`DpiTickPhase`] — тик-фаза честного статуса (AUD-T5-04)
+/// живёт в том же шве. `None` — инертный шов (форма прежняя).
+pub trait DpiPlaneSeam: DpiTickPhase {
+    /// Старт плоскости DPI (после WFP-коммита, до лупа).
+    fn dpi_start(&mut self);
+    /// Стоп плоскости DPI (после лупа, до сброса WFP-guard).
+    fn dpi_stop(&mut self);
 }
 
 // ---------------------------------------------------------------------------

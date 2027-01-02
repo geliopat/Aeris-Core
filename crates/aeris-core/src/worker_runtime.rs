@@ -98,10 +98,11 @@ pub fn drive_live_session<D, X, DEV, PAUSE, O, W, P>(
     config: &RuntimeConfig,
     stop: &StopHandle,
     recovery: Option<&mut crate::recovery_runtime::RecoveryRuntime<'_>>,
-    // AUD-T5-04: аддитивный шов тик-грида честного статуса DPI
-    // (делегат [`run`](crate::tun_runtime::run); `None` — инертная
-    // фаза — тот же контракт, что и у recovery).
-    dpi_watchdog: Option<&mut dyn crate::dpi_runtime::DpiTickPhase>,
+    // AUD-T5-03/T5-04: шов плоскости DPI живой сессии (делегат
+    // [`compose_session`]: старт/стоп на границах тела лупа —
+    // контракт `zapret_alignment` §3; тик-фаза честного статуса
+    // — AUD-T5-04; `None` — инертный шов — форма прежняя).
+    mut dpi_seam: Option<&mut dyn crate::dpi_runtime::DpiPlaneSeam>,
 ) -> LiveSessionOutcome
 where
     D: ProxyDialer,
@@ -129,6 +130,22 @@ where
     // снимок, не копирование).
     let mut loop_stats = RuntimeStats::default();
     let report = compose_session(iface_ops, iface_plan, wfp_ops, wfp_plan, scheduler, || {
+        // AUD-T5-03: границы тела лупа — точки шва DPI (контракт
+        // `zapret_alignment` §3): старт ПОСЛЕ WFP-коммита (тело
+        // лупа вызывается только если firewall-фаза не провалилась
+        // — отказ WFP не достигает запуска захвата) и стоп ДО
+        // сброса DrainGuard (kill switch в силе, пока DPI работает
+        // — окна утечки нет). `None` — инертный шов.
+        if let Some(seam) = dpi_seam.as_mut() {
+            seam.dpi_start();
+        }
+        // Тик-фаза честного статуса (AUD-T5-04) — тот же шов
+        // (надстройка `DpiPlaneSeam: DpiTickPhase`).
+        let tick_phase: Option<&mut dyn crate::dpi_runtime::DpiTickPhase> = match dpi_seam.as_mut()
+        {
+            Some(seam) => Some(&mut **seam),
+            None => None,
+        };
         loop_stats = run(
             &mut forwarder,
             plane,
@@ -138,8 +155,11 @@ where
             config,
             stop,
             recovery,
-            dpi_watchdog,
+            tick_phase,
         );
+        if let Some(seam) = dpi_seam.as_mut() {
+            seam.dpi_stop();
+        }
     });
     LiveSessionOutcome {
         report,
@@ -164,8 +184,10 @@ mod tests {
     use aeris_tun::{
         FakeTunDevice, InterfaceAddress, InterfaceRoute, RandomIss, TcpTerminationProfile,
     };
+    use std::cell::RefCell;
     use std::io;
     use std::net::{IpAddr, Ipv4Addr};
+    use std::rc::Rc;
     use std::sync::mpsc;
 
     // ===== фейковые швы (D-54 — минимальные поверхности; прецеденты
@@ -593,5 +615,184 @@ mod tests {
         // Отчёт сессии (делегат 12-12-i) — инертен (швы не тронуты).
         let report = session.apply_pending();
         assert_eq!(report, WorkerSessionReport::default());
+    }
+
+    // ===== AUD-T5-03: границы шва DPI — контракт порядка WFP =====
+
+    /// Recording-шов firewall с ОБЩИМ логом (tun_session-прецедент
+    /// — вариант: порядок WFP-вызовов ассертится ВМЕСТЕ с швом
+    /// DPI — один лог).
+    struct RecordingWfp {
+        log: Rc<RefCell<Vec<String>>>,
+        fail_apply: bool,
+    }
+
+    impl aeris_tun::WfpSessionOps for RecordingWfp {
+        fn apply_wfp(&mut self, _plan: &aeris_tun::WfpPlan) -> Result<(), String> {
+            self.log.borrow_mut().push("wfp_apply".to_owned());
+            if self.fail_apply {
+                Err("the firewall apply failed (injected)".to_owned())
+            } else {
+                Ok(())
+            }
+        }
+        fn teardown_wfp(&mut self) -> Result<(), String> {
+            self.log.borrow_mut().push("wfp_teardown".to_owned());
+            Ok(())
+        }
+    }
+
+    /// Recording-шов DPI (фейк [`DpiPlaneSeam`](crate::
+    /// dpi_runtime::DpiPlaneSeam) — порядок жизненного цикла
+    /// относительно фазы WFP; тик-фаза НЕМАЯ — грид проверяется
+    /// фикстурой `tun_runtime`).
+    struct RecordingDpiSeam {
+        log: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl crate::dpi_runtime::DpiPlaneSeam for RecordingDpiSeam {
+        fn dpi_start(&mut self) {
+            self.log.borrow_mut().push("dpi_start".to_owned());
+        }
+        fn dpi_stop(&mut self) {
+            self.log.borrow_mut().push("dpi_stop".to_owned());
+        }
+    }
+
+    impl crate::dpi_runtime::DpiTickPhase for RecordingDpiSeam {
+        fn on_tick(&mut self) {}
+    }
+
+    /// The firewall plan fixture (tun_session-прецедент: чистые
+    /// данные — recording-шов их не читает).
+    fn wfp_plan() -> WfpPlan {
+        WfpPlan {
+            persistent: false,
+            sublayer: aeris_tun::SublayerDescriptor {
+                display_name: "aeris-driver-test".to_string(),
+                weight: 1,
+            },
+            filters: vec![],
+        }
+    }
+
+    /// AUD-T5-03 (контракт `zapret_alignment` §3): старт DPI —
+    /// ПОСЛЕ WFP-коммита, стоп — ДО сброса guard'а (kill switch
+    /// в силе, пока DPI работает — окна утечки нет).
+    #[test]
+    fn drive_dpi_seam_orders_after_wfp_and_before_drain() {
+        let mut fixture = driver_fixture();
+        let dns = dns_assembly();
+        let mut session = WorkerSession::compose(
+            &dns,
+            chain_of(&[]),
+            GroupSet::default(),
+            NeverDialer,
+            NeverDirect,
+            None,
+        );
+        let mut iface = RecordingIface {
+            calls: Vec::new(),
+            fail_method: None,
+        };
+        let log = Rc::new(RefCell::new(Vec::<String>::new()));
+        let mut wfp = RecordingWfp {
+            log: Rc::clone(&log),
+            fail_apply: false,
+        };
+        let mut seam = RecordingDpiSeam {
+            log: Rc::clone(&log),
+        };
+        let stop = StopHandle::new();
+        let mut pause = StopAfterPause { stop: stop.clone() };
+        // Тик-период 0 — вырожденная легальная форма (детерминизм
+        // грида без реального времени).
+        let config = RuntimeConfig {
+            tick_interval_ms: 0,
+            ..RuntimeConfig::default()
+        };
+        let outcome = drive_live_session(
+            fixture.device,
+            minimal_wiring(),
+            &mut iface,
+            &iface_plan(),
+            Some(&mut wfp),
+            Some(&wfp_plan()),
+            &mut no_op_scheduler,
+            &mut fixture.terminator,
+            &mut session,
+            &mut pause,
+            &config,
+            &stop,
+            None,
+            Some(&mut seam),
+        );
+        assert!(outcome.report.succeeded(), "полный цикл: {outcome:?}");
+        assert!(outcome.report.loop_ran);
+        // Порядок контракта: WFP-коммит → старт DPI → (луп) →
+        // стоп DPI → WFP-тир (guard сбрасывается ПОСЛЕ возврата
+        // из тела лупа — стоп шва предшествует тиру).
+        assert_eq!(
+            *log.borrow(),
+            vec!["wfp_apply", "dpi_start", "dpi_stop", "wfp_teardown"],
+            "порядок WFP↔DPI (контракт zapret_alignment §3)"
+        );
+    }
+
+    /// AUD-T5-03 (контракт `zapret_alignment` §3 — fail-closed):
+    /// отказ WFP НЕ достигает запуска захвата DPI (шов не тронут;
+    /// луп не выполнялся).
+    #[test]
+    fn drive_wfp_failure_never_starts_dpi() {
+        let mut fixture = driver_fixture();
+        let dns = dns_assembly();
+        let mut session = WorkerSession::compose(
+            &dns,
+            chain_of(&[]),
+            GroupSet::default(),
+            NeverDialer,
+            NeverDirect,
+            None,
+        );
+        let mut iface = RecordingIface {
+            calls: Vec::new(),
+            fail_method: None,
+        };
+        let log = Rc::new(RefCell::new(Vec::<String>::new()));
+        let mut wfp = RecordingWfp {
+            log: Rc::clone(&log),
+            fail_apply: true,
+        };
+        let mut seam = RecordingDpiSeam {
+            log: Rc::clone(&log),
+        };
+        let stop = StopHandle::new();
+        let mut pause = StopAfterPause { stop: stop.clone() };
+        let outcome = drive_live_session(
+            fixture.device,
+            minimal_wiring(),
+            &mut iface,
+            &iface_plan(),
+            Some(&mut wfp),
+            Some(&wfp_plan()),
+            &mut no_op_scheduler,
+            &mut fixture.terminator,
+            &mut session,
+            &mut pause,
+            &RuntimeConfig::default(),
+            &stop,
+            None,
+            Some(&mut seam),
+        );
+        assert!(!outcome.report.succeeded());
+        assert_eq!(
+            outcome.report.firewall_apply,
+            crate::tun_session::PhaseOutcome::Failed
+        );
+        assert!(!outcome.report.loop_ran, "луп не выполнялся");
+        // Шов DPI НЕ тронут: старт не состоялся (отказ WFP не
+        // достигает запуска захвата); тиру не было (guard не
+        // снимает неприменённый план).
+        assert_eq!(*log.borrow(), vec!["wfp_apply"]);
     }
 }

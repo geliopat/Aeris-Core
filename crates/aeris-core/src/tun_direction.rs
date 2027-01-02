@@ -90,7 +90,7 @@ use crate::core_root::{ModuleState, WindowsDpiModule, resolve_windivert_library}
 use crate::dns_bundle::compose_resolver_injections;
 use crate::dns_config::map_from_document;
 use crate::dns_pipeline::assemble_dns;
-use crate::dpi_runtime::{DpiOwner, DpiTickPhase};
+use crate::dpi_runtime::{DpiOwner, DpiPlaneObserver, DpiPlaneSeam, DpiTickPhase};
 use crate::node_composition::compose_nodes;
 use crate::node_pools::{AppliedSnapshot, NodePoolRegistry};
 use crate::provider_runtime::BoundRouting;
@@ -122,33 +122,96 @@ const DPI_STATE_ABSENT: u8 = 0;
 const DPI_STATE_RUNNING: u8 = 1;
 const DPI_STATE_FAILED: u8 = 2;
 
-/// AUD-T5-04: фаза тик-грида честного статуса плоскости DPI —
-/// наблюдатель ЖИВОЙ сессии. Спонтанная смерть цикла движка
-/// (bQuit-щит / закрытие транспорта) меняет честное состояние
-/// модуля ВНЕ apply-циклов:`tick`-фаза лупа ([`run`](crate::
-/// tun_runtime::run)) пингует (1) наблюдатель плоскости — ячейка
-/// пайплайна (атрибуция ZAPRET→DIRECT, CONFIGURATION:81) и (2)
-/// сессионную ячейку `dpi_state` (признак `TunDirectionHandle` —
-/// сервисный статус `worker_status`). NO-OP без изменения —
-/// сравнение состояний дешёвое, работа только на переходе.
-struct SessionDpiWatchdog<'a> {
-    owner: &'a mut DpiOwner,
-    /// Последнее НАБЛЮДЕННОЕ состояние (переход-детектор).
-    last: ModuleState,
+/// AUD-T5-03/T5-04: шов плоскости DPI ЖИВОЙ сессии — жизненный
+/// цикл (старт/стоп) + тик-фаза честного статуса.
+///
+/// Точки вызова (контракт `zapret_alignment` §3, AUD-T5-03):
+/// [`DpiPlaneSeam::dpi_start`] — ПОСЛЕ WFP-коммита, до лупа
+/// (отказ WFP не достигает запуска захвата — fail-closed);
+/// [`DpiPlaneSeam::dpi_stop`] — ПОСЛЕ лупа, ДО сброса DrainGuard
+/// (kill switch в силе, пока DPI работает — окна утечки нет).
+/// [`DpiTickPhase::on_tick`] (AUD-T5-04): спонтанная смерть цикла
+/// движка (bQuit-щит / закрытие транспорта) меняет честное
+/// состояние модуля ВНЕ apply-циклов — фаза пингует (1)
+/// наблюдатель плоскости (атрибуция ZAPRET→DIRECT,
+/// CONFIGURATION:81) и (2) сессионную ячейку `dpi_state`
+/// (признак `TunDirectionHandle` — сервисный статус
+/// `worker_status`). NO-OP без изменения — сравнение состояний
+/// дешёвое, работа только на переходе.
+struct SessionDpiPlane<'a> {
+    /// Владелец движка — рождён вызывающей стороной (прод-резолв
+    /// DLL + прод-модуль — [`build_dpi_owner`]; тестовый фейк —
+    /// шов D-54); `None` — резолв DLL отклонён (ветвь резолва —
+    /// на вызывающей стороне: диагностика + ячейка FAILED).
+    owner: Option<DpiOwner>,
+    /// Документ генерации (настройки движка — на старте).
+    document: &'a ConfigDocument,
     /// Сессионная ячейка плоскости (общая с хэндлом направления).
     dpi_state: &'a AtomicU8,
+    /// Последнее НАБЛЮДЕННОЕ состояние (переход-детектор; `None` —
+    /// движок не стартовал: фаза инертна).
+    last: Option<ModuleState>,
 }
 
-impl DpiTickPhase for SessionDpiWatchdog<'_> {
+impl DpiPlaneSeam for SessionDpiPlane<'_> {
+    /// AUD-T5-03: запуск захвата — ПОСЛЕ WFP-коммита (граница
+    /// тела лупа [`DpiPlaneSeam`]). Ветви честного статуса — как
+    /// в (5b) до AUD-T5-03.
+    fn dpi_start(&mut self) {
+        let Some(owner) = self.owner.as_mut() else {
+            // Резолв DLL отклонён — ветвь резолва уже честно
+            // диагностировала (вызывающая сторона).
+            return;
+        };
+        match owner.apply_document(self.document) {
+            Ok(_) if owner.state() == ModuleState::Running => {
+                self.dpi_state.store(DPI_STATE_RUNNING, Ordering::Release);
+                eprintln!("aeris-core: the DPI plane is up");
+            }
+            Ok(_) => {
+                // Теоретическая ветка (свежий владелец +
+                // присутствующая секция = `Started`); честный
+                // статус читает состояние модуля.
+                self.dpi_state.store(DPI_STATE_ABSENT, Ordering::Release);
+            }
+            Err(error) => {
+                self.dpi_state.store(DPI_STATE_FAILED, Ordering::Release);
+                eprintln!(
+                    "aeris-core: the DPI engine refused: {error}; the session continues without the DPI plane"
+                );
+            }
+        }
+        self.last = Some(owner.state());
+    }
+
+    /// AUD-T5-03: стоп плоскости — ДО сброса WFP-guard (kill
+    /// switch в силе, пока DPI работает). Провал стоу — честная
+    /// диагностика (движок мог пережить сессию — видно).
+    fn dpi_stop(&mut self) {
+        if let Some(mut owner) = self.owner.take()
+            && let Err(error) = owner.close()
+        {
+            eprintln!("aeris-core: the DPI stow failed: {error}");
+        }
+    }
+}
+
+impl DpiTickPhase for SessionDpiPlane<'_> {
     fn on_tick(&mut self) {
-        let now = self.owner.state();
-        if now == self.last {
+        // AUD-T5-04: наблюдение честного статуса — фаза инертна,
+        // пока движок не стартовал (резолв отклонён / старт не
+        // выполнялся).
+        let Some(owner) = self.owner.as_mut() else {
+            return;
+        };
+        let now = owner.state();
+        if self.last == Some(now) {
             return;
         }
-        self.last = now;
+        self.last = Some(now);
         // (1) наблюдатель плоскости — пингует ТОЛЬКО при изменении
         // плоскости (коалесинг внутри `DpiOwner::refresh`).
-        self.owner.refresh();
+        owner.refresh();
         // (2) сессионная ячейка — честный признак для сервиса.
         match now {
             ModuleState::Running => {
@@ -548,14 +611,23 @@ fn run_session(
     );
 
     // (0) The config gates (дешёвые — ДО OS-эффектов).
+    // AUD-T5-01: DPI НЕЗАВИСИМ от VPN-сессии (SPEC §4:43 — «VPN и
+    // Zapret2 включаются, выключаются и перезапускаются
+    // независимо»; D-55 — `standalone` — режим без захвата VPN;
+    // ARCHITECTURE:53 «Standalone DPI может работать без захвата
+    // VPN»). Без TUN-секции / при `tun.enable: false` VPN-сессия
+    // off, но плоскость DPI работает в DPI-only форме, если
+    // `zapret:`-секция задана с `standalone: true`; иначе —
+    // честно off (`standalone: false` — дефолт: DPI едет с
+    // VPN-захватом, без VPN плоскости нет).
     let Some(section) = document.tun_section() else {
         eprintln!("aeris-core: the document carries no tun section; the session stays off");
-        return Ok(());
+        return run_sessionless_dpi(document, stop, dpi_state);
     };
     let raw = map_raw_tun(section).map_err(|error| format!("the tun section: {error}"))?;
     if !raw.enable {
         eprintln!("aeris-core: tun.enable is off; the session stays off");
-        return Ok(());
+        return run_sessionless_dpi(document, stop, dpi_state);
     }
 
     // (0b) V6 (срез 12-47B, транспорт — 12-48C): `tun.stack`
@@ -1330,55 +1402,27 @@ fn run_session(
     }));
 
     // (5b) The DPI plane (срез 12-13 — НЕЗАВИСИМЫЙ компонент
-    // сессии, AGENTS §2): владелец `DpiOwner` над прод-модулем;
-    // наблюдатель — ячейка плоскости сессии (потребление —
-    // tick-грид лупа, 12-12-i). Честные ветви (PROJECT-решение 3):
-    // нет секции — модуль НЕ ставится (kill-switch прецедент);
-    // отказ доставки/движка — DPI `failed`, сессия продолжается;
-    // невалидная форма — честный отказ сессии (конфиг-ошибка
-    // видима, fail-closed).
-    let mut dpi_owner = match ZapretSettings::from_document(document) {
+    // сессии, AGENTS §2; AUD-T5-03 — ЗАПУСК захвата (apply)
+    // перенесён НА старт шва [`SessionDpiPlane`]: ПОСЛЕ
+    // WFP-коммита, граница тела лупа — контракт `zapret_alignment`
+    // §3). Здесь — только конфиг-гейт секции + инертная
+    // подготовка (резолв DLL + построение владельца; наблюдатель
+    // — ячейка плоскости сессии, потребление — tick-грид лупа,
+    // 12-12-i). Честные ветви (PROJECT-решение 3): нет секции —
+    // шва нет (kill-switch прецедент); невалидная форма — честный
+    // отказ сессии (конфиг-ошибка видима, fail-closed —
+    // конфиг-гейт ДО OS-эффектов); отказ резолва DLL — DPI
+    // `failed`, сессия продолжается; отказ движка — на старте
+    // шва (после WFP-коммита).
+    let zapret_declared = match ZapretSettings::from_document(document) {
         Err(error) => return Err(format!("the zapret section: {error}")),
-        Ok(None) => None,
-        Ok(Some(_)) => {
-            match resolve_windivert_library() {
-                Err(message) => {
-                    eprintln!(
-                        "aeris-core: WinDivert.dll refused: {message}; the DPI plane stays down"
-                    );
-                    dpi_state.store(DPI_STATE_FAILED, Ordering::Release);
-                    None
-                }
-                Ok((library, source)) => {
-                    eprintln!("aeris-core: WinDivert.dll: {}", source.label());
-                    let module = WindowsDpiModule::new(
-                        library,
-                        Arc::new(CoreLogSink::new()) as Arc<dyn DlogSink>,
-                    );
-                    let mut owner = DpiOwner::new(Box::new(module));
-                    owner.set_observer(Some(session.dpi_observer()));
-                    match owner.apply_document(document) {
-                        Ok(_) if owner.state() == ModuleState::Running => {
-                            dpi_state.store(DPI_STATE_RUNNING, Ordering::Release);
-                            eprintln!("aeris-core: the DPI plane is up");
-                        }
-                        Ok(_) => {
-                            // Теоретическая ветка (свежий владелец +
-                            // присутствующая секция = `Started`);
-                            // честный статус читает состояние модуля.
-                            dpi_state.store(DPI_STATE_ABSENT, Ordering::Release);
-                        }
-                        Err(error) => {
-                            dpi_state.store(DPI_STATE_FAILED, Ordering::Release);
-                            eprintln!(
-                                "aeris-core: the DPI engine refused: {error}; the session continues without the DPI plane"
-                            );
-                        }
-                    }
-                    Some(owner)
-                }
-            }
-        }
+        Ok(None) => false,
+        Ok(Some(_)) => true,
+    };
+    let dpi_owner = if zapret_declared {
+        build_dpi_owner(Some(session.dpi_observer()), dpi_state)
+    } else {
+        None
     };
     // (5b2) 12-48C (V6): сессийная плоскость — ВЫБОР по резолву
     // стека (шаг (0b)); обе формы делят ОДИН луп (`drive_live_session`
@@ -1495,18 +1539,18 @@ fn run_session(
     };
     // The coarse honest state: RUNNING rides the loop start.
     state.store(STATE_RUNNING, Ordering::Release);
-    // AUD-T5-04: фаза тик-грида честного статуса DPI (аддитивный
-    // шов — делегат `drive_live_session` → `run`; `None` при
-    // отсутствии секции — инертная фаза).
-    let mut dpi_watchdog = match dpi_owner.as_mut() {
-        Some(owner) => {
-            let last = owner.state();
-            Some(SessionDpiWatchdog {
-                owner,
-                last,
-                dpi_state,
-            })
-        }
+    // AUD-T5-03: шов DPI живой сессии — старт/стоп на границах
+    // тела лупа (после WFP-коммита / до сброса WFP-guard —
+    // контракт `zapret_alignment` §3), тик-фаза честного статуса
+    // — в лупе (AUD-T5-04). `None` — секции нет (инертная форма).
+    let mut dpi_seam = dpi_owner.map(|owner| SessionDpiPlane {
+        owner: Some(owner),
+        document,
+        dpi_state,
+        last: None,
+    });
+    let dpi_seam_arg: Option<&mut dyn crate::dpi_runtime::DpiPlaneSeam> = match dpi_seam.as_mut() {
+        Some(seam) => Some(seam),
         None => None,
     };
     let outcome = drive_live_session(
@@ -1523,13 +1567,8 @@ fn run_session(
         &config,
         stop,
         recovery.as_mut(),
-        dpi_watchdog
-            .as_mut()
-            .map(|w| w as &mut dyn crate::dpi_runtime::DpiTickPhase),
+        dpi_seam_arg,
     );
-    // AUD-T5-04: наблюдение завершено — заимствование владельца
-    // гаснет по NLL после последнего использования
-    // (`drive_live_session`); стог ниже читает `dpi_owner` легально.
     // 12-48C (V6): снимок системной статистики плоскости ПОСЛЕ лупа
     // (AGENTS §2 — счётчики дропов/закрытий видимы; RIPS-путь
     // системной плоскости не имеет).
@@ -1575,16 +1614,117 @@ fn run_session(
         );
     }
 
-    // The DPI stow (после лупа — PROJECT-решение 1: WinDivert-
-    // фильтры НЕЗАВИСИМЫ от адаптера; «адаптер ПОСЛЕДНЕЕ» —
-    // дисциплина ресурсов `drive_live_session`). Провал стоу —
-    // честная диагностика (движок мог пережить сессию — видно).
-    if let Some(mut owner) = dpi_owner
-        && let Err(error) = owner.close()
+    // AUD-T5-03: стоп DPI выполнен швом ДО сброса WFP-guard
+    // (граница тела лупа — kill switch в силе, пока DPI работает;
+    // PROJECT-решение 1: WinDivert-фильтры НЕЗАВИСИМЫ от адаптера
+    // — стоп шва предшествует и WFP-тиру, и откату интерфейса,
+    // и дропу форвардера («адаптер ПОСЛЕДНЕЕ»)).
+    // AUD-T5-03: отказ WFP — запуск захвата DPI НЕ достигнут
+    // (контракт `zapret_alignment` §3: fail-closed — шов стартует
+    // только в теле лупа). Честная диагностика (ячейка статуса
+    // остаётся ABSENT — плоскость не поднималась).
+    if zapret_declared && outcome.report.firewall_apply == crate::tun_session::PhaseOutcome::Failed
     {
-        eprintln!("aeris-core: the DPI stow failed: {error}");
+        eprintln!(
+            "aeris-core: the firewall plan failed; the DPI plane stays down (no leak window — zapret_alignment §3)"
+        );
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// AUD-T5-01: DPI-only форма без VPN-сессии + прод-конструктор
+// владельца DPI (резолв — общее для полного и DPI-only путей)
+// ---------------------------------------------------------------------------
+
+/// AUD-T5-01: интервал опроса честного статуса DPI-only формы —
+/// статусный поллинг без пайплайна (движок живёт на своём треке;
+/// сессия только наблюдает переходы — дисциплина тик-наблюдателя
+/// AUD-T5-04).
+const SESSIONLESS_DPI_POLL_MS: u64 = 50;
+
+/// AUD-T5-01: DPI-only форма сессии БЕЗ VPN (SPEC §4:43 —
+/// независимость VPN и Zapret2; D-55 — `standalone` — режим без
+/// захвата VPN; ARCHITECTURE:53 «Standalone DPI может работать
+/// без захвата VPN»). Вызывается с ветвей гейта (0): нет TUN-
+/// секции / `tun.enable: false`.
+///
+/// Честные ветви: секции нет / `standalone: false` (дефолт) —
+/// DPI едет с VPN-захватом: без VPN-сессии плоскости нет (честно
+/// off); невалидная форма — отказ сессии (конфиг-гейт
+/// fail-closed — та же дисциплина, что и у полного пути); резолв
+/// DLL отклонён / движок отказал — диагностика на месте,
+/// DPI-only сессии нечего наблюдать (статус-ячейка видима
+/// сервису).
+fn run_sessionless_dpi(
+    document: &ConfigDocument,
+    stop: &StopHandle,
+    dpi_state: &AtomicU8,
+) -> Result<(), String> {
+    match ZapretSettings::from_document(document) {
+        Err(error) => Err(format!("the zapret section: {error}")),
+        // Секции нет — DPI-планирования нет (честно off).
+        Ok(None) => Ok(()),
+        // `standalone: false` (дефолт) — DPI едет с VPN-захватом:
+        // без VPN-сессии плоскости нет (D-55 — честная ветвь).
+        Ok(Some(settings)) if !settings.standalone => Ok(()),
+        // DPI-only сессия: движок живёт до стопа сессии; честный
+        // статус — опрос перехода на интервале опроса (тот же
+        // переход-детектор шва — без пайплайна и наблюдателя
+        // плоскости: наблюдатель шва `None`).
+        Ok(Some(_)) => {
+            let mut seam = SessionDpiPlane {
+                owner: build_dpi_owner(None, dpi_state),
+                document,
+                dpi_state,
+                last: None,
+            };
+            if seam.owner.is_none() {
+                // Резолв DLL отклонён — ветвь резолва уже честно
+                // диагностировала; DPI-only сессии нечего
+                // наблюдать.
+                return Ok(());
+            }
+            seam.dpi_start();
+            if seam.dpi_state.load(Ordering::Acquire) != DPI_STATE_RUNNING {
+                // Движок не поднялся (отказ — диагностика на
+                // старте): DPI-only сессии нечего наблюдать —
+                // честно заверняем (статус-ячейка видима
+                // сервису).
+                return Ok(());
+            }
+            while !stop.is_stopped() {
+                std::thread::sleep(Duration::from_millis(SESSIONLESS_DPI_POLL_MS));
+                seam.on_tick();
+            }
+            seam.dpi_stop();
+            Ok(())
+        }
+    }
+}
+
+/// AUD-T5-01/T5-03: прод-конструктор владельца DPI — резолв DLL +
+/// прод-модуль + наблюдатель (`None` — DPI-only форма без
+/// сессии/пайплайна). Ветви честной диагностики — как в (5b) до
+/// AUD-T5-03. DLL-резолв — OS-эффект, но НЕ захват: контракт
+/// `zapret_alignment` §3 требует WFP-коммита ДО запуска захвата
+/// (резолв — инертная подготовка).
+fn build_dpi_owner(observer: Option<DpiPlaneObserver>, dpi_state: &AtomicU8) -> Option<DpiOwner> {
+    match resolve_windivert_library() {
+        Err(message) => {
+            eprintln!("aeris-core: WinDivert.dll refused: {message}; the DPI plane stays down");
+            dpi_state.store(DPI_STATE_FAILED, Ordering::Release);
+            None
+        }
+        Ok((library, source)) => {
+            eprintln!("aeris-core: WinDivert.dll: {}", source.label());
+            let module =
+                WindowsDpiModule::new(library, Arc::new(CoreLogSink::new()) as Arc<dyn DlogSink>);
+            let mut owner = DpiOwner::new(Box::new(module));
+            owner.set_observer(observer);
+            Some(owner)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1930,11 +2070,13 @@ mod tests {
         assert_eq!(state.load(Ordering::Acquire), STATE_IDLE);
     }
 
-    /// DPI-порядок гейтов (срез 12-13): документ С `zapret:`-секцией
-    /// но БЕЗ tun-секции / при выключенном tun — DPI-движок НЕ
-    /// ставится (DPI — компонент СЕССИИ; сессии нет — планирования
-    /// нет), статус честно ABSENT. Детерминированно: конфиг-гейты
-    /// СРАБАТЫВАЮТ до резолвера WinDivert (ДО OS-эффектов).
+    /// DPI-порядок гейтов (срез 12-13; AUD-T5-01 — семантика D-55):
+    /// документ С `zapret:`-секцией но БЕЗ tun-секции / при
+    /// выключенном tun и `standalone: false` (дефолт) — DPI-движок
+    /// НЕ ставится (DPI едет с VPN-захватом: без VPN плоскости
+    /// нет — честно off), статус честно ABSENT. Детерминированно:
+    /// конфиг-гейты СРАБАТЫВАЮТ до резолвера WinDivert (ДО
+    /// OS-эффектов).
     #[test]
     fn a_zapret_section_without_a_session_installs_no_engine() {
         let doc = document("mode: rule\n\nzapret: {}\n");
@@ -1947,11 +2089,37 @@ mod tests {
         assert_eq!(
             dpi_state.load(Ordering::Acquire),
             DPI_STATE_ABSENT,
-            "вне сессии DPI-планирования нет (даже с zapret-секцией)"
+            "вне VPN-сессии DPI-планирования нет (standalone: false — D-55)"
         );
     }
 
-    // ===== AUD-T5-04: тик-наблюдатель честного статуса DPI =====
+    /// AUD-T5-01: sessionless-ветка — конфиг-гейт `zapret:`-секции
+    /// fail-closed: невалидная форма — честный отказ сессии (та же
+    /// дисциплина, что и у полного пути; гейт СРАБАТЫВАЕТ до
+    /// OS-эффектов — детерминированно: парсер отказывает до
+    /// резолвера WinDivert).
+    #[test]
+    fn a_sessionless_document_with_a_bad_zapret_section_refuses() {
+        let doc = document("mode: rule\n\nzapret:\n  standalone: \"yes\"\n");
+        let stop = StopHandle::new();
+        let state = AtomicU8::new(STATE_IDLE);
+        let dpi_state = AtomicU8::new(DPI_STATE_ABSENT);
+        let pools = Arc::new(NodePoolRegistry::new());
+        let error = run_session(&doc, &stop, &state, &dpi_state, None, pools)
+            .expect_err("невалидная форма — честный отказ");
+        assert!(
+            error.contains("the zapret section"),
+            "честная конфиг-ошибка: {error}"
+        );
+        assert_eq!(state.load(Ordering::Acquire), STATE_IDLE);
+        assert_eq!(
+            dpi_state.load(Ordering::Acquire),
+            DPI_STATE_ABSENT,
+            "плоскость не планировалась (конфиг-гейт до OS-эффектов)"
+        );
+    }
+
+    // ===== AUD-T5-03/T5-04: шов плоскости DPI — старт + тик-фаза =====
 
     /// Рычаг состояния (внешняя переключалка честного состояния —
     /// семантика прод-модуля [`WindowsDpiModule::state`]: спонтанная
@@ -1990,8 +2158,13 @@ mod tests {
         }
     }
 
+    /// AUD-T5-03/T5-04: ветви старта шва + тик-фаза честного
+    /// статуса. Границы порядка (WFP до старта / стоп до сброса
+    /// guard'а) фиксируются на уровне КОМПОЗИЦИИ (тесты
+    /// `worker_runtime` — контракт `zapret_alignment` §3); здесь —
+    /// старт-ветви и обе точки перехода наблюдателя.
     #[test]
-    fn session_watchdog_pings_the_planes_on_spontaneous_death() {
+    fn session_dpi_seam_pings_the_planes_on_spontaneous_death() {
         let knob = StateKnob(Arc::new(Mutex::new(ModuleState::Stopped)));
         let mut owner = DpiOwner::new(Box::new(FakeStateModule(knob.clone())));
         // Журнал наблюдателя (семантика plane_cell — коалесинг
@@ -2005,18 +2178,22 @@ mod tests {
             }) as crate::dpi_runtime::DpiPlaneObserver
         };
         owner.set_observer(Some(sink));
-        // Реальный поток старта: apply → start → пинг Active.
         let doc = document(
             "mode: rule\n\nzapret:\n  mode: list-based\n  strategies:\n    - id: youtube\n      args: [\"--filter-tcp=443\"]\n",
         );
-        owner.apply_document(&doc).expect("the engine starts");
-        let cell = Arc::new(AtomicU8::new(DPI_STATE_RUNNING));
-        let last_state = owner.state();
-        let mut watchdog = SessionDpiWatchdog {
-            owner: &mut owner,
-            last: last_state,
+        let cell = Arc::new(AtomicU8::new(DPI_STATE_ABSENT));
+        // AUD-T5-03: старт — через шов (в композиции — после
+        // WFP-коммита); здесь фиксируются ветви честного статуса.
+        let mut seam = SessionDpiPlane {
+            owner: Some(owner),
+            document: &doc,
             dpi_state: &cell,
+            last: None,
         };
+        // Реальный поток старта: apply → start → пинг Active +
+        // ячейка RUNNING.
+        seam.dpi_start();
+        assert_eq!(cell.load(Ordering::Acquire), DPI_STATE_RUNNING);
         assert_eq!(
             *planes.lock().expect("the planes lock"),
             vec![crate::tun_pipeline::DpiPlane::Active],
@@ -2024,7 +2201,7 @@ mod tests {
         );
 
         // Без изменения — NO-OP (ни пинга, ни записи ячейки).
-        watchdog.on_tick();
+        seam.on_tick();
         assert_eq!(planes.lock().expect("the planes lock").len(), 1);
 
         // Спонтанная смерть (bQuit-щит / транспорт) — честный
@@ -2032,7 +2209,7 @@ mod tests {
         // ZAPRET→DIRECT, CONFIGURATION:81) + ячейка FAILED
         // (сервисный признак `failed`).
         *knob.0.lock().expect("the knob lock") = ModuleState::Failed;
-        watchdog.on_tick();
+        seam.on_tick();
         assert_eq!(cell.load(Ordering::Acquire), DPI_STATE_FAILED);
         assert_eq!(
             *planes.lock().expect("the planes lock"),
@@ -2046,7 +2223,7 @@ mod tests {
         // Active): наблюдатель следит за ОБЕИМИ направлениями
         // перехода.
         *knob.0.lock().expect("the knob lock") = ModuleState::Running;
-        watchdog.on_tick();
+        seam.on_tick();
         assert_eq!(cell.load(Ordering::Acquire), DPI_STATE_RUNNING);
         assert_eq!(
             *planes.lock().expect("the planes lock"),
