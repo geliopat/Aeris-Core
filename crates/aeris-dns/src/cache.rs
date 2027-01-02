@@ -12,10 +12,32 @@ use crate::wire::{DnsResponse, Qtype};
 /// Mirrors the reference default order (Mihomo: negative TTL small).
 pub const NEGATIVE_TTL_SECS: u32 = 30;
 
+/// Internal cap on the cache entry count (AUD-T2-27 — документированное
+/// внутреннее решение, D-26): эталон держит кэш резолвера ограниченных
+/// размеров (mihomo `dns/resolver.go:495-504`); отложенный конфиг-ключ
+/// `cache-max-size` (D-66 п.5) подключит значение, когда приземлится —
+/// до тех пор зафиксирован МЕХАНИЗМ, а не число (дом-прецедент:
+/// дисциплина NIC datagram cap). 4096 записей: потолок памяти
+/// (разобранный ответ — сотни байт) с запасом на активный набор
+/// имён; вытеснение — самое свежеистекающее (см. [`DnsCache::put`]).
+pub const MAX_ENTRIES: usize = 4096;
+
 #[derive(Clone, Debug)]
 struct Entry {
     resp: DnsResponse,
     expires_at: Instant,
+}
+
+/// Clone the response with every answer TTL clamped to the remaining
+/// lifetime (AUD-T2-09 — эталон mihomo `dns/resolver.go:169-179`):
+/// выданный ответ НЕ заявляет срок жизни дольше, чем кэш сам его
+/// держит (иначе downstream удерживает просроченный ответ).
+fn with_remaining_ttl(resp: &DnsResponse, remaining_secs: u32) -> DnsResponse {
+    let mut resp = resp.clone();
+    for record in &mut resp.answers {
+        record.ttl = record.ttl.min(remaining_secs);
+    }
+    resp
 }
 
 /// Bounded in-memory DNS cache with TTL expiry and negative caching.
@@ -61,20 +83,28 @@ impl DnsCache {
     }
 
     /// Look up a cached response; expired entries are dropped on access.
+    /// AUD-T2-09: на выдаче — ОСТАТОК жизни записи, а не исходный TTL
+    /// (исходный TTL заявлял срок дольше срока самого кэша).
     pub fn get(&mut self, name: &str, qtype: Qtype) -> Option<DnsResponse> {
         let key = (name.to_ascii_lowercase(), qtype);
         let entry = self.map.get(&key)?;
-        if self.now() >= entry.expires_at {
+        let now = self.now();
+        if now >= entry.expires_at {
             self.map.remove(&key);
             return None;
         }
-        Some(entry.resp.clone())
+        let remaining = entry.expires_at.duration_since(now).as_secs() as u32;
+        Some(with_remaining_ttl(&entry.resp, remaining))
     }
 
     /// Store a parsed response. Positive entries live for their minimum
     /// answer TTL; negative responses (rcode != 0 or zero answers) for
     /// [`NEGATIVE_TTL_SECS`]. Zero answers with rcode=0 (NODATA) are also
-    /// negative-cached.
+    /// negative-cached. AUD-T2-27: кэш ОГРАНИЧЕН — новый ключ при
+    /// потолке сначала чистит истёкшие записи, затем вытесняет самое
+    /// свежеистекающее (память остаётся в потолке под нагрузкой;
+    /// отложенный конфиг-ключ `cache-max-size` подключит значение —
+    /// D-66 п.5).
     pub fn put(&mut self, name: &str, qtype: Qtype, resp: DnsResponse) {
         let key = (name.to_ascii_lowercase(), qtype);
         let ttl = if resp.rcode != 0 || resp.answers.is_empty() {
@@ -87,6 +117,19 @@ impl DnsCache {
                 .unwrap_or(NEGATIVE_TTL_SECS)
         };
         let ttl = ttl.min(3600); // hard cap, defence against broken TTLs
+        // Потолок — только для НОВОГО ключа (перезапись не растит).
+        if !self.map.contains_key(&key) && self.map.len() >= MAX_ENTRIES {
+            self.purge_expired();
+            if self.map.len() >= MAX_ENTRIES
+                && let Some(soonest) = self
+                    .map
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.expires_at)
+                    .map(|(key, _)| key.clone())
+            {
+                self.map.remove(&soonest);
+            }
+        }
         self.map.insert(
             key,
             Entry {
@@ -131,10 +174,18 @@ impl DnsCache {
         };
         let now = self.now();
         if now < entry.expires_at {
-            return (Some(entry.resp.clone()), None);
+            // Fresh: остаток жизни на выдаче (AUD-T2-09).
+            let remaining = entry.expires_at.duration_since(now).as_secs() as u32;
+            return (Some(with_remaining_ttl(&entry.resp, remaining)), None);
         }
         let fresh_enough = now.duration_since(entry.expires_at) <= stale_window;
-        (None, fresh_enough.then(|| entry.resp.clone()))
+        // Stale: запись ИСТЕКЛА — остаток нулевой, на выдаче TTL 0
+        // (AUD-T2-09: просроченные данные не заявляют срок жизни
+        // дальше срока самого кэша).
+        (
+            None,
+            fresh_enough.then(|| with_remaining_ttl(&entry.resp, 0)),
+        )
     }
 
     /// DNS-04 prefetch hint: true when the entry is still valid but its
@@ -271,6 +322,80 @@ mod tests {
         c.advance(Duration::from_secs(11));
         assert_eq!(c.purge_expired(), 1);
         assert_eq!(c.len(), 1);
+    }
+
+    // ----- AUD-T2-09 / AUD-T2-27: TTL на выдаче + ограниченный размер -----
+
+    #[test]
+    fn issuance_adjusts_ttl_to_the_remaining_lifetime() {
+        // AUD-T2-09: TTL 60, выдача через 30 с — на выдаче остаток
+        // (≤ 30), а не исходные 60 (исходный TTL позволял downstream
+        // удержать ответ дольше срока в Aeris). Точное значение не
+        // ассертится: между put и get течёт реальное время (усечение
+        // вниз — честное направление: никогда не больше остатка).
+        let mut c = DnsCache::new();
+        c.put("t.example", Qtype::A, resp(0, vec![60]));
+        c.advance(Duration::from_secs(30));
+        let served = c.get("t.example", Qtype::A).expect("entry alive");
+        assert!(
+            served.answers[0].ttl <= 30 && served.answers[0].ttl < 60,
+            "the remaining lifetime rides: {}",
+            served.answers[0].ttl
+        );
+        // Fresh-выдача: TTL никогда не больше исходного.
+        let mut fresh = DnsCache::new();
+        fresh.put("f.example", Qtype::A, resp(0, vec![60]));
+        let served = fresh.get("f.example", Qtype::A).expect("fresh");
+        assert!(served.answers[0].ttl <= 60);
+    }
+
+    #[test]
+    fn stale_issuance_carries_zero_ttl() {
+        // AUD-T2-09: истёкшая запись в окне stale — TTL 0.
+        let mut c = DnsCache::new();
+        c.put("s2.example", Qtype::A, resp(0, vec![60]));
+        c.advance(Duration::from_secs(70));
+        let (fresh, stale) = c.get_stale("s2.example", Qtype::A, Duration::from_secs(30));
+        assert!(fresh.is_none());
+        let stale = stale.expect("stale within the window");
+        assert_eq!(stale.answers[0].ttl, 0);
+    }
+
+    #[test]
+    fn cache_is_bounded_and_evicts_the_soonest_expiry() {
+        // AUD-T2-27: потолок — при вставке нового ключа вытесняется
+        // самое свежеистекающее (разные TTL → строгий порядок).
+        let mut c = DnsCache::new();
+        for i in 0..MAX_ENTRIES {
+            c.put(
+                &format!("e{i}.example"),
+                Qtype::A,
+                resp(0, vec![600 + i as u32]),
+            );
+        }
+        assert_eq!(c.len(), MAX_ENTRIES);
+        c.put("new.example", Qtype::A, resp(0, vec![600]));
+        assert_eq!(c.len(), MAX_ENTRIES, "the cap holds under insert");
+        assert!(
+            c.get("e0.example", Qtype::A).is_none(),
+            "the soonest-expiring evicted"
+        );
+        assert!(c.get("e1.example", Qtype::A).is_some(), "the others ride");
+        assert!(c.get("new.example", Qtype::A).is_some());
+    }
+
+    #[test]
+    fn expired_entries_purge_before_eviction() {
+        // AUD-T2-27: при потолке истёкшие чистятся ПЕРЕД вытеснением
+        // живых (живые записи не платят вытеснением).
+        let mut c = DnsCache::new();
+        for i in 0..MAX_ENTRIES {
+            c.put(&format!("x{i}.example"), Qtype::A, resp(0, vec![10]));
+        }
+        c.advance(Duration::from_secs(11)); // все истекли
+        c.put("fresh.example", Qtype::A, resp(0, vec![600]));
+        assert_eq!(c.len(), 1, "expired purged, the new entry rides");
+        assert!(c.get("fresh.example", Qtype::A).is_some());
     }
 
     #[test]
