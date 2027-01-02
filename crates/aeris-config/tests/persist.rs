@@ -148,6 +148,59 @@ fn save_archives_previous_current_into_bounded_history() {
 }
 
 #[test]
+fn history_index_growth_past_six_digits_is_counted_not_overwritten() {
+    // AUD-T6-07 (репродукция находки): ширина имени — МИНИМУМ шесть
+    // цифр; после 999999 генератор пишет `1000000.yaml` (семь цифр).
+    // Парсер фиксированной ширины делал такой архив НЕВИДИМЫМ: скан
+    // индексов переиспользовал имя (перезапись архива), а
+    // `history_len` не учитывал запись.
+    let (_root, store) = open_store("history-growth");
+    store.save("p", b"version: seed\n").expect("seed save");
+    let history = store.root().join("p").join("history");
+    fs::create_dir_all(&history).expect("history dir");
+    // Сев: пять архивов у границы разряда (предел истории).
+    for index in 999995..=999999u32 {
+        fs::write(
+            history.join(format!("{index:06}.yaml")),
+            format!("v{index}\n").as_bytes(),
+        )
+        .expect("seed archive");
+    }
+    // Первая запись после сева: индекс РАСТЁТ до 1000000.
+    store.save("p", b"first\n").expect("save first");
+    assert!(
+        history.join("1000000.yaml").is_file(),
+        "выросший архив создан"
+    );
+    assert_eq!(store.history_len("p").expect("history"), MAX_HISTORY_FILES);
+    assert_eq!(
+        fs::read(history.join("1000000.yaml")).expect("read grown archive"),
+        b"version: seed\n",
+        "выросший архив — прежний current"
+    );
+    // Вторая и третья записи: индекс НЕ переиспользуется (старый
+    // код перезаписывал `1000000.yaml` трижды — находка).
+    store.save("p", b"second\n").expect("save second");
+    store.save("p", b"third\n").expect("save third");
+    assert_eq!(
+        fs::read(history.join("1000000.yaml")).expect("read grown archive"),
+        b"version: seed\n",
+        "выросший архив НЕ перезаписан"
+    );
+    assert_eq!(
+        fs::read(history.join("1000001.yaml")).expect("read archive"),
+        b"first\n",
+        "следующий индекс — 1000001 (не переиспользование)"
+    );
+    assert_eq!(
+        fs::read(history.join("1000002.yaml")).expect("read archive"),
+        b"second\n",
+        "следующий индекс — 1000002"
+    );
+    assert_eq!(store.history_len("p").expect("history"), MAX_HISTORY_FILES);
+}
+
+#[test]
 fn last_good_confirm_and_rollback() {
     let (_root, store) = open_store("lastgood");
     store.save("p", b"version: 1\n").expect("save 1");

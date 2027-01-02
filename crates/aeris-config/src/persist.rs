@@ -5,7 +5,9 @@
 //! ```text
 //! <root>/<profile-id>/current.yaml      the current provider file
 //! <root>/<profile-id>/last-good.yaml    the last confirmed-good snapshot
-//! <root>/<profile-id>/history/00000N.yaml  bounded archives of replaced files
+//! <root>/<profile-id>/history/00000N.yaml  bounded archives of replaced
+//!   files (AUD-T6-07: индекс — минимум шесть цифр; после 999999 имя
+//!   РАСТЁТ (`1000000.yaml`), парсер и трим учитывают любую ширину)
 //! ```
 //!
 //! Every write is atomic: a uniquely named temporary file in the same
@@ -96,10 +98,16 @@ pub fn validate_profile_id(id: &str) -> Result<(), PersistError> {
 }
 
 /// Parses `NNNNNN.yaml` history file names; returns the numeric index.
+/// AUD-T6-07: ширина имени — МИНИМУМ (шесть цифр), генератор пишет
+/// `{index:06}`, который ПОСЛЕ 999999 растёт (`1000000.yaml` — уже
+/// семь цифр): парсер фиксированной ширины делал такие архивы
+/// НЕВИДИМЫМИ — скан индексов переиспользовал имя (перезапись
+/// архива, `history_len` не учитывал записи). Любая ширина ≥ 6 цифр
+/// парсится; переполнение (`> u32`) — не архивное имя.
 fn history_index(path: &Path) -> Option<u32> {
     let name = path.file_name()?.to_str()?;
     let (stem, extension) = name.split_once('.')?;
-    if extension != "yaml" || stem.len() != 6 || !stem.bytes().all(|b| b.is_ascii_digit()) {
+    if extension != "yaml" || stem.len() < 6 || !stem.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     stem.parse().ok()
@@ -208,16 +216,20 @@ impl ProfileDir {
     }
 
     fn trim_history(&self, history: &Path) -> Result<(), PersistError> {
-        let mut indexes: Vec<u32> = std::fs::read_dir(history)
+        let mut entries: Vec<(u32, PathBuf)> = std::fs::read_dir(history)
             .map_err(|_| PersistError::Storage)?
             .filter_map(|entry| entry.ok())
-            .filter_map(|entry| history_index(&entry.path()))
+            .filter_map(|entry| history_index(&entry.path()).map(|index| (index, entry.path())))
             .collect();
-        indexes.sort_unstable();
-        while indexes.len() > MAX_HISTORY_FILES {
-            let oldest = indexes.remove(0);
-            std::fs::remove_file(history.join(format!("{oldest:06}.yaml")))
-                .map_err(|_| PersistError::Storage)?;
+        entries.sort_unstable();
+        while entries.len() > MAX_HISTORY_FILES {
+            // AUD-T6-07: удаление по ФАКТИЧЕСКОМУ пути записи —
+            // реконструкция имени из индекса (`{index:06}.yaml`)
+            // верна для генерируемых имён, но фактический путь —
+            // честный источник (файл, уложенный вручную, с иной
+            // шириной цифр, тоже удалится корректно).
+            let (_, path) = entries.remove(0);
+            std::fs::remove_file(path).map_err(|_| PersistError::Storage)?;
         }
         Ok(())
     }
